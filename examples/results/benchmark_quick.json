@@ -1,0 +1,101 @@
+{
+ "freqs": [
+  100.0,
+  1699.0,
+  1600
+ ],
+ "machine": "Intel64 Family 6 Model 186 Stepping 3, GenuineIntel",
+ "numba": true,
+ "runs": [
+  {
+   "preset": "quick",
+   "seed": 202,
+   "array": 0,
+   "los": true,
+   "device": "cpu",
+   "paths_s": 0.08615339989773929,
+   "transfer_s": 9.864578900160268,
+   "n_paths": {
+    "spec": 17,
+    "d1": 293,
+    "d2": 3297,
+    "d3": 502
+   }
+  },
+  {
+   "preset": "quick",
+   "seed": 202,
+   "array": 1,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.06003949977457523,
+   "transfer_s": 38.26139340014197,
+   "n_paths": {
+    "spec": 3,
+    "d1": 225,
+    "d2": 4737,
+    "d3": 430
+   }
+  },
+  {
+   "preset": "quick",
+   "seed": 202,
+   "array": 2,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.19395550014451146,
+   "transfer_s": 9.249733299948275,
+   "n_paths": {
+    "spec": 2,
+    "d1": 103,
+    "d2": 1383,
+    "d3": 304
+   }
+  },
+  {
+   "preset": "quick",
+   "seed": 707,
+   "array": 0,
+   "los": true,
+   "device": "cpu",
+   "paths_s": 0.18714139983057976,
+   "transfer_s": 14.719729200005531,
+   "n_paths": {
+    "spec": 8,
+    "d1": 219,
+    "d2": 3657,
+    "d3": 1036
+   }
+  },
+  {
+   "preset": "quick",
+   "seed": 707,
+   "array": 1,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.0776306998450309,
+   "transfer_s": 17.256715700030327,
+   "n_paths": {
+    "spec": 4,
+    "d1": 237,
+    "d2": 4088,
+    "d3": 911
+   }
+  },
+  {
+   "preset": "quick",
+   "seed": 707,
+   "array": 2,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.0640016000252217,
+   "transfer_s": 6.174568299902603,
+   "n_paths": {
+    "spec": 2,
+    "d1": 18,
+    "d2": 255,
+    "d3": 114
+   }
+  }
+ ]
+}

@@ -1,0 +1,126 @@
+name: publish
+
+# a published release goes to PyPI, a manual run to the target it names; both by trusted publishing (no tokens).
+# "check" runs the release checks and the build on a pushed tag without uploading, before the release is published
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "check (no upload), testpypi or pypi"
+        default: testpypi
+        type: choice
+        options: [check, testpypi, pypi]
+
+jobs:
+  # nothing is uploaded unless the tests pass on the commit being released
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e . pytest numba pillow
+      - run: python -m pytest -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: tag, package, CITATION.cff, changelog and README links name one version
+        if: github.event_name == 'release' || inputs.target != 'testpypi'
+        run: |
+          python - <<'PY'
+          import os, re
+          version = re.search(r'^__version__ = "(.+)"$', open("diffractroom/__init__.py").read(), re.M)[1]
+          tag = os.environ["GITHUB_REF_NAME"]
+          assert os.environ["GITHUB_REF_TYPE"] == "tag", f"{tag} is a branch; run on the tag"
+          assert tag == f"v{version}", f"{tag} is not the tag of version {version}"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          url = re.search(r'^Repository = "https://github\.com/([^"]+)"$', open("pyproject.toml").read(), re.M)
+          assert url and url[1] == repo, "pyproject.toml names another repository"
+          cff = open("CITATION.cff").read()
+          cited = re.search(r"^version: [\"']?([^\"'\s]+)[\"']?\s*$", cff, re.M)
+          assert cited and cited[1] == version, "CITATION.cff names another version"
+          day = re.search(rf"^## {re.escape(version)} - (\d{{4}}-\d{{2}}-\d{{2}})$", open("CHANGELOG.md").read(), re.M)
+          assert day, f"CHANGELOG.md has no dated heading for {version}"
+          released = re.search(r"^date-released: [\"']?([\d-]+)", cff, re.M)
+          assert released and released[1] == day[1], "CITATION.cff has no date-released or another date"
+          links = re.findall(r"(?:github\.com/([\w.-]+/diffractroom)(?:\.git)?/(?:blob|tree|raw|blame|commits|releases/"
+                             r"download)|raw\.githubusercontent\.com/([\w.-]+/diffractroom))/([^/\s)#\"'?<>]+)",
+                             open("README.md", encoding="utf-8").read(), re.I)
+          pins = {((a or b).lower(), ref) for a, b, ref in links}
+          assert pins == {(repo.lower(), tag)}, f"README.md links to {sorted(pins)}, not only to {tag} of {repo}"
+          PY
+      # TestPyPI also takes each file name only once: a trial gets a development version of its own (run number and
+      # attempt), and the README its links and figures from this commit, as the release tag does not exist yet
+      - name: trial version
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+        run: |
+          python - <<'PY'
+          import os, re
+          init = open("diffractroom/__init__.py").read()
+          version = re.search(r'^__version__ = "(.+)"$', init, re.M)[1]
+          trial = f"{version}.dev{int(os.environ['GITHUB_RUN_NUMBER']) * 100 + int(os.environ['GITHUB_RUN_ATTEMPT'])}"
+          open("diffractroom/__init__.py", "w").write(init.replace(f'"{version}"', f'"{trial}"'))
+          repo, sha = re.escape(os.environ["GITHUB_REPOSITORY"]), os.environ["GITHUB_SHA"]
+          readme = open("README.md", encoding="utf-8").read()
+          readme, n = re.subn(rf"((?:github\.com/{repo}(?:\.git)?/(?:blob|tree|raw|blame|commits)|raw\."
+                              rf"githubusercontent\.com/{repo})/)[^/\s)#\"'?<>]+", rf"\g<1>{sha}", readme, flags=re.I)
+          assert n, f"README.md has no links to {os.environ['GITHUB_REPOSITORY']} to pin"
+          open("README.md", "w", encoding="utf-8").write(readme)
+          print("version", trial)
+          PY
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  testpypi:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true          # a rerun of this job alone completes an upload cut short
+
+  pypi:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

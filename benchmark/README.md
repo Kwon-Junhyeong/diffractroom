@@ -1,0 +1,114 @@
+# FDTD floor-plan benchmark
+
+3D FDTD simulations of random multi-room floor plans, for testing room acoustics models where the microphones cannot
+see the source. Each plan has one source and nine arrays of four microphones, most of them behind walls, corners and
+door jambs; every plan was computed with rigid and with absorbing walls. The data are the reference of the engine's
+validation ([docs/validation.md](../docs/validation.md)); `evaluate.py` scores any model on them with the same windows
+and metrics.
+
+## Scenes
+
+- **Plans.** 12 m × 12 m windows of the procedural generator (`diffractroom.floorplan.random_floorplan`): corridors,
+  rooms behind 0.2 m walls, doors 0.8-1.2 m wide. Occupancy grid of 0.2 m cells, walls from floor to ceiling, rooms
+  2.5 m high.
+- **Source and arrays.** Source 1.4 m above the floor; nine square arrays of four microphones (side 66.7 mm), 0.2 m
+  above the floor. Positions are snapped to the FDTD grid and stored as used. In `dev`, `val`, `test` and `final` the
+  arrays out of sight were placed only where a path with at most two diffractions and at most one wall reflection per
+  leg (plan length up to 14 m) reaches them. Arrays that only paths around three or more corners reach are therefore
+  rare there: the shortest path to the array centre bends at three or more corners at 195 of the 1290 arrays out of
+  sight of `dev`, `val` and `test` (at four or more at 27), and at 145 of the 770 of `final` (23).
+- **Deep shadow.** The plans of `deep-dev` and `deep-test` come from the same generator, but their arrays are placed
+  by the shortest free path around the walls (`Geometry.shortest_path`), whether or not the engine reaches them: per
+  plan, out of sight and with a shortest path of at most 14 m, up to three arrays behind four or more corners, at
+  least five behind three or more in all, the others behind one or two. Of their 530 arrays out of sight, 295 are
+  behind three or more corners and 82 behind four or more. One array of `deep-dev` (seed 2016, array 6) is in sight
+  of the source after the snapping.
+- **Walls.** Rigid, or walls, floor and ceiling locally reacting with a real specific impedance ξ = 18
+  (random-incidence absorption 0.32).
+- **FDTD.** Grid 1.67 cm, 60 ms. On a finer grid (1.11 cm) the errors of the engine out of sight changed by a median
+  of 0.17 dB (90th percentile 0.45 dB) on eight `val` plans, including a shift of the microphones of up to 0.83 cm
+  between the cell centres of the two grids; with the source and the microphones on grid points both grids share
+  (eight `test` plans) the FDTD level itself changed by a median of 0.06 dB. Comparisons use 200-1500 Hz.
+
+## Splits
+
+| split | plans | use |
+|---|---|---|
+| `dev` | 16 (seeds 101, 111, 202, 222, 303, 333, 404, 444, 505, 555, 606, 666, 707, 777, 808, 888) | the engine and its parameters were developed on them; the presets were chosen on them with `val` and `deep-dev` |
+| `val` | 80 (seeds 1001-1080) | presets compared; the absorbing-wedge correction was found on them |
+| `test` | 120 (seeds 1081-1200) | used once, to confirm the presets chosen on the other splits (a pass/fail check written down beforehand); no other decision |
+| `deep-dev` | 20 (seeds 2001-2020) | fourth-order diffraction and the presets were chosen on them |
+| `deep-test` | 39 (seeds 2022-2060; seed 2021 is missing: none of 20 windows of its map allowed the placement) | used once, like `test` |
+| `final` | 120 (seeds 9001-9120) | generated with the generator and placement rule of `test` after the presets were fixed and evaluated once, with the evaluation and its comparison with `test` written down before the first plan was generated; no decision |
+
+395 plans, 3555 arrays, 2590 of them out of sight. Models tuned on this benchmark should be tuned on `dev`, `val` and
+`deep-dev` and reported on `test`, `deep-test` and `final`.
+
+## Files
+
+| file | contents |
+|---|---|
+| `plans/plan_<seed>.npz` | `occupancy` [62, 62] uint8 (rows along y, 1 = solid, grid corner at the origin), `cell` (0.2 m), `height` (2.5 m), `source` [3], `microphones` [36, 3] (array a: rows 4a to 4a + 3), `centres` [9, 2], `fs` (Hz), `pressure_rigid` and `pressure_xi18` [n, 36] float32 (FDTD pressure from t = 0), `xi` (18) |
+| `source.npz` | `f` (Hz) and `Q` (complex): spectrum of the FDTD source in free field at 1 m, on the rfft grid of 2^15 points at `fs`; `delay`: the source pulse peaks this long after t = 0 |
+| `manifest.csv` | one row per array: `split`, `plan`, `array`, `los` (1 = the plan segment from the source to the array centre is free), the first arrival, from the geometry alone (the shortest free path around the walls, `Room.first_arrival`): `first_kind` (`spec` for the direct sound, `d1`, `d2`, ... for the number of corners it bends at, also in `first_corners`), `first_length_m` (3D, the shortest over the four microphones), `first_azimuth_deg` (the direction it comes from at the centre, counterclockwise from +x), `first_modelled` (1 = the path set of this package holds it), `t_first_s` (`delay` + `first_length_m` / 343 m/s: where the windows start, 1.5 ms earlier), `centre_x`, `centre_y` |
+
+All positions are in metres in the frame of the occupancy grid. The FDTD pressure is not an impulse response: it is
+the response to the source pulse, whose spectrum is `Q`.
+
+## Evaluation
+
+```bash
+python evaluate.py bench_dir --preset fast --splits test                   # this package
+python evaluate.py bench_dir --preset accurate --kinds spec --splits test  # image sources alone
+```
+
+```python
+from evaluate import evaluate, summary
+rows = evaluate(bench_dir, transfer, splits=("test",))
+print(summary(rows))
+```
+
+`transfer(plan, walls, array, freqs, lmax)` returns the model's transfer functions [4, F] from the source to the four
+microphones of the array at `freqs` (Hz): referenced to the free field at 1 m (a direct path of length L gives
+e^{−jkL}/L), time convention e^{jωt}. The model signal is the inverse FFT of `Q` times these functions (100-1700 Hz,
+tapered); the FDTD signal is filtered with the same taper, so that both are band-limited alike. Model and FDTD are
+then windowed from 1.5 ms before `t_first_s` to 3 ms ("early") and 10 ms after it. Per array:
+
+- **level**: model − FDTD in dB, 10 ms window, 200-1500 Hz over the four microphones (and in five bands);
+- **direction**: SRP-PHAT azimuth at 200-1500 Hz of model and FDTD in the early window; the summary counts the
+  arrays within 5°;
+- **phase**: magnitude-weighted median error of the inter-microphone phase differences, 10 ms window;
+- **silent**: the model signal is zero in the window, that is, the model has no path up to `lmax` (image sources
+  behind a corner, for instance): the band-limited signal of any path reaches into the window, even of one that
+  arrives after it.
+
+`lmax` is the path length the reference evaluation keeps (first arrival + 4.5 m, enough for the 10 ms window).
+
+## Reference results (test, final and deep-test)
+
+Arrays without a line of sight to the source, levels in dB (absolute error median / p90 / max and signed mean over the
+arrays that are not silent), directions of the early window within 5° of the FDTD. `test`: 120 plans, 713 arrays;
+`final`: 120 plans, 770 arrays; `deep-test`: 39 plans, 351 arrays. The presets are those of this version (fourth
+order, far corners from 1.5 m and the close pairs without a shared face included;
+[docs/validation.md](../docs/validation.md)).
+
+| model | walls | split | silent | level error | mean | direction within 5° |
+|---|---|---|---|---|---|---|
+| image sources alone (`--preset accurate --kinds spec`) | rigid | test | 270 | 95 of the other 443 are more than 20 dB too low | | 45 |
+| this package, `fast` | rigid | test | 0 | 0.24 / 1.25 / 10.58 | +0.18 | 671 |
+| this package, `accurate` | rigid | test | 0 | 0.23 / 1.24 / 10.45 | +0.17 | 668 |
+| image sources alone | ξ = 18 | test | 270 | 95 of the other 443 are more than 20 dB too low | | 44 |
+| this package, `fast` | ξ = 18 | test | 0 | 0.32 / 1.58 / 9.11 | +0.38 | 675 |
+| this package, `accurate` | ξ = 18 | test | 0 | 0.33 / 1.62 / 8.34 | +0.40 | 674 |
+| image sources alone | rigid | final | 351 | 106 of the other 419 are more than 20 dB too low | | 38 |
+| this package, `fast` | rigid | final | 0 | 0.28 / 1.64 / 8.52 | +0.29 | 714 |
+| this package, `accurate` | rigid | final | 0 | 0.27 / 1.50 / 8.27 | +0.27 | 715 |
+| image sources alone | ξ = 18 | final | 351 | 106 of the other 419 are more than 20 dB too low | | 44 |
+| this package, `fast` | ξ = 18 | final | 0 | 0.36 / 1.90 / 7.16 | +0.51 | 714 |
+| this package, `accurate` | ξ = 18 | final | 0 | 0.36 / 1.86 / 7.18 | +0.53 | 714 |
+| image sources alone | rigid | deep-test | 248 | 24 of the other 103 are more than 20 dB too low | | 8 |
+| this package, `fast` | rigid | deep-test | 0 | 0.45 / 2.42 / 10.96 | +0.04 | 310 |
+| this package, `accurate` | rigid | deep-test | 0 | 0.46 / 2.28 / 10.90 | −0.00 | 309 |
+| image sources alone | ξ = 18 | deep-test | 248 | 25 of the other 103 are more than 20 dB too low | | 12 |
+| this package, `fast` | ξ = 18 | deep-test | 0 | 0.61 / 2.52 / 10.89 | +0.58 | 314 |
+| this package, `accurate` | ξ = 18 | deep-test | 0 | 0.62 / 2.52 / 10.82 | +0.58 | 315 |

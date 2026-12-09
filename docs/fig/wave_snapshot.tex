@@ -1,0 +1,56 @@
+% The figure at the top of the main README: the pressure of a pulse 28 ms after it left the source, image sources
+% alone left of the source and all paths right of it, with a four-microphone array in each side room
+% (examples/wave_snapshot.py; make_data.py: wave_snapshot_field.png, wave_snapshot_plan.tex). With \dark defined, the
+% version for a dark background.
+\documentclass[border=0pt]{standalone}
+\input{style}
+\input{wave_snapshot_plan}
+\ifdefined\dark
+  \definecolor{snapBg}{HTML}{0D1117}\definecolor{snapInk}{HTML}{E6EDF3}\definecolor{snapWall}{HTML}{C9D1D9}
+  \definecolor{snapN2}{HTML}{A9CBF5}\definecolor{snapP2}{HTML}{FFCF9E}
+  \def\snapfield{wave_snapshot_field_dark.png}
+\else
+  \definecolor{snapBg}{HTML}{FFFFFF}\definecolor{snapInk}{HTML}{000000}\definecolor{snapWall}{HTML}{1A1A1A}
+  \definecolor{snapN2}{HTML}{13294B}\definecolor{snapP2}{HTML}{8A3B0C}
+  \def\snapfield{wave_snapshot_field.png}
+\fi
+\definecolor{snapN1}{HTML}{3F6EA8}\definecolor{snapP1}{HTML}{E8833A}    % as the colour map in make_data.py
+\newcommand{\snapttl}{\fontseries{b}\fontsize{11}{13.2}\selectfont}
+\tikzset{snaplab/.style={font=\figlab, text=snapInk, fill=snapBg, fill opacity=0.75, text opacity=1, inner sep=1.2pt,
+  rounded corners=1pt}}
+% a four-microphone array at #1 (drawn larger than it is)
+\newcommand{\snaparray}[1]{\draw[snapInk, line width=0.8pt] (#1) circle[radius=0.3];
+  \foreach \a in {45,135,225,315}{\fill[snapInk] ($(#1)+(\a:0.16)$) circle[radius=1.5pt];}}
+\begin{document}
+\begin{tikzpicture}[x=12mm, y=12mm]
+  \pgfmathsetmacro{\snapWmm}{12*\snapW}
+  \pgfmathsetmacro{\snapHmm}{12*\snapH}
+  \pgfmathsetmacro{\snapAxis}{\snapsrcx}
+  \fill[snapBg] (-0.25,-0.75) rectangle (\snapW+0.25,\snapH+0.85);
+  \begin{scope}
+    \clip (0.1,0.1) rectangle (\snapW-0.1,\snapH-0.1);         % the field ends under the outer walls
+    \node[anchor=south west, inner sep=0] at (0,0)
+      {\includegraphics[width=\snapWmm mm, height=\snapHmm mm]{\snapfield}};
+  \end{scope}
+  \draw[snapInk, line width=0.6pt, dash pattern=on 3pt off 2.2pt] (\snapAxis,0.1) -- (\snapAxis,\snapsrcy-0.3)
+    (\snapAxis,\snapsrcy+0.3) -- (\snapAxis,\snapH-0.1);
+  \begin{scope}[color=snapWall]\snapwalls\end{scope}
+  \fill[snapInk, draw=snapBg, line width=0.9pt] (\snapsrcx,\snapsrcy) circle[radius=2.6pt];
+  \node[snaplab, anchor=west] at (\snapsrcx+0.14,\snapsrcy) {source};
+  \snaparray{1.8,4.4}
+  \snaparray{12.2,4.4}
+  \node[snaplab, anchor=north] at (1.8,4.04) {mic array};
+  \node[snaplab, anchor=north] at (12.2,4.04) {mic array};
+  \node[font=\snapttl, text=snapInk, anchor=base] at (\snapAxis/2,\snapH+0.3) {Image sources alone};
+  \node[font=\snapttl, text=snapInk, anchor=base] at ({(\snapAxis+\snapW)/2},\snapH+0.3) {diffractroom};
+  \draw[snapInk, line width=0.8pt] (0,-0.38) -- (1,-0.38);
+  \draw[snapInk, line width=0.8pt] (0,-0.46) -- (0,-0.30) (1,-0.46) -- (1,-0.30);
+  \node[font=\figlab, text=snapInk, anchor=base west] at (1.08,-0.449) {1 m};
+  % signed pressure after scaling and compression
+  \shade[left color=snapN2, right color=snapBg, middle color=snapN1] (\snapW-1.9,-0.45) rectangle (\snapW-1.1,-0.31);
+  \shade[left color=snapBg, right color=snapP2, middle color=snapP1] (\snapW-1.1,-0.45) rectangle (\snapW-0.3,-0.31);
+  \draw[snapInk, line width=0.4pt] (\snapW-1.9,-0.45) rectangle (\snapW-0.3,-0.31);
+  \node[font=\figlab, text=snapInk, anchor=base east] at (\snapW-1.95,-0.449) {pressure $-$};
+  \node[font=\figlab, text=snapInk, anchor=base west] at (\snapW-0.27,-0.449) {$+$};
+\end{tikzpicture}
+\end{document}

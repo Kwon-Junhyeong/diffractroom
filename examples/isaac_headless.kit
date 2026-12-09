@@ -1,0 +1,20 @@
+# Kit experience for examples/isaac_door.py without a renderer: USD, timeline, PhysX and the occupancy-map generator.
+[package]
+title = "Audio bridge, headless without renderer"
+version = "0.1.0"
+
+[dependencies]
+"omni.usd" = {}
+"omni.kit.usd.layers" = {}
+"omni.timeline" = {}
+"omni.physx" = {}
+"isaacsim.asset.gen.omap" = {}
+"isaacsim.simulation_app" = {}
+"omni.kit.loop-isaac" = {}
+
+[settings.app]
+name = "audio-bridge"
+version = "0.1.0"
+
+[settings.app.exts.folders]
+"++" = ["${exe-path}/../exts", "${exe-path}/../extscache", "${exe-path}/../extsDeprecated"]

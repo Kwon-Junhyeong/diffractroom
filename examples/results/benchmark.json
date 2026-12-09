@@ -1,0 +1,203 @@
+{
+ "freqs": [
+  100.0,
+  1699.0,
+  1600
+ ],
+ "machine": "Intel64 Family 6 Model 186 Stepping 3, GenuineIntel",
+ "numba": true,
+ "runs": [
+  {
+   "preset": "fast",
+   "seed": 202,
+   "array": 0,
+   "los": true,
+   "device": "cpu",
+   "paths_s": 1.5775567999808118,
+   "transfer_s": 48.69683669996448,
+   "n_paths": {
+    "spec": 17,
+    "d1": 293,
+    "d2": 3297,
+    "d3": 1689,
+    "d4": 6949
+   }
+  },
+  {
+   "preset": "fast",
+   "seed": 202,
+   "array": 1,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.9211410999996588,
+   "transfer_s": 188.63090860005468,
+   "n_paths": {
+    "spec": 3,
+    "d1": 225,
+    "d2": 4737,
+    "d3": 1633,
+    "d4": 7116
+   }
+  },
+  {
+   "preset": "fast",
+   "seed": 202,
+   "array": 2,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.7714532000245526,
+   "transfer_s": 47.31072189996485,
+   "n_paths": {
+    "spec": 2,
+    "d1": 103,
+    "d2": 1383,
+    "d3": 833,
+    "d4": 3192
+   }
+  },
+  {
+   "preset": "fast",
+   "seed": 707,
+   "array": 0,
+   "los": true,
+   "device": "cpu",
+   "paths_s": 4.859607299906202,
+   "transfer_s": 130.31135530001484,
+   "n_paths": {
+    "spec": 8,
+    "d1": 219,
+    "d2": 3657,
+    "d3": 3983,
+    "d4": 29307
+   }
+  },
+  {
+   "preset": "fast",
+   "seed": 707,
+   "array": 1,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 3.6827405999647453,
+   "transfer_s": 191.8552232000511,
+   "n_paths": {
+    "spec": 4,
+    "d1": 237,
+    "d2": 4088,
+    "d3": 3854,
+    "d4": 28326
+   }
+  },
+  {
+   "preset": "fast",
+   "seed": 707,
+   "array": 2,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.4546627999516204,
+   "transfer_s": 46.496086600003764,
+   "n_paths": {
+    "spec": 2,
+    "d1": 18,
+    "d2": 255,
+    "d3": 277,
+    "d4": 830
+   }
+  },
+  {
+   "preset": "accurate",
+   "seed": 202,
+   "array": 0,
+   "los": true,
+   "device": "cpu",
+   "paths_s": 1.9555522999726236,
+   "transfer_s": 148.45935420005117,
+   "n_paths": {
+    "spec": 22,
+    "d1": 293,
+    "d2": 3297,
+    "d3": 1689,
+    "d4": 6949
+   }
+  },
+  {
+   "preset": "accurate",
+   "seed": 202,
+   "array": 1,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 1.7183842998929322,
+   "transfer_s": 593.7678958000615,
+   "n_paths": {
+    "spec": 9,
+    "d1": 225,
+    "d2": 4737,
+    "d3": 1633,
+    "d4": 7116
+   }
+  },
+  {
+   "preset": "accurate",
+   "seed": 202,
+   "array": 2,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.6344795000040904,
+   "transfer_s": 182.60091330006253,
+   "n_paths": {
+    "spec": 2,
+    "d1": 103,
+    "d2": 1383,
+    "d3": 833,
+    "d4": 3192
+   }
+  },
+  {
+   "preset": "accurate",
+   "seed": 707,
+   "array": 0,
+   "los": true,
+   "device": "cpu",
+   "paths_s": 10.241437299991958,
+   "transfer_s": 352.351928899996,
+   "n_paths": {
+    "spec": 9,
+    "d1": 219,
+    "d2": 3657,
+    "d3": 3983,
+    "d4": 29307
+   }
+  },
+  {
+   "preset": "accurate",
+   "seed": 707,
+   "array": 1,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 3.4173127999529243,
+   "transfer_s": 318.82319120003376,
+   "n_paths": {
+    "spec": 4,
+    "d1": 237,
+    "d2": 4088,
+    "d3": 3854,
+    "d4": 28326
+   }
+  },
+  {
+   "preset": "accurate",
+   "seed": 707,
+   "array": 2,
+   "los": false,
+   "device": "cpu",
+   "paths_s": 0.40406690002419055,
+   "transfer_s": 81.23132090002764,
+   "n_paths": {
+    "spec": 2,
+    "d1": 18,
+    "d2": 255,
+    "d3": 277,
+    "d4": 830
+   }
+  }
+ ]
+}

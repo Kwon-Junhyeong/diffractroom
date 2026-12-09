@@ -1,0 +1,43 @@
+% examples/moving_array.py: an array drives along y = 4 m past a door while a source plays in the next room. Shaded:
+% out of sight of the source (along the drive the source is in sight for x = 7.65-9.0 m). At every sixth window
+% (0.2 s) the direction of the SRP-PHAT estimate from the signals (orange) and of the straight line to the source
+% (black, dashed).
+\documentclass[border=1mm]{standalone}
+\input{style}
+\begin{document}
+\begin{tikzpicture}
+\begin{axis}[plan, x=0.85cm, y=0.85cm, xmin=0, xmax=12.4, ymin=0, ymax=12.4]
+  % the room below the door without the wedge that the door opens to the source at (3, 9)
+  \fill[cPanel, even odd rule] (axis cs:0.2,0.2) rectangle (axis cs:12.2,6.0)
+    (axis cs:5.7857,6.0) -- (axis cs:6.6,6.0) -- (axis cs:12.2,1.3333) -- (axis cs:12.2,0.2)
+    -- (axis cs:11.1714,0.2) -- cycle;
+  \fill[cSolid, even odd rule] (axis cs:0,0) rectangle (axis cs:12.4,12.4)
+    (axis cs:0.2,0.2) rectangle (axis cs:12.2,12.2);
+  \fill[cSolid] (axis cs:0.2,6.0) rectangle (axis cs:5.6,6.2);
+  \fill[cSolid] (axis cs:6.6,6.0) rectangle (axis cs:12.2,6.2);
+  \draw[black, line width=0.8pt, -{ptip}] (axis cs:0.9,4) -- (axis cs:11.4,4);
+  \addplot[black, line width=0.7pt, dash pattern=on 2pt off 1.4pt, each nth point=6, filter discard warning=false,
+    quiver={u={1.05*(3-\thisrow{x})/sqrt((3-\thisrow{x})^2+25)}, v={1.05*5/sqrt((3-\thisrow{x})^2+25)}}]
+    table[x=x, y expr=4] {moving_array.dat};
+  \addplot[cDr, line width=1.1pt, each nth point=6, filter discard warning=false,
+    quiver={u={1.05*cos(\thisrow{srp})}, v={1.05*sin(\thisrow{srp})},
+      every arrow/.append style={-{Latex[length=1.5mm, width=1.25mm]}}}]
+    table[x=x, y expr=4] {moving_array.dat};
+  \addplot[only marks, mark=*, mark size=1.1pt, black, each nth point=6, filter discard warning=false]
+    table[x=x, y expr=4] {moving_array.dat};
+  \source{axis cs:3,9}
+  \node[font=\figlab, anchor=south] at (axis cs:3,9.25) {source};
+  \draw[black, line width=0.8pt] (axis cs:7.65,3.55) -- (axis cs:9.0,3.55)
+    (axis cs:7.65,3.42) -- (axis cs:7.65,3.68) (axis cs:9.0,3.42) -- (axis cs:9.0,3.68);
+  \node[font=\figlab, anchor=north, align=center] at (axis cs:8.325,3.38) {in sight\\[-1pt]of the source};
+  \node[font=\figlab, anchor=south] at (axis cs:6.1,6.25) {door};
+  \node[font=\figlab, anchor=north west] at (axis cs:0.9,3.6) {array, 0.5 m/s};
+  \node[font=\figlab, anchor=south west] at (axis cs:0.6,5.12) {straight line to the source};
+  \draw[black, line width=0.5pt] (axis cs:5.29,3.0) -- (axis cs:5.29,3.9);
+  \node[font=\figlab, anchor=north] at (axis cs:5.29,3.0) {SRP-PHAT estimate};
+  \draw[black, line width=0.8pt] (axis cs:0.6,0.7) -- (axis cs:1.6,0.7)
+    (axis cs:0.6,0.58) -- (axis cs:0.6,0.82) (axis cs:1.6,0.58) -- (axis cs:1.6,0.82);
+  \node[font=\figlab, anchor=west] at (axis cs:1.68,0.7) {1 m};
+\end{axis}
+\end{tikzpicture}
+\end{document}

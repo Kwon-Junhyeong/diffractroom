@@ -1,0 +1,20 @@
+{
+  "title": "diffractroom: multichannel room impulse responses with edge diffraction on floor plans",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "mit-license",
+  "creators": [
+    {
+      "name": "Kwon, Junhyeong"
+    }
+  ],
+  "keywords": [
+    "acoustics",
+    "room acoustics",
+    "room impulse response",
+    "image source method",
+    "edge diffraction",
+    "microphone array"
+  ],
+  "description": "<p>diffractroom computes multichannel room impulse responses on 2D floor plans, including the sound that reaches a microphone without a line of sight to the source. Image sources give the reflections, edge diffraction at the convex corners of the plan (UTD and Biot-Tolstoy-Medwin edge sources, up to fourth order) gives the sound that bends around corners and through doors, and an optional diffuse tail completes the response. The plan comes from an occupancy grid, a ROS map or a list of wall segments.</p>\n<p>It is for developers who make training data for sound source localization or simulate microphone arrays on robots, where the source is often behind a wall. Besides the responses it gives the direction of the first sound as a label, makes the signals of a moving array block by block, and connects to Isaac Sim.</p>\n<p>The README shows the usage, docs/method.md the models, docs/validation.md the comparison with 3D FDTD and with measurements, and the changelog the changes of each version. Cite the DOI of the version you used.</p>"
+}

@@ -1,0 +1,42 @@
+{
+ "grid": {
+  "shape": [
+   62,
+   62
+  ],
+  "origin": [
+   0.0,
+   0.0
+  ],
+  "equal": true,
+  "seconds": 0.6207778453826904,
+  "differing_cells": 0
+ },
+ "physics": {
+  "seconds_simulated": 4.000000208616257,
+  "seconds": 38.03376078605652,
+  "physics_steps": 240,
+  "samples": 64000,
+  "samples_expected": 64000,
+  "x_from": 7.0,
+  "x_to": 8.991636276245117,
+  "position_error_m": 0.008333206176757812,
+  "response_sets": 19,
+  "max_abs_difference": 1.9306345180533646e-08,
+  "peak": 0.3423598831964793,
+  "position_error_vs_previous_step_m": 0.0
+ },
+ "kinematic": {
+  "seconds_simulated": 4.000000208616257,
+  "seconds": 44.64493656158447,
+  "physics_steps": 240,
+  "samples": 64000,
+  "samples_expected": 64000,
+  "x_from": 7.0,
+  "x_to": 8.991666770540178,
+  "position_error_m": 0.0,
+  "response_sets": 20,
+  "max_abs_difference": 1.5387771876151923e-08,
+  "peak": 0.3408513233830394
+ }
+}

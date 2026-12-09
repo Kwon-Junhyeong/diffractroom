@@ -1,0 +1,53 @@
+% Shared look of the figures in docs/ and the README: lines and marks orange = diffractroom, navy = image sources
+% alone, black = the reference (measurement) and geometry, grey = other methods; shaded = out of sight of the source;
+% all text black, next to what it names. Helvetica 9 pt for titles, axis labels and labels in plans, 8 pt for ticks
+% and labels in plots. Figures are drawn at the width they are shown at (175 mm for about 850 px).
+\usepackage[T1]{fontenc}
+\usepackage{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage[eulergreek]{sansmath}
+\sansmath
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,calc}
+\tikzset{ptip/.tip={Latex[length=1.6mm 2.5, width'=0pt 0.85]}, >={ptip},
+  thr/.style={black, line width=0.8pt, dash pattern=on 1pt off 1.5pt},          % door, thresholds
+  band/.style={draw=none, fill=cPanel}}                                          % shaded range (then \axislines)
+
+\definecolor{cDr}{HTML}{D55E00}       % diffractroom
+\definecolor{cIsm}{HTML}{1F4E79}      % image sources alone
+\definecolor{cOther}{HTML}{8A93A0}    % other methods
+\definecolor{cInk}{HTML}{000000}
+\definecolor{cGrid}{HTML}{D9D9D9}
+\definecolor{cPanel}{HTML}{EEEEEE}    % shaded ranges
+\definecolor{cSolid}{HTML}{1A1A1A}    % walls in plans
+\color{cInk}
+
+\newcommand{\figtick}{\fontsize{8}{9.6}\selectfont}
+\newcommand{\figlab}{\fontsize{9}{10.8}\selectfont}
+\newcommand{\figttl}{\fontseries{b}\fontsize{9}{10.8}\selectfont}
+\pgfplotsset{
+  doc/.style={
+    scale only axis, axis lines=left, axis line style={-, black, line width=1pt},
+    tick style={black, line width=0.8pt}, major tick length=2pt, minor tick length=0pt, tick align=outside,
+    tick label style={font=\figtick, text=cInk},
+    label style={font=\figlab, text=cInk},
+    legend style={font=\figtick, draw=none, fill=none, text=cInk},
+    legend cell align=left,
+    grid=major, major grid style={cGrid, line width=0.4pt},
+    clip mode=individual},
+  plan/.style={scale only axis, hide axis, clip=false},
+  drl/.style={cDr, line width=1.6pt},                                       % diffractroom
+  isml/.style={cIsm, line width=1.1pt},                                     % image sources alone
+  refl/.style={black, line width=1pt},                                      % measurement
+  geol/.style={black, line width=1pt, dash pattern=on 2.6pt off 1.8pt},     % geometry (straight line)
+}
+% panel title "(a) Title" in bold at the upper left, outside the axis: \panel{a} or \panel[Title]{a}
+\newcommand{\panel}[2][]{\node[font=\figttl, text=cInk, anchor=south west, inner sep=0pt]
+  at ([yshift=3pt]rel axis cs:0,1) {(#2)\ifx\relax#1\relax\else\ #1\fi};}
+% the axis lines of doc drawn again, over shaded ranges that reach the edge of the axis
+\newcommand{\axislines}{\draw[black, line width=1pt] (rel axis cs:0,1) -- (rel axis cs:0,0) -- (rel axis cs:1,0);}
+% a source: a black dot with a white rim
+\newcommand{\source}[1]{\fill[cSolid, draw=white, line width=0.9pt] (#1) circle[radius=2.4pt];}

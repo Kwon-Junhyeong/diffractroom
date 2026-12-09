@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use diffractroom, please cite it using these metadata."
+title: "diffractroom: multichannel room impulse responses with edge diffraction on floor plans"
+type: software
+authors:
+  - family-names: "Kwon"
+    given-names: "Junhyeong"
+version: 0.1.0
+license: MIT
+keywords:
+  - acoustics
+  - room acoustics
+  - room impulse response
+  - image source method
+  - edge diffraction
+  - microphone array

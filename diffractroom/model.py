@@ -1,0 +1,920 @@
+"""Path lists and transfer functions between a source and receivers of a room.
+
+Paths (all legs straight in the plan once unfolded, walls vertical so z is unaffected):
+
+    specular            S -> walls* -> R
+    single diffraction  S -> walls* -> C -> walls* -> R
+    double diffraction  S -> walls* -> Ca -> walls* -> Cb -> walls* -> R      (Ca == Cb needs a wall in between)
+    third order         S -> C0 -> Ca -> Cb -> R  or  S -> Ca -> Cb -> C2 -> R, (Ca, Cb) a close pair sharing a face;
+                        optionally S -> Ca -> Cb -> Cc -> R through three close corners (T)
+    fourth order        a close pair with a second close pair or two far corners: P P, P C C, C P C, C C P; three
+                        close corners with a far corner: C T, T C (optional)
+
+A reflection on a face of C right before or after C is excluded: the wedge coefficient already holds it. The floor
+(z = 0) and the ceiling (z = H) are unfolded into z-images of the source. Amplitudes: plane-wave reflection
+coefficients of locally reacting walls of real specific impedance xi (or rigid), Kouyoumjian-Pathak UTD with the
+Malyuzhinets correction for absorbing faces, second-order BTM for close corner pairs (or all pairs) with the
+Tiberio-Pelosi-Manara factors of the impedance wedge.
+"""
+import math
+
+import numpy as np
+from scipy.special import wofz
+
+from . import impedance
+from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, torch, utd_D
+from .geometry import C_SOUND
+from .paths import PathFinder
+
+FC_WEIGHT = 550.0                     # frequency (Hz) of the face weights
+BTM_SB_FADE = math.radians(10.0)      # BTM face factors faded out near the incident shadow boundary
+
+
+def _once(paths, pair_length):
+    """Each chain of corners and legs once: of the readings (kind, corners, legs) of the same chain, the one with the
+    smallest pair_length(kind, legs) (the first found on a tie), in the order the chains were first found."""
+    best = {}
+    for p in paths:
+        key = (p[1], tuple(map(id, p[2])))
+        s = pair_length(p[0], p[2])
+        if key not in best or s < best[key][0] - 1e-12:
+            best[key] = (s, p)
+    return [v[1] for v in best.values()]
+
+
+def z_images(zs, H, mz):
+    """(height, number of floor and ceiling reflections) of every image of a source at height zs, |m| <= mz."""
+    out = []
+    for m in range(-mz, mz + 1):
+        out.append((2 * m * H + zs, 2 * abs(m)))
+        out.append((2 * m * H - zs, abs(2 * m - 1)))
+    return out
+
+
+class Model:
+    """Plan paths and transfer functions from a source to receivers.
+
+    A transfer function G(f) multiplies the source spectrum referenced to 1 m: the free field is e^{-jkL} / L (time
+    convention e^{j w t}). `Room` builds the model from a preset (`presets.model_kwargs`).
+
+    Parameters
+    ----------
+    geo : Geometry
+        Walls and corners of the plan.
+    H : float
+        Height of the ceiling above the floor, m.
+    max_order : int, optional
+        Wall reflections of a specular path.
+    max_order_diff : int, optional
+        Wall reflections per leg of a diffraction path.
+    max_len : float, optional
+        Longest plan path length searched, m.
+    mz : int, optional
+        Order of the floor/ceiling images: heights 2 m H + zs and 2 m H - zs for |m| <= mz (`z_images`), every
+        image up to 2 mz reflections and one with 2 mz + 1 (mz = 0: the direct path and the floor reflection).
+    xi : float or None, optional
+        Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
+    btm : bool, optional
+        Second-order BTM for corner pairs whose middle leg runs without reflection along a face both share or is
+        shorter than btm_near, UTD for the others; False: UTD for every pair and no third- or fourth-order paths.
+    btm_near : float, optional
+        Middle leg below which a pair is integrated by BTM, m.
+    btm_span : float, optional
+        Half length of the edge integration around the stationary points, m.
+    btm_ppw : float, optional
+        Edge grid points per wavelength at the highest frequency.
+    btm_margin : float, optional
+        BTM points arriving up to lmax + btm_margin are summed, m (all BTM terms but the second pair of a
+        fourth-order chain of two pairs, which is summed whole).
+    order3 : bool, optional
+        Third-order diffraction through a close pair and a far corner (unfolded leg at least d3_far); needs btm.
+    mod3 : int, optional
+        Wall reflections per leg of third- and fourth-order paths.
+    d3_far : float, optional
+        Shortest leg to a far corner, m.
+    order4 : bool, optional
+        Fourth-order chains (`_paths4`); needs btm.
+    triples : bool, optional
+        Chains through three close corners (both links free and shorter than d3_far) by third-order BTM, alone and,
+        with order4, with a far corner (`_paths_triples`); needs btm and order3.
+    pairs : {"face", "close"}, optional
+        Close pairs of third and fourth order: two corners sharing a face, or also two corners joined by a free leg
+        shorter than d3_far, e.g. the two jambs of a door (`_pairs`).
+    device : str or torch.device, optional
+        Torch device; default cuda when available.
+    backend : {"torch", "numpy"}, optional
+        Default "torch" when PyTorch is installed; "numpy" computes UTD only (btm=False).
+    use_numba : bool, optional
+        Compiled path search; default when numba is installed.
+
+    Raises
+    ------
+    ValueError
+        If pairs or backend is unknown, or BTM is asked of the numpy backend.
+    ImportError
+        If BTM or the torch backend is asked for without PyTorch, or use_numba=True without numba.
+    """
+
+    def __init__(self, geo, H, max_order=6, max_order_diff=3, max_len=16.0, mz=4, xi=None, btm=True,
+                 btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
+                 order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None):
+        self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
+        self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
+        self.mod = max_order_diff
+        self.btm, self.btm_near, self.btm_span = bool(btm), btm_near, btm_span
+        self.btm_ppw, self.btm_margin = btm_ppw, btm_margin
+        self.order3, self.mod3, self.d3_far = bool(order3), mod3, d3_far
+        self.order4, self.triples = bool(order4), bool(triples)
+        if pairs not in ("face", "close"):
+            raise ValueError("pairs (third_order_pairs) must be 'face' or 'close'")
+        self.pairs = pairs
+        self._to_c, self._mids = {}, {}       # legs source -> corners (last source), corner -> corner
+        if self.btm:
+            require_torch()
+        if backend is None:
+            backend = "torch" if torch is not None else "numpy"
+        if backend not in ("torch", "numpy"):
+            raise ValueError("backend must be 'torch' or 'numpy'")
+        if backend == "torch":
+            require_torch()
+        elif self.btm:
+            raise ValueError("the numpy backend computes UTD diffraction only: pass double_diffraction='utd', or "
+                             "backend='torch' for the BTM terms")
+        self.backend = backend
+        if backend == "torch":
+            self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = "cpu"
+
+    def _mid_legs(self, ca, cb, Lp):
+        """Legs from corner ca to corner cb up to Lp (m). Those of a longer search serve a shorter one, filtered by
+        length: every image of a path up to Lp lies within Lp of its end, so they are the legs a search up to Lp
+        finds, in the same order. A longer limit renews them, and with them the close links built from them."""
+        key = (ca, cb, self.mod)
+        got = self._mids.get(key)
+        if got is None or got[0] < Lp:
+            A, B = self.g.corners[ca], self.g.corners[cb]
+            if got is not None:
+                self._close_key = None
+            got = self._mids[key] = (Lp, self.pf.legs(A.pos, B.pos, self.mod, exclude_first=A.faces,
+                                                       exclude_last=B.faces, max_len=Lp))
+        return got[1] if got[0] == Lp else [lg for lg in got[1] if lg.length <= Lp]
+
+    def _far(self, lg):
+        """Is the corner at the other end of leg lg far enough for the UTD corner of a third-order path? A long leg
+        along a shared face counts too (e.g. a corridor corner and a door jamb on the same wall); it gets the
+        factor 1/2 of a leg along a face (see _along)."""
+        return lg.length >= self.d3_far
+
+    def _along(self, ca, cb, lg):
+        A, B = self.g.corners[ca], self.g.corners[cb]
+        return bool(not lg.walls and A.faces & B.faces)
+
+    def _pairs(self, Lp):
+        """Close pairs (ca, cb, middle leg) of third and fourth order: two corners sharing a face, with the free leg
+        along it; with pairs="close" also any two corners joined by a free leg shorter than d3_far (e.g. the two
+        jambs of a door)."""
+        nC = len(self.g.corners)
+        out = [(ca, cb, lm) for ca in range(nC) for cb in range(nC)
+               if ca != cb and self.g.corners[ca].faces & self.g.corners[cb].faces
+               for lm in self._mid_legs(ca, cb, Lp) if not lm.walls]
+        if self.pairs == "close":
+            have = {(ca, cb, id(lm)) for ca, cb, lm in out}
+            out += [(ca, cb, lm) for ca, links in enumerate(self._close_links(Lp)) for cb, lm in links
+                    if (ca, cb, id(lm)) not in have]
+        return out
+
+    def _pair_weight(self, ca, cb, lm):
+        """1/2 for a pair whose middle leg runs along the face both corners share, else 1."""
+        return 0.5 if self._along(ca, cb, lm) else 1.0
+
+    def _paths3(self, to_c, from_c, Lp):
+        """Third-order paths: (1, (c0, ca, cb), (l0, l1, lm, l3)) = S -> c0 (far, UTD) -> ca -> cb (close pair, see
+        _pairs) -> R, and (2, (ca, cb, c2), (l0, lm, l2, l3)) = S -> ca -> cb -> c2 (far) -> R."""
+        nC = len(self.g.corners)
+        short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
+        pairs = self._pairs(Lp)
+        out = []
+        for ca, cb, lm in pairs:
+            for c0 in range(nC):                                    # far corner before the pair
+                if c0 in (ca, cb) or not to_c[c0] or not from_c[cb]:
+                    continue
+                for l1 in short(self._mid_legs(c0, ca, Lp)):
+                    if not self._far(l1):
+                        continue
+                    for l0 in short(to_c[c0]):
+                        h = l0.length + l1.length + lm.length
+                        if h > Lp:
+                            continue
+                        out += [(1, (c0, ca, cb), (l0, l1, lm, l3)) for l3 in short(from_c[cb])
+                                if h + l3.length <= Lp]
+            for c2 in range(nC):                                    # far corner after the pair
+                if c2 in (ca, cb) or not from_c[c2] or not to_c[ca]:
+                    continue
+                for l2 in short(self._mid_legs(cb, c2, Lp)):
+                    if not self._far(l2):
+                        continue
+                    for l0 in short(to_c[ca]):
+                        h = l0.length + lm.length + l2.length
+                        if h > Lp:
+                            continue
+                        out += [(2, (ca, cb, c2), (l0, lm, l2, l3)) for l3 in short(from_c[c2])
+                                if h + l3.length <= Lp]
+        # a chain whose two links both qualify (both along a shared face, both at least d3_far long) is found twice,
+        # as far corner + pair and as pair + far corner: it is kept once, with the shorter link as the pair
+        return _once(out, lambda t, legs: legs[2].length if t == 1 else legs[1].length)
+
+    D4_ANCHOR = {"PP": 0, "PCC": 0, "CPC": 1, "CCP": 2}     # first corner of the BTM pair in the chain
+    D4_FAR = {"PCC": (2, 3), "CPC": (0, 3), "CCP": (0, 1)}  # positions of the far corners (UTD)
+
+    def _paths4(self, to_c, from_c, Lp, L4, src2, rec2):
+        """Fourth-order paths (pattern, (c0, c1, c2, c3), (g0, g1, g2, g3, g4)), corner ci between legs gi and gi+1:
+        chains of close pairs P (two corners sharing a face, the middle leg along it) and far corners C in the orders
+        PP (two doors), PCC, CPC and CCP, up to mod3 reflections per leg, every leg between two units at least d3_far
+        long, plan length up to L4. The shortest free paths from the source and to the receiver bound the search."""
+        g = self.g
+        nC = len(g.corners)
+        if not nC:
+            return []
+        P = g._cpos
+        skey = (float(src2[0]), float(src2[1]))
+        if getattr(self, "_ds_key", None) != skey:
+            self._ds_key, self._ds = skey, g.corner_distances(src2)
+        DS, DR = self._ds, g.corner_distances(rec2)
+        dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
+        short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
+        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and lg.length >= self.d3_far]
+        mid = lambda a, b: self._mid_legs(a, b, Lp)
+        pairs = self._pairs(Lp)
+        has_to = np.array([bool(to_c[c]) for c in range(nC)])
+        has_from = np.array([bool(from_c[c]) for c in range(nC)])
+        out = []
+
+        def tails(c, h):
+            return [lg for lg in short(from_c[c]) if h + lg.length <= L4]
+
+        def after(c, h, used, need_from):
+            """Corners c2 that a far leg from corner c can reach within the bound, then the legs."""
+            ok = h + dist[c] + DR <= L4
+            if need_from:
+                ok &= has_from
+            for c2 in np.flatnonzero(ok):
+                if c2 in used:
+                    continue
+                for lg in far(mid(c, c2)):
+                    if h + lg.length + DR[c2] <= L4:
+                        yield int(c2), lg
+
+        for ca, cb, lm in pairs:
+            if DS[ca] + lm.length + DR[cb] > L4:
+                continue
+            # the pair first: PP and PCC
+            for l0 in short(to_c[ca]):
+                h1 = l0.length + lm.length
+                if h1 + DR[cb] > L4:
+                    continue
+                for cc, cd, lm2 in pairs:
+                    if cc in (ca, cb) or cd in (ca, cb) or not from_c[cd]:
+                        continue
+                    if h1 + dist[cb, cc] + lm2.length + DR[cd] > L4:
+                        continue
+                    for lg in far(mid(cb, cc)):
+                        h2 = h1 + lg.length + lm2.length
+                        if h2 + DR[cd] <= L4:
+                            out += [("PP", (ca, cb, cc, cd), (l0, lm, lg, lm2, l4)) for l4 in tails(cd, h2)]
+                for c2, l2 in after(cb, h1, (ca, cb), False):
+                    for c3, l3 in after(c2, h1 + l2.length, (ca, cb, c2), True):
+                        h3 = h1 + l2.length + l3.length
+                        out += [("PCC", (ca, cb, c2, c3), (l0, lm, l2, l3, l4)) for l4 in tails(c3, h3)]
+            # a far corner before the pair: CPC and CCP
+            ok0 = has_to & (DS + dist[:, ca] + lm.length + DR[cb] <= L4)
+            for c0 in np.flatnonzero(ok0):
+                c0 = int(c0)
+                if c0 in (ca, cb):
+                    continue
+                for l0 in short(to_c[c0]):
+                    for l1 in far(mid(c0, ca)):
+                        h = l0.length + l1.length + lm.length
+                        if h + DR[cb] > L4:
+                            continue
+                        for c3, l2 in after(cb, h, (c0, ca, cb), True):
+                            out += [("CPC", (c0, ca, cb, c3), (l0, l1, lm, l2, l4))
+                                    for l4 in tails(c3, h + l2.length)]
+                    h0 = l0.length
+                    ok1 = h0 + dist[c0] + dist[:, ca] + lm.length + DR[cb] <= L4
+                    for c1 in np.flatnonzero(ok1):
+                        c1 = int(c1)
+                        if c1 in (c0, ca, cb):
+                            continue
+                        for l1 in far(mid(c0, c1)):
+                            for l2 in far(mid(c1, ca)):
+                                h = h0 + l1.length + l2.length + lm.length
+                                if h + DR[cb] <= L4:
+                                    out += [("CCP", (c0, c1, ca, cb), (l0, l1, l2, lm, l4)) for l4 in tails(cb, h)]
+        # a chain that more than one pattern describes (links along shared faces that are also at least d3_far long)
+        # is kept once: in the reading whose pair links are shortest
+        pair_links = {"PP": (1, 3), "PCC": (1,), "CPC": (2,), "CCP": (3,)}
+        return _once(out, lambda pat, legs: sum(legs[i].length for i in pair_links[pat]))
+
+    def _close_links(self, Lp):
+        """Per corner the (corner, leg) pairs it reaches by a free leg shorter than d3_far (and up to Lp)."""
+        key = (Lp if Lp < self.d3_far else math.inf, self.mod, self.d3_far)
+        if getattr(self, "_close_key", None) != key:
+            P = self.g._cpos
+            nC = len(self.g.corners)
+            dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1]) if nC else np.zeros((0, 0))
+            close = [[] for _ in range(nC)]
+            for ca in range(nC):
+                for cb in np.flatnonzero(dist[ca] < self.d3_far):
+                    if cb != ca:
+                        close[ca] += [(int(cb), lg) for lg in self._mid_legs(ca, int(cb), Lp)
+                                      if not lg.walls and lg.length < self.d3_far]
+            self._close_key, self._close = key, close
+        return self._close
+
+    def _paths_triples(self, to_c, from_c, Lp, L4, src2, rec2):
+        """Chains through three close corners (ca, cb, cc), both links free and shorter than d3_far (so no pair and
+        far corner reading of them exists): third order (3, (ca, cb, cc), (l0, l1, l2, l3)) and, with order4, a far
+        corner (leg at least d3_far) before or after them, ("CT", (c0, ca, cb, cc), (g0, .., g4)) and
+        ("TC", (ca, cb, cc, c3), (g0, .., g4)); up to mod3 reflections per outer leg, plan length up to L4. -> (third-
+        order list, fourth-order list)."""
+        g = self.g
+        nC = len(g.corners)
+        if not nC:
+            return [], []
+        P = g._cpos
+        skey = (float(src2[0]), float(src2[1]))
+        if getattr(self, "_ds_key", None) != skey:
+            self._ds_key, self._ds = skey, g.corner_distances(src2)
+        DS, DR = self._ds, g.corner_distances(rec2)
+        dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
+        short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
+        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and lg.length >= self.d3_far]
+        close = self._close_links(Lp)
+        t3, t4 = [], []
+        for ca in range(nC):
+            for cb, l1 in close[ca]:
+                for cc, l2 in close[cb]:
+                    core = l1.length + l2.length
+                    if cc == ca or DS[ca] + core + DR[cc] > L4:
+                        continue
+                    for l0 in short(to_c[ca]):                              # the triple alone, and a far corner after
+                        h = l0.length + core
+                        if h + DR[cc] > L4:
+                            continue
+                        t3 += [(3, (ca, cb, cc), (l0, l1, l2, l3)) for l3 in short(from_c[cc]) if h + l3.length <= L4]
+                        if not self.order4:
+                            continue
+                        for c3 in np.flatnonzero(h + dist[cc] + DR <= L4):
+                            c3 = int(c3)
+                            if c3 in (ca, cb, cc) or not from_c[c3]:
+                                continue
+                            for lg in far(self._mid_legs(cc, c3, Lp)):
+                                h2 = h + lg.length
+                                t4 += [("TC", (ca, cb, cc, c3), (l0, l1, l2, lg, l4)) for l4 in short(from_c[c3])
+                                       if h2 + l4.length <= L4]
+                    if not self.order4 or not from_c[cc]:
+                        continue
+                    for c0 in np.flatnonzero(DS + dist[:, ca] + core + DR[cc] <= L4):   # a far corner before
+                        c0 = int(c0)
+                        if c0 in (ca, cb, cc) or not to_c[c0]:
+                            continue
+                        for l0 in short(to_c[c0]):
+                            for lg in far(self._mid_legs(c0, ca, Lp)):
+                                h = l0.length + lg.length + core
+                                if h + DR[cc] > L4:
+                                    continue
+                                t4 += [("CT", (c0, ca, cb, cc), (l0, lg, l1, l2, l4)) for l4 in short(from_c[cc])
+                                       if h + l4.length <= L4]
+        return t3, t4
+
+    def pair_kind(self, ca, cb, lm):
+        """0: UTD; 1: BTM (middle leg, unfolded, shorter than btm_near: close corners, or a corner and the image of
+        a close corner in a wall between them); 2: BTM with the middle leg along the shared face (factor 1/2)."""
+        if not self.btm:
+            return 0
+        if self.shares_face(ca, cb, lm):
+            return 2
+        return 1 if lm.length < self.btm_near else 0
+
+    def shares_face(self, ca, cb, lm):
+        """The middle leg of the pair runs without reflection along the face the two corners share (a wall end, a
+        door jamb): such a leg lies on a shadow boundary of both corners and the pair counts with the factor 1/2,
+        by UTD as by BTM."""
+        A, B = self.g.corners[ca], self.g.corners[cb]
+        return bool(not lm.walls and A.faces & B.faces)
+
+    def paths(self, src2, rec2, near=None, slack=0.1, lmax=None, max_len=None):
+        """Plan paths between src2 and rec2 (grid frame, m): dict kind -> list of path descriptions, kinds "spec",
+        "d1", "d2", "d3" (with order3) and "d4" (with order4). Combinations whose plan length exceeds max_len (m,
+        default that of the PathFinder) are left out, fourth-order ones also when longer than lmax (3D, m; no path is
+        shorter in the plan). near: a point within slack (m) of rec2, e.g. the centre of its microphone array, so that
+        the microphones of one array share the image trees. The legs from the source to the corners and between
+        corners are kept for later calls."""
+        g, pf = self.g, self.pf
+        src2, rec2 = np.asarray(src2, float), np.asarray(rec2, float)
+        Lp = pf.max_len if max_len is None else float(max_len)
+        out = {"spec": [], "d1": [], "d2": []}
+        out["spec"] = pf.legs(src2, rec2, near=near, slack=slack, max_len=Lp)
+        skey = (float(src2[0]), float(src2[1]), self.mod)      # the last source, its longest search (see _mid_legs)
+        if skey not in self._to_c or self._to_c[skey][0] < Lp:
+            self._to_c = {skey: (Lp, {ci: pf.legs(src2, cn.pos, self.mod, exclude_last=cn.faces, max_len=Lp)
+                                      for ci, cn in enumerate(g.corners)})}
+        Ls, to_c = self._to_c[skey]
+        if Ls > Lp:
+            to_c = {ci: [lg for lg in legs if lg.length <= Lp] for ci, legs in to_c.items()}
+        from_c = {}
+        for ci, cn in enumerate(g.corners):
+            from_c[ci] = pf.legs(cn.pos, rec2, self.mod, exclude_first=cn.faces, near=near, slack=slack, max_len=Lp)
+            for l1 in to_c[ci]:
+                for l2 in from_c[ci]:
+                    if l1.length + l2.length <= Lp:
+                        out["d1"].append((ci, l1, l2))
+        for ca, A in enumerate(g.corners):
+            if not to_c[ca]:
+                continue
+            for cb, B in enumerate(g.corners):
+                if not from_c[cb]:
+                    continue
+                for lm in self._mid_legs(ca, cb, Lp):
+                    if ca == cb and not lm.walls:
+                        continue
+                    for l1 in to_c[ca]:
+                        if l1.length + lm.length > Lp:
+                            continue
+                        for l3 in from_c[cb]:
+                            if l1.length + lm.length + l3.length <= Lp:
+                                out["d2"].append((ca, cb, l1, lm, l3))
+        L4 = Lp if lmax is None else min(Lp, lmax)
+        if self.order3 and self.btm:
+            out["d3"] = self._paths3(to_c, from_c, Lp)
+        if self.order4 and self.btm:
+            out["d4"] = self._paths4(to_c, from_c, Lp, L4, src2, rec2)
+        if self.triples and self.order3 and self.btm:
+            t3, t4 = self._paths_triples(to_c, from_c, Lp, L4, src2, rec2)
+            out["d3"] += t3
+            if self.order4:
+                out["d4"] += t4
+        return out
+
+    @staticmethod
+    def first_length(src, rec, paths):
+        """Shortest 3D length (m) of the paths, source at its own height (no floor or ceiling reflection)."""
+        dz = rec[2] - src[2]
+        Ls = [math.hypot(lg.length, dz) for lg in paths["spec"]]
+        Ls += [math.hypot(l1.length + l2.length, dz) for _, l1, l2 in paths["d1"]]
+        Ls += [math.hypot(l1.length + lm.length + l3.length, dz) for _, _, l1, lm, l3 in paths["d2"]]
+        for kind in ("d3", "d4"):
+            Ls += [math.hypot(sum(lg.length for lg in legs), dz) for _, _, legs in paths.get(kind, [])]
+        return min(Ls) if Ls else math.inf
+
+    def _refl_np(self, c):
+        """Plane-wave reflection coefficient (xi c - 1) / (xi c + 1) at incidence cosines c."""
+        c = np.asarray(c, float)
+        if self.xi is None:
+            return np.ones_like(c)
+        return (self.xi * c - 1.0) / (self.xi * c + 1.0)
+
+    def _refl_prod(self, C, frac):
+        """Product of the wall reflection coefficients: C [P, M] in-plane incidence cosines (nan = none), frac [P, Z]
+        horizontal fraction of the 3D direction -> [P, Z]."""
+        if self.xi is None or C.shape[1] == 0:
+            return np.ones(frac.shape)
+        Cx = C[:, None, :] * frac[:, :, None]
+        return np.prod(np.where(np.isnan(Cx), 1.0, self._refl_np(np.nan_to_num(Cx))), axis=2)
+
+    @staticmethod
+    def _legs_arrays(groups):
+        """groups: list over paths of tuples of legs -> (C [P, M] cosines nan-padded, product of the leg weights [P],
+        no-reflection flags [P])."""
+        cos = [sum((lg.cos_in for lg in legs), ()) for legs in groups]
+        M = max((len(c) for c in cos), default=0)
+        C = np.full((len(groups), M), np.nan)
+        for i, c in enumerate(cos):
+            C[i, :len(c)] = c
+        w = np.array([math.prod(lg.weight for lg in legs) for legs in groups], float)
+        noref = np.array([not any(lg.walls for lg in legs) for legs in groups], bool)
+        return C, w, noref
+
+    def _graze(self, ph, php, sb):
+        """Faces along which the source or receiver side runs exactly, or on which the source or receiver lies:
+        (face 0, face n) boolean arrays. Such a face is taken as rigid: near the edge the field along it is that
+        of a hard face."""
+        g0 = (np.abs(np.sin(php)) * sb < 1e-6) | (ph < 1e-6)
+        gn = (np.abs(np.sin(1.5 * np.pi - ph)) * sb < 1e-6) | (np.abs(php - 1.5 * np.pi) < 1e-6)
+        return g0, gn
+
+    def face_W(self, c, d):
+        """Weight (0 = rigid .. 1 = plane-wave absorbing face) of a wedge face seen at incidence cosine c over a
+        distance d (m): |1 - F(w)| of the spherical-wave boundary loss factor at FC_WEIGHT, clipped to [0, 1], with
+        the numerical distance w = sqrt(j k d / 2) (c + 1 / xi). Small when the face is short or grazed, 1 far away."""
+        k = 2 * np.pi * FC_WEIGHT / C_SOUND
+        w = np.sqrt(1j * k * np.asarray(d, float) / 2) * (np.asarray(c, float) + 1.0 / self.xi)
+        F = 1 + 1j * np.sqrt(np.pi) * w * wofz(w)
+        return np.clip(np.abs(1 - F), 0.0, 1.0)
+
+    def edge_weights(self, ph, php, sb, ci, s_in, s_out):
+        """(W0, Wn): weights of face 0 and face n of the edges. Each face is seen by the source side (php, leg s_in)
+        and/or the receiver side (ph, leg s_out); the face counts as rigid as far as either side grazes it at a short
+        distance (minimum of the two weights). The distance is the face length, at most the leg on that side. A side
+        that cannot see the face does not count; a face along which a leg runs exactly is rigid."""
+        ph, php, sb = (np.asarray(v, float) for v in (ph, php, sb))
+        fl = self.g.face_len[np.asarray(ci, int)]
+        s_in, s_out = np.asarray(s_in, float), np.asarray(s_out, float)
+        g0, gn = self._graze(ph, php, sb)
+        big = np.ones_like(ph)
+        # face 0 (phi = 0): seen from angles below pi; face n (phi = 1.5 pi): from angles above pi / 2
+        w0s = np.where(php < np.pi, self.face_W(np.abs(np.sin(php)) * sb, np.minimum(fl[:, 0], s_in)), big)
+        w0r = np.where(ph < np.pi, self.face_W(np.abs(np.sin(ph)) * sb, np.minimum(fl[:, 0], s_out)), big)
+        wns = np.where(php > 0.5 * np.pi, self.face_W(np.abs(np.sin(1.5 * np.pi - php)) * sb,
+                                                      np.minimum(fl[:, 1], s_in)), big)
+        wnr = np.where(ph > 0.5 * np.pi, self.face_W(np.abs(np.sin(1.5 * np.pi - ph)) * sb,
+                                                     np.minimum(fl[:, 1], s_out)), big)
+        W0 = np.where(g0, 0.0, np.minimum(w0s, w0r))
+        Wn = np.where(gn, 0.0, np.minimum(wns, wnr))
+        return W0, Wn
+
+    def utd_faces(self, ph, php, sb, ci, s_in, s_out):
+        """(R0, Rn, delta) of the UTD with the face weights: R = 1 + W (R_plane - 1) and the Malyuzhinets correction
+        mixed bilinearly over the four face states, eta' = 1 / (xi sin beta)."""
+        ph, php, sb = (np.asarray(v, float) for v in (ph, php, sb))
+        if self.xi is None:
+            one = np.ones_like(ph)
+            return one, one, np.zeros_like(ph)
+        W0, Wn = self.edge_weights(ph, php, sb, ci, s_in, s_out)
+        eta = 1.0 / (self.xi * np.maximum(sb, 1e-3))
+        z = np.zeros_like(ph)
+        R0 = 1 + W0 * (self._refl_np(np.abs(np.sin(php)) * sb) - 1)
+        Rn = 1 + Wn * (self._refl_np(np.abs(np.sin(1.5 * np.pi - ph)) * sb) - 1)
+        dl = (W0 * Wn * impedance.delta(ph, php, eta, eta) + W0 * (1 - Wn) * impedance.delta(ph, php, eta, z)
+              + (1 - W0) * Wn * impedance.delta(ph, php, z, eta))
+        return R0, Rn, dl
+
+    def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
+        """BTM term factors (T1, T2 of A, T1, T2 of B) with the same face weights as the UTD (edge_weights): the
+        Tiberio-Pelosi-Manara factors of the four face states mixed bilinearly. sS, s0, sR: 3D legs source -> A,
+        A -> B, B -> receiver."""
+        tS, tA, tB, tR, sinb = (np.asarray(v, float) for v in (tS, tA, tB, tR, sinb))
+        if self.xi is None:
+            one = np.ones_like(tS)
+            return one, one, one, one
+        eta = 1.0 / (self.xi * np.maximum(sinb, 1e-3))
+        z = np.zeros_like(tS)
+        out = []
+        for php, ph, ci, si, so in ((tS, tA, ca, sS, s0), (tB, tR, cb, s0, sR)):
+            W0, Wn = self.edge_weights(ph, php, sinb, ci, si, so)
+            Taa = impedance.tpm_T(ph, php, eta, eta)
+            Ta0 = impedance.tpm_T(ph, php, eta, z)
+            Tan = impedance.tpm_T(ph, php, z, eta)
+            # near the incident shadow boundary of the edge its field is half the incident wave whatever the faces
+            # (T1 -> 1 there); the term-wise factors, applied off the apex too, are faded out there
+            dsb = np.abs(np.abs(ph - php) - np.pi)
+            fade = 1 - np.exp(-(dsb / BTM_SB_FADE) ** 2)
+            for i in (0, 1):
+                T = (1 - W0) * (1 - Wn) + W0 * (1 - Wn) * Ta0[i] + (1 - W0) * Wn * Tan[i] + W0 * Wn * Taa[i]
+                out.append(1 + fade * (T - 1))
+        return tuple(out)
+
+    def _triple_items(self, sel, A, hs, m, zi, zr, zfac):
+        """Third-order BTM items (diffraction.btm3_weighted) of the chains sel [(kind, corners, legs)] whose three
+        close corners start at corner A[n] of the chain, for the z-images kept by the mask m [P, Z]: (items, sin beta
+        [P, Z], function taking per-path values to the kept entries). Every leg between two corners of the chain
+        that runs along a face they share has the factor 1/2."""
+        g = self.g
+        Ht = hs.sum(1)[:, None]
+        sinb = Ht / np.hypot(Ht, (zr - zi)[None, :])
+        C, w, _ = self._legs_arrays([gs for _, _, gs in sel])
+        half = np.array([0.5 ** sum(self._along(cs[i - 1], cs[i], gs[i]) for i in range(1, len(cs)))
+                         for _, cs, gs in sel])
+        r = (w * half)[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
+        P_ = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
+        ia = np.arange(len(sel))
+        X = np.cumsum(hs, 1)
+        ang_in = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_]].virt_a) for n_ in ia]
+        ang_out = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_] + 1].virt_b) for n_ in ia]
+        tS, tA, tB0, tB1, tC, tR = ang_in(A), ang_out(A), ang_in(A + 1), ang_out(A + 1), ang_in(A + 2), ang_out(A + 2)
+        rS, d0, d1, rR = X[ia, A], hs[ia, A + 1], hs[ia, A + 2], Ht[:, 0] - X[ia, A + 2]
+        cA, cB, cC = (P_([sel[n_][1][A[n_] + j] for n_ in ia]).astype(int) for j in range(3))
+        sb = sinb[m]
+        fA0, fAn, fB0, fBn = self.btm_faces(P_(tS), P_(tA), P_(tB0), P_(tB1), sb, cA, cB, P_(rS) / sb, P_(d0) / sb,
+                                            P_(d1) / sb)
+        _, _, fC0, fCn = self.btm_faces(P_(tB0), P_(tB1), P_(tC), P_(tR), sb, cB, cC, P_(d0) / sb, P_(d1) / sb,
+                                        P_(rR) / sb)
+        items = np.stack([P_(rS), P_(d0), P_(d1), P_(rR), np.broadcast_to(zi[None, :], m.shape)[m],
+                          np.full(int(m.sum()), zr), P_(tS), P_(tA), P_(tB0), P_(tB1), P_(tC), P_(tR), r[m],
+                          fA0, fAn, fB0, fBn, fC0, fCn], 1)
+        return items, sinb, P_
+
+    def transfer(self, f, src, rec, paths, lmax=np.inf, dtype=None, chunk_elems=1.5e6):
+        """G(f) of the paths between src and rec (grid frame, (x, y, z) in m), by kind: dict "spec", "d1", "d2",
+        "d3", "d4" -> [F] complex. Paths longer than lmax (3D, m) are skipped; BTM points up to lmax + btm_margin are
+        summed. All paths and z-images are evaluated at once in chunks of about chunk_elems path x frequency values.
+        dtype: float64 by default on the CPU, float32 on a GPU (torch backend)."""
+        if self.backend == "torch":
+            xp = torch
+            dev = torch.device(self.device)
+            dt = dtype or (torch.float64 if dev.type == "cpu" else torch.float32)
+            ct = torch.complex128 if dt == torch.float64 else torch.complex64
+            T = lambda x: torch.tensor(x, dtype=dt, device=dev)
+            TC = lambda x: torch.tensor(x, dtype=ct, device=dev)
+            zeros = lambda n: torch.zeros(n, dtype=ct, device=dev)
+            to_np = lambda v: v.cpu().numpy().astype(complex)
+        else:
+            xp, dev, dt = np, None, None
+            T = lambda x: np.asarray(x, np.float64)
+            TC = lambda x: np.asarray(x, np.complex128)
+            zeros = lambda n: np.zeros(n, np.complex128)
+            to_np = lambda v: np.asarray(v, complex)
+        fa = np.asarray(f, float)
+        nf = len(fa)
+        if not nf or fa.max() < 1.0:                   # all of it would be set to 0 below (no BTM grid for it)
+            return {key: np.zeros(nf, complex) for key in ("spec", "d1", "d2", "d3", "d4")}
+        k = T(np.maximum(2 * np.pi * fa / C_SOUND, 1e-6))
+        rows = max(1, int(chunk_elems // max(nf, 1)))
+        zs, zr = src[2], rec[2]
+        Z = np.array(z_images(zs, self.H, self.mz), float)
+        zi, nzr = Z[:, 0], Z[:, 1]
+        dzv = zr - zi
+        parts = {key: zeros(nf) for key in ("spec", "d1", "d2", "d3", "d4")}
+        g = self.g
+        lc = lmax + self.btm_margin if np.isfinite(lmax) else None
+
+        def zfac(frac):
+            return self._refl_np(np.sqrt(np.clip(1 - frac ** 2, 0, None))) ** nzr[None, :]
+
+        def phase_sum(amp, L, extra=None):
+            """sum over rows of amp e^{-jkL} (times extra(rows) [n, F] if given) -> [F]."""
+            out = zeros(nf)
+            for s0 in range(0, len(amp), rows):
+                a = T(amp[s0:s0 + rows])
+                Lc = T(L[s0:s0 + rows])
+                term = a[:, None] * xp.exp(-1j * k[None, :] * Lc[:, None])
+                if extra is not None:
+                    term = term * extra(slice(s0, s0 + rows))
+                out += term.sum(0)
+            return out
+
+        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
+            return utd_D(xp, k, T(phs[sl]), T(phps[sl]), T(Ls[sl]), T(sbs[sl]), T(R0p[sl]), T(Rnp[sl]),
+                         delta=T(dlp[sl]))
+
+        Pz = np.broadcast_to
+        # specular
+        sp = paths["spec"]
+        if sp:
+            lp = np.array([lg.length for lg in sp])
+            C, w, _ = self._legs_arrays([(lg,) for lg in sp])
+            L = np.hypot(lp[:, None], dzv[None, :])
+            frac = lp[:, None] / L
+            m = L <= lmax
+            amp = w[:, None] * self._refl_prod(C, frac) * zfac(frac) / L
+            parts["spec"] += phase_sum(amp[m], L[m])
+        # single diffraction
+        d1 = paths["d1"]
+        if d1:
+            ds = np.array([l1.length for _, l1, _ in d1])
+            dr = np.array([l2.length for _, _, l2 in d1])
+            ph = np.array([g.corners[ci].phi(*l2.virt_b) for ci, _, l2 in d1])
+            php = np.array([g.corners[ci].phi(*l1.virt_a) for ci, l1, _ in d1])
+            C, w, _ = self._legs_arrays([(l1, l2) for _, l1, l2 in d1])
+            dsr = (ds + dr)[:, None]
+            m = np.hypot(dsr, dzv[None, :]) <= lmax
+            sinb0 = dsr / np.hypot(dsr, dzv[None, :])
+            spv = np.hypot(ds[:, None], dzv[None, :] * ds[:, None] / dsr)
+            sv = np.hypot(dr[:, None], dzv[None, :] * dr[:, None] / dsr)
+            Lu = sv * spv * sinb0 ** 2 / (sv + spv)
+            amp = w[:, None] * self._refl_prod(C, sinb0) * zfac(sinb0) / np.sqrt(sv * spv * (sv + spv))
+            phm, phpm = Pz(ph[:, None], m.shape)[m], Pz(php[:, None], m.shape)[m]
+            sb, Lum = sinb0[m], Lu[m]
+            cim = Pz(np.array([ci for ci, _, _ in d1])[:, None], m.shape)[m]
+            R0, Rn, dl = self.utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
+            parts["d1"] += phase_sum(amp[m], (sv + spv)[m], lambda sl: utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl))
+        # double diffraction
+        d2 = paths["d2"]
+        btm_rows = []
+        if d2:
+            kinds = np.array([self.pair_kind(ca, cb, lm) for ca, cb, _, lm, _ in d2])
+            along = np.array([self.shares_face(ca, cb, lm) for ca, cb, _, lm, _ in d2])
+            cA = np.array([ca for ca, _, _, _, _ in d2])
+            cB = np.array([cb for _, cb, _, _, _ in d2])
+            h1 = np.array([l1.length for _, _, l1, _, _ in d2])[:, None]
+            h2 = np.array([lm.length for _, _, _, lm, _ in d2])[:, None]
+            h3 = np.array([l3.length for _, _, _, _, l3 in d2])[:, None]
+            pa = np.array([g.corners[ca].phi(*lm.virt_b) for ca, _, _, lm, _ in d2])
+            pap = np.array([g.corners[ca].phi(*l1.virt_a) for ca, _, l1, _, _ in d2])
+            pb = np.array([g.corners[cb].phi(*l3.virt_b) for _, cb, _, _, l3 in d2])
+            pbp = np.array([g.corners[cb].phi(*lm.virt_a) for _, cb, _, lm, _ in d2])
+            C, w, noref = self._legs_arrays([(l1, lm, l3) for _, _, l1, lm, l3 in d2])
+            Hh = h1 + h2 + h3
+            dzr = dzv[None, :]
+            m = np.hypot(Hh, dzr) <= lmax
+            s1, s2, s3 = (np.hypot(h, dzr * h / Hh) for h in (h1, h2, h3))
+            sinb = Hh / np.hypot(Hh, dzr)
+            r = w[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
+            kd = Pz(kinds[:, None], m.shape)
+            mu = m & (kd == 0)                                      # UTD pairs
+            if mu.any():
+                L1 = (s1 * s2 * sinb ** 2 / (s1 + s2))[mu]
+                L2 = (s3 * (s1 + s2) * sinb ** 2 / (s1 + s2 + s3))[mu]
+                spread = ((1 / s1) * np.sqrt(s1 / (s2 * (s1 + s2))) * np.sqrt((s1 + s2) / (s3 * (s1 + s2 + s3))))[mu]
+                sb = sinb[mu]
+                A_ = [Pz(x[:, None], m.shape)[mu] for x in (pa, pap, pb, pbp)]
+                Ra0, Ran, dla = self.utd_faces(A_[0], A_[1], sb, Pz(cA[:, None], m.shape)[mu], s1[mu], s2[mu])
+                Rb0, Rbn, dlb = self.utd_faces(A_[2], A_[3], sb, Pz(cB[:, None], m.shape)[mu], s2[mu], s3[mu])
+                DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
+                                 * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb))
+                half = np.where(Pz(along[:, None], m.shape)[mu], 0.5, 1.0)    # leg along a shared face
+                parts["d2"] += phase_sum(half * r[mu] * spread, (s1 + s2 + s3)[mu], DD)
+            mb = m & (kd > 0)                                       # BTM pairs
+            if mb.any():
+                cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
+                cols.append(Pz(zi[None, :], m.shape)[mb])
+                cols.append(np.full(int(mb.sum()), zr))
+                for x in (pap, pa, pbp, pb):
+                    cols.append(Pz(x[:, None], m.shape)[mb])
+                cols.append(np.where(kd[mb] == 2, 0.5, 1.0) * r[mb])
+                cols += list(self.btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
+                                            Pz(cA[:, None], m.shape)[mb], Pz(cB[:, None], m.shape)[mb],
+                                            s1[mb], s2[mb], s3[mb]))
+                cols.append(Pz(noref[:, None], m.shape)[mb].astype(float))
+                btm_rows = np.stack(cols, 1)
+        if len(btm_rows):
+            # two groups of BTM sums: paths with wall reflections (column 14 = 0) and without (1)
+            for flag in (0.0, 1.0):
+                sub = btm_rows[btm_rows[:, 14] == flag, :14]
+                if len(sub):
+                    G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc, ppw=self.btm_ppw)
+                    parts["d2"] += TC(G)
+        # third order: far corner (UTD) + close pair (BTM), see _paths3
+        d3 = [p for p in paths.get("d3", []) if p[0] in (1, 2)] if (self.order3 and self.btm) else []
+        if d3 and np.any(np.hypot(np.array([sum(lg.length for lg in legs) for _, _, legs in d3])[:, None],
+                                  dzv[None, :]) <= lmax):
+            hs = np.array([[lg.length for lg in legs] for _, _, legs in d3])          # plan lengths [P, 4]
+            Ht = hs.sum(1)[:, None]
+            dzr = dzv[None, :]
+            m = np.hypot(Ht, dzr) <= lmax
+            sinb = Ht / np.hypot(Ht, dzr)                                              # [P, Z]
+            C, w, _ = self._legs_arrays([legs for _, _, legs in d3])
+            half = np.array([0.5 if self._along(*((cs[0], cs[1]) if t == 1 else (cs[1], cs[2])),
+                                                legs[1] if t == 1 else legs[2]) else 1.0 for t, cs, legs in d3])
+            pw = np.array([self._pair_weight(*((cs[1], cs[2], legs[2]) if t == 1 else (cs[0], cs[1], legs[1])))
+                           for t, cs, legs in d3])
+            r = (pw * w * half)[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
+            cor = lambda i: g.corners[i]
+            rS, d0, rR, tS, tA, tB, tR, ph, php, iin, iout, cf, cpa, cpb = ([] for _ in range(14))
+            for t, cs, legs in d3:
+                if t == 1:
+                    c0, ca, cb = cs
+                    l0, l1, lm, l3 = legs
+                    rS.append(l0.length + l1.length), d0.append(lm.length), rR.append(l3.length)
+                    tS.append(cor(ca).phi(*l1.virt_a)), tR.append(cor(cb).phi(*l3.virt_b))
+                    php.append(cor(c0).phi(*l0.virt_a)), ph.append(cor(c0).phi(*l1.virt_b))
+                    iin.append(0), iout.append(1)
+                    cf.append(c0), cpa.append(ca), cpb.append(cb)
+                else:
+                    ca, cb, c2 = cs
+                    l0, lm, l2, l3 = legs
+                    rS.append(l0.length), d0.append(lm.length), rR.append(l2.length + l3.length)
+                    tS.append(cor(ca).phi(*l0.virt_a)), tR.append(cor(cb).phi(*l2.virt_b))
+                    php.append(cor(c2).phi(*l2.virt_a)), ph.append(cor(c2).phi(*l3.virt_b))
+                    iin.append(2), iout.append(3)
+                    cf.append(c2), cpa.append(ca), cpb.append(cb)
+                tA.append(cor(ca).phi(*lm.virt_b)), tB.append(cor(cb).phi(*lm.virt_a))
+            P3 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
+            sb = sinb[m]
+            hin = P3(hs[np.arange(len(d3)), iin])
+            hout = P3(hs[np.arange(len(d3)), iout])
+            s_in, s_out = hin / sb, hout / sb                                         # 3D legs at the far corner
+            Lu = s_in * s_out / (s_in + s_out) * sb ** 2
+            phm, phpm = P3(ph), P3(php)
+            R0, Rn, dl = self.utd_faces(phm, phpm, sb, P3(cf).astype(int), s_in, s_out)
+            corr = np.sqrt((s_in + s_out) / (s_in * s_out))
+            items = np.stack([P3(rS), P3(d0), P3(rR), np.broadcast_to(zi[None, :], m.shape)[m],
+                              np.full(int(m.sum()), zr), P3(tS), P3(tA), P3(tB), P3(tR), r[m],
+                              *self.btm_faces(P3(tS), P3(tA), P3(tB), P3(tR), sb, P3(cpa).astype(int),
+                                              P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
+            fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
+            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
+                                        ppw=self.btm_ppw).to(ct)
+        # fourth order (see _paths4): the first pair of the chain by BTM on the unfolded legs; a far corner by its UTD
+        # coefficient and spreading over the legs to the chain's end (source or receiver side) and to the next unit
+        # towards the pair, as in third order; a second pair by its own BTM transfer function on those legs divided
+        # by the free field over them. In the ray limit this is the exact cascade.
+        d4 = paths.get("d4", []) if (self.order4 and self.btm) else []
+        for group in (("PP",), ("PCC", "CPC", "CCP")):
+            sel = [p for p in d4 if p[0] in group]
+            if not sel:
+                continue
+            hs = np.array([[lg.length for lg in gs] for _, _, gs in sel])               # plan legs [P, 5]
+            Ht = hs.sum(1)[:, None]
+            dzr = dzv[None, :]
+            m = np.hypot(Ht, dzr) <= lmax
+            if not m.any():
+                continue
+            X = np.cumsum(hs, 1)                                                         # X[:, i]: at corner i
+            sinb = Ht / np.hypot(Ht, dzr)
+            C, w, _ = self._legs_arrays([gs for _, _, gs in sel])
+            ia = np.arange(len(sel))
+            A = np.array([self.D4_ANCHOR[pat] for pat, _, _ in sel])
+            half = np.ones(len(sel))
+            for n_, (pat, cs, gs) in enumerate(sel):
+                for i in {1, 2, 3} - {A[n_] + 1} - ({3} if pat == "PP" else set()):     # legs between two units
+                    if self._along(cs[i - 1], cs[i], gs[i]):
+                        half[n_] *= 0.5
+            pw = np.array([self._pair_weight(cs[A[n_]], cs[A[n_] + 1], gs[A[n_] + 1])
+                           for n_, (_, cs, gs) in enumerate(sel)])
+            r = (pw * w * half)[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
+            cor = lambda i: g.corners[i]
+            phi = lambda n_, i, lg, end: cor(sel[n_][1][i]).phi(*(lg.virt_a if end == "a" else lg.virt_b))
+            tS = [phi(n_, A[n_], sel[n_][2][A[n_]], "a") for n_ in ia]
+            tA = [phi(n_, A[n_], sel[n_][2][A[n_] + 1], "b") for n_ in ia]
+            tB = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 1], "a") for n_ in ia]
+            tR = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 2], "b") for n_ in ia]
+            rS, d0, rR = X[ia, A], hs[ia, A + 1], Ht[:, 0] - X[ia, A + 1]
+            P4 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
+            sb = sinb[m]
+            cpa = np.array([sel[n_][1][A[n_]] for n_ in ia])
+            cpb = np.array([sel[n_][1][A[n_] + 1] for n_ in ia])
+            items = np.stack([P4(rS), P4(d0), P4(rR), np.broadcast_to(zi[None, :], m.shape)[m],
+                              np.full(int(m.sum()), zr), P4(tS), P4(tA), P4(tB), P4(tR), r[m],
+                              *self.btm_faces(P4(tS), P4(tA), P4(tB), P4(tR), sb, P4(cpa).astype(int),
+                                              P4(cpb).astype(int), P4(rS) / sb, P4(d0) / sb, P4(rR) / sb)], 1)
+            if group == ("PP",):
+                # the second pair (corners 2, 3): BTM from the first pair's far corner to the receiver
+                zl = np.broadcast_to(zi[None, :], m.shape) + (zr - zi[None, :]) * X[:, 1:2] / Ht   # [P, Z]
+                u = [phi(n_, 2, sel[n_][2][2], "a") for n_ in ia], [phi(n_, 2, sel[n_][2][3], "b") for n_ in ia], \
+                    [phi(n_, 3, sel[n_][2][3], "a") for n_ in ia], [phi(n_, 3, sel[n_][2][4], "b") for n_ in ia]
+                c2 = np.array([sel[n_][1][2] for n_ in ia])
+                c3 = np.array([sel[n_][1][3] for n_ in ia])
+                g2, g3, g4 = hs[:, 2], hs[:, 3], hs[:, 4]
+                pw2 = [self._pair_weight(sel[n_][1][2], sel[n_][1][3], sel[n_][2][3]) for n_ in ia]
+                loc = np.stack([P4(g2), P4(g3), P4(g4), zl[m], np.full(int(m.sum()), zr), *(P4(x) for x in u),
+                                P4(pw2),
+                                *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
+                                                P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
+                G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw)
+                Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
+                Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
+                fac = lambda sl: Hrel[sl]
+            else:
+                slots = []
+                for j in (0, 1):
+                    ii = np.array([self.D4_FAR[sel[n_][0]][j] for n_ in ia])
+                    hin = np.where(ii < A, X[ia, ii], hs[ia, ii])
+                    hout = np.where(ii < A, hs[ia, ii + 1], Ht[:, 0] - X[ia, ii])
+                    s_in, s_out = P4(hin) / sb, P4(hout) / sb
+                    php_ = P4([phi(n_, ii[n_], sel[n_][2][ii[n_]], "a") for n_ in ia])
+                    ph_ = P4([phi(n_, ii[n_], sel[n_][2][ii[n_] + 1], "b") for n_ in ia])
+                    cj = P4([sel[n_][1][ii[n_]] for n_ in ia]).astype(int)
+                    R0, Rn, dl = self.utd_faces(ph_, php_, sb, cj, s_in, s_out)
+                    slots.append((ph_, php_, s_in * s_out / (s_in + s_out) * sb ** 2, R0, Rn, dl,
+                                  np.sqrt((s_in + s_out) / (s_in * s_out))))
+
+                def fac(sl, slots=slots, sb=sb):
+                    out_ = None
+                    for ph_, php_, Lu_, R0, Rn, dl, corr_ in slots:
+                        t = T(corr_[sl])[:, None] * utd_t(ph_, php_, Lu_, sb, sl, R0, Rn, dl)
+                        out_ = t if out_ is None else out_ * t
+                    return out_
+            parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
+                                                      ppw=self.btm_ppw).to(ct)
+        # three close corners (close_triples, see _paths_triples): third-order BTM on the unfolded legs, alone (third
+        # order) or with a far corner by its UTD coefficient as in third order (fourth order)
+        for kind, sel, anchor in (("d3", [p for p in paths.get("d3", []) if p[0] == 3], 0),
+                                  ("d4", [p for p in paths.get("d4", []) if p[0] in ("CT", "TC")], None)):
+            if not (sel and self.triples and self.btm):
+                continue
+            hs = np.array([[lg.length for lg in gs] for _, _, gs in sel])
+            Ht = hs.sum(1)[:, None]
+            m = np.hypot(Ht, dzv[None, :]) <= lmax
+            if not m.any():
+                continue
+            A = np.array([anchor if anchor is not None else (1 if p[0] == "CT" else 0) for p in sel])
+            items, sinb, P_ = self._triple_items(sel, A, hs, m, zi, zr, zfac)
+            fac = None
+            if kind == "d4":
+                ia = np.arange(len(sel))
+                X = np.cumsum(hs, 1)
+                ii = np.where(A == 1, 0, 3)                                                  # the far corner
+                hin = np.where(ii < A, X[ia, ii], hs[ia, ii])
+                hout = np.where(ii < A, hs[ia, ii + 1], Ht[:, 0] - X[ia, ii])
+                sb = sinb[m]
+                s_in, s_out = P_(hin) / sb, P_(hout) / sb
+                cor = lambda n_, i, lg, end: g.corners[sel[n_][1][i]].phi(*(lg.virt_a if end == "a" else lg.virt_b))
+                php_ = P_([cor(n_, ii[n_], sel[n_][2][ii[n_]], "a") for n_ in ia])
+                ph_ = P_([cor(n_, ii[n_], sel[n_][2][ii[n_] + 1], "b") for n_ in ia])
+                cj = P_([sel[n_][1][ii[n_]] for n_ in ia]).astype(int)
+                R0, Rn, dl = self.utd_faces(ph_, php_, sb, cj, s_in, s_out)
+                Lu = s_in * s_out / (s_in + s_out) * sb ** 2
+                corr = np.sqrt((s_in + s_out) / (s_in * s_out))
+
+                def fac(sl, ph_=ph_, php_=php_, Lu=Lu, sb=sb, R0=R0, Rn=Rn, dl=dl, corr=corr):
+                    return T(corr[sl])[:, None] * utd_t(ph_, php_, Lu, sb, sl, R0, Rn, dl)
+            parts[kind] = parts[kind] + btm3_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
+                                                      ppw=self.btm_ppw).to(ct)
+        out = {}
+        for key, v in parts.items():
+            v = to_np(v)
+            v[fa < 1.0] = 0
+            out[key] = v
+        return out

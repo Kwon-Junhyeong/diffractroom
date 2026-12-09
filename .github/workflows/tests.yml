@@ -1,0 +1,103 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      # CPU build of PyTorch (the default Linux wheel carries CUDA libraries the runners cannot use)
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e . pytest numba pillow
+      - run: python -m pytest -q
+
+  # without the optional dependencies: Python path search, PGM maps only
+  minimal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e . pytest
+      - run: python -m pytest -q
+
+  # oldest supported Python
+  python310:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -e . pytest numba
+      - run: python -m pytest -q
+
+  # Windows and macOS only once the repository is public (free there; billed minutes on a private repository)
+  other-os:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install torch numba
+      - run: python -m pip install -e . pytest
+      - run: python -m pytest -q
+
+  # the wheel as pip installs it: the tests of the sdist without its copy of the package, and the README examples
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install "$(ls dist/*.whl)[all]" pytest
+      - name: tests of the sdist on the installed wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          tar xzf "$GITHUB_WORKSPACE"/dist/*.tar.gz
+          cd diffractroom-*/
+          rm -r diffractroom
+          ls tests/data/reference.npz examples/scenes.py benchmark/evaluate.py CITATION.cff CHANGELOG.md
+          python -m pytest -q
+      - name: README examples on the installed wheel (all but the training loop and Isaac Sim)
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - "$GITHUB_WORKSPACE/README.md" <<'PY'
+          import re, sys
+          blocks = re.findall(r"```python\n(.*?)```", open(sys.argv[1], encoding="utf-8").read(), re.S)
+          for b in blocks:
+              compile(b, "README.md", "exec")
+          run = [b for b in blocks if "Room.random(" not in b and "diffractroom.isaac" not in b]
+          exec(compile("\n".join(run), "README.md", "exec"), {})
+          print("ran %d of %d blocks" % (len(run), len(blocks)))
+          PY

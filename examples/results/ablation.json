@@ -1,0 +1,164 @@
+[
+ {
+  "seed": 707,
+  "source": [
+   5.1000000000000005,
+   4.9,
+   1.4
+  ],
+  "centre": [
+   2.7,
+   1.1,
+   0.2
+  ],
+  "first_arrival": {
+   "length": 4.671741089479864,
+   "delay": 0.013620236412477739,
+   "azimuth": 45.0,
+   "corners": 1,
+   "kind": "d1",
+   "modelled": true
+  },
+  "relative_db": {
+   "image sources": -0.759742451778715,
+   "+ single diffraction": 0.4714893454923512,
+   "+ double diffraction, UTD": 0.06824668455964478,
+   "engine": 0.0
+  }
+ },
+ {
+  "seed": 707,
+  "source": [
+   5.1000000000000005,
+   4.9,
+   1.4
+  ],
+  "centre": [
+   7.5,
+   9.700000000000001,
+   0.2
+  ],
+  "first_arrival": {
+   "length": 7.550445314935533,
+   "delay": 0.022012960101852865,
+   "azimuth": -29.05460409907714,
+   "corners": 2,
+   "kind": "d2",
+   "modelled": true
+  },
+  "relative_db": {
+   "image sources": -274.18858676217815,
+   "+ single diffraction": 1.67022801581561,
+   "+ double diffraction, UTD": 0.9336456095904495,
+   "engine": 0.0
+  }
+ },
+ {
+  "seed": 707,
+  "source": [
+   5.1000000000000005,
+   4.9,
+   1.4
+  ],
+  "centre": [
+   1.5,
+   3.1,
+   0.2
+  ],
+  "first_arrival": {
+   "length": 6.2455726062547825,
+   "delay": 0.018208666490538726,
+   "azimuth": -45.0,
+   "corners": 2,
+   "kind": "d2",
+   "modelled": true
+  },
+  "relative_db": {
+   "image sources": 3.9366071102084064,
+   "+ single diffraction": -1.1076648085810135,
+   "+ double diffraction, UTD": 1.1284415298057109,
+   "engine": 0.0
+  }
+ },
+ {
+  "seed": 708,
+  "source": [
+   4.7,
+   4.3,
+   1.4
+  ],
+  "centre": [
+   11.5,
+   6.300000000000001,
+   0.2
+  ],
+  "first_arrival": {
+   "length": 9.590313423392569,
+   "delay": 0.027960097444293203,
+   "azimuth": -136.68468431789628,
+   "corners": 3,
+   "kind": "d3",
+   "modelled": true
+  },
+  "relative_db": {
+   "image sources": -267.99117568762756,
+   "+ single diffraction": -14.182786334038312,
+   "+ double diffraction, UTD": -0.5795300268280172,
+   "engine": 0.0
+  }
+ },
+ {
+  "seed": 708,
+  "source": [
+   4.7,
+   4.3,
+   1.4
+  ],
+  "centre": [
+   1.9000000000000001,
+   2.3000000000000003,
+   0.2
+  ],
+  "first_arrival": {
+   "length": 3.7392016769588654,
+   "delay": 0.010901462615040424,
+   "azimuth": 22.380135051959567,
+   "corners": 1,
+   "kind": "d1",
+   "modelled": true
+  },
+  "relative_db": {
+   "image sources": 0.3128753140993181,
+   "+ single diffraction": -0.49201340397464843,
+   "+ double diffraction, UTD": 0.25160642370503705,
+   "engine": 0.0
+  }
+ },
+ {
+  "seed": 708,
+  "source": [
+   4.7,
+   4.3,
+   1.4
+  ],
+  "centre": [
+   9.1,
+   4.7,
+   0.2
+  ],
+  "first_arrival": {
+   "length": 6.835537950424128,
+   "delay": 0.01992868207120737,
+   "azimuth": -122.9052429229879,
+   "corners": 3,
+   "kind": "d3",
+   "modelled": true
+  },
+  "relative_db": {
+   "image sources": -270.95014726496794,
+   "+ single diffraction": -16.2681584687639,
+   "+ double diffraction, UTD": -2.041257693161299,
+   "engine": 0.0
+  }
+ }
+]

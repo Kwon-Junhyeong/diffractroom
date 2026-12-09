@@ -1,0 +1,12 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+examples/output/
+*.aux
+*.log
+*.fls
+*.fdb_latexmk
+*.synctex.gz
