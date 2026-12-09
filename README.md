@@ -211,7 +211,8 @@ function instead.
 
 ## Citation
 
-Kwon, J. diffractroom: multichannel room impulse responses with edge diffraction on floor plans. The metadata are in
+Kwon, J. diffractroom: multichannel room impulse responses with edge diffraction on floor plans. Zenodo.
+[doi:10.5281/zenodo.25023329](https://doi.org/10.5281/zenodo.25023329). The metadata are in
 [CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/CITATION.cff).
 
 ## License
