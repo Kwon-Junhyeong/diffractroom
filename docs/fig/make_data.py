@@ -1,7 +1,7 @@
 """Data of the figures in docs/fig from the results of the examples (examples/results, and the field of
 wave_snapshot.py in examples/output) and, given its path, from the comparison with the measured responses of the
-meeting room and the hallway (cmp_accurate_xi0_w0.1.json in the data set of the paper: "accurate", rigid walls 0.1 m
-thick)."""
+meeting room and the hallway (measured_coupled_rooms/cmp_accurate_xi0_w0.1.json in paper.zip of the data set of the
+paper, doi:10.5281/zenodo.25019241: "accurate", rigid walls 0.1 m thick)."""
 import json
 import os
 import sys

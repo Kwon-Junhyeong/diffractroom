@@ -5,7 +5,7 @@ measured through three doors in two buildings (a meeting room and a hallway, an 
 long hallway) and with an independent FDTD data set of the first two rooms. This page summarizes what was compared,
 how, and the results. The FDTD data of the random floor plans are the benchmark of this package
 ([benchmark/README.md](../benchmark/README.md)); the scripts and result files behind the other numbers are in the data
-set of the accompanying paper.
+set of the accompanying paper, [doi:10.5281/zenodo.25019241](https://doi.org/10.5281/zenodo.25019241).
 
 ## Setup
 
