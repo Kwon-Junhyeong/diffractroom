@@ -97,7 +97,9 @@ Arrays without a line of sight to the source, levels in dB (absolute error media
 arrays that are not silent), directions of the early window within 5° of the FDTD. `test`: 120 plans, 713 arrays;
 `final`: 120 plans, 770 arrays; `deep-test`: 39 plans, 351 arrays. The presets are those of this version (fourth
 order, far corners from 1.5 m and the close pairs without a shared face included;
-[docs/validation.md](../docs/validation.md)).
+[docs/validation.md](../docs/validation.md)). They were computed on a GPU, where the package computes in float32 by
+default; on a CPU it computes in float64, which on the 288 arrays of `dev` changed the broadband level of single arrays
+by up to 0.16 dB and the medians by up to 0.006 dB.
 
 | model | walls | split | silent | level error | mean | direction within 5° |
 |---|---|---|---|---|---|---|
