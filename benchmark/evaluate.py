@@ -137,7 +137,8 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     missing = [n for n in ("manifest.csv", "source.npz", "plans") if not os.path.exists(os.path.join(bench_dir, n))]
     if missing:
         raise FileNotFoundError("%s has no %s: bench_dir is the folder of the benchmark data that holds manifest.csv, "
-                                "source.npz and plans/ (benchmark/README.md)" % (bench_dir, ", ".join(missing)))
+                                "source.npz and plans/, from benchmark.zip of doi:10.5281/zenodo.25019241 "
+                                "(benchmark/README.md)" % (bench_dir, ", ".join(missing)))
     bad = sorted(set(walls) - {"rigid", "xi18"})
     if bad:
         raise ValueError("unknown wall condition(s) %s: use rigid and xi18" % ", ".join(bad))
