@@ -4,7 +4,7 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-10
 
 ### Added
 
