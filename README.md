@@ -4,8 +4,8 @@ Multichannel room impulse responses from 2D floor plans, with the edge diffracti
 and around corners to microphones out of sight of the source.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot_dark.png">
-  <img alt="A sound pulse in a corridor and three rooms: with image sources alone no path reaches the side room; with diffractroom the pulse bends around the door jambs and reaches a four-microphone array in the side room" src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.1.0/docs/fig/wave_snapshot_dark.png">
+  <img alt="A sound pulse in a corridor and three rooms: with image sources alone no path reaches the side room; with diffractroom the pulse bends around the door jambs and reaches a four-microphone array in the side room" src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.1.0/docs/fig/wave_snapshot.png">
 </picture>
 
 A pulse 28 ms after it left the source, 1.2 m above the floor of a plan that is mirror-symmetric about the dashed
@@ -19,7 +19,7 @@ scale for both halves (`examples/wave_snapshot.py`).
   arrays out of sight of the source is within a median of 0.29 dB of a finite-difference time-domain (FDTD)
   simulation, and the direction of the first sound is within 5° at 1675 of them; image sources alone leave 882 of
   them silent. On 120 more plans, generated and evaluated once after the presets were fixed, the median is 0.28 dB
-  ([validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#random-floor-plans)).
+  ([validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/docs/validation.md#random-floor-plans)).
 - **Against measurements.** With one gain fitted where the source is in view and the onset detected in each response,
   the early level out of sight is within a median of 0.63 dB of the measured one behind a door from a meeting room
   into a hallway (103 source-receiver pairs, McKenzie et al. 2021) and 1.22 dB behind a door from an office into a
@@ -29,7 +29,7 @@ scale for both halves (`examples/wave_snapshot.py`).
   and the cause was not tested; with one array orientation fitted in view the median direction error behind the
   first door is 3.0°, and 518 of the 667 directions in the second building are within 5° (276 with the calibration
   of the array alone)
-  ([validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#measured-responses)).
+  ([validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/docs/validation.md#measured-responses)).
 
 Image sources give the reflections, edge diffraction at the convex corners of the plan (edge sources of the uniform
 theory of diffraction, UTD, and of Biot-Tolstoy-Medwin, BTM, up to fourth order) gives the sound that bends around
@@ -112,7 +112,7 @@ was validated on axis-aligned plans with 0.2 m cells; noisy scans should be clea
 | `"quick"` | as `"fast"` without fourth order, with far corners from 3 m and close pairs only along one face | 0.14-0.37 |
 
 Transfer time: the median time per array relative to that of `"fast"`, on a GPU and on a CPU
-([speed](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed)). `"fast"` and
+([speed](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/docs/validation.md#speed)). `"fast"` and
 `"accurate"` are about equally close to the FDTD on the random plans; `"accurate"` is closer behind corner pairs far
 apart, such as the two bends of a corridor. `"quick"`, for large training sets, leaves out paths that matter deep in
 the shadow. Every parameter can be overridden (`Room(occ, preset="accurate", max_reflections=5)`);
@@ -163,7 +163,7 @@ comes from the door, not along the straight line to the source, and a steered-re
 the signals follows it within a median of 7° (shaded: out of sight of the source; orange: the estimate every 0.6 m of
 the drive; dashed: the straight line to the source):
 
-<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/moving_array.png" width="540" alt="Plan of two rooms joined by a door, a source in one and an array driving along the other: out of sight of the source the SRP-PHAT directions turn toward the door, away from the straight lines to the source">
+<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.1.0/docs/fig/moving_array.png" width="540" alt="Plan of two rooms joined by a door, a source in one and an array driving along the other: out of sight of the source the SRP-PHAT directions turn toward the door, away from the straight lines to the source">
 
 `diffractroom.isaac` connects the engine to Isaac Sim (checked with 6.0.1): `room_from_stage` makes the `Room` from
 the collision shapes of the stage, and `IsaacAudio` makes the signals of an array mounted on a prim at every physics
@@ -200,20 +200,20 @@ function instead.
 
 ## Documentation
 
-- [docs/method.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md): the models and
+- [docs/method.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/docs/method.md): the models and
   equations, with references.
-- [docs/validation.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md): the
+- [docs/validation.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/docs/validation.md): the
   comparisons with FDTD and with measurements, the choice of the presets, the larger errors and the speed.
-- [benchmark/](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md): the FDTD floor-plan
+- [benchmark/](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/benchmark/README.md): the FDTD floor-plan
   benchmark and its evaluation script.
-- [examples/](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md): corner, door,
+- [examples/](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/examples/README.md): corner, door,
   ablation, training data, moving array, Isaac Sim and ROS 2, speed.
 
 ## Citation
 
 Kwon, J. diffractroom: multichannel room impulse responses with edge diffraction on floor plans. The metadata are in
-[CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CITATION.cff).
+[CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/CITATION.cff).
 
 ## License
 
-MIT (see [LICENSE](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/LICENSE)).
+MIT (see [LICENSE](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/LICENSE)).
