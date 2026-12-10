@@ -26,8 +26,8 @@ and metrics.
 - **Walls.** Rigid, or walls, floor and ceiling locally reacting with a real specific impedance ξ = 18
   (random-incidence absorption 0.32).
 - **FDTD.** Grid 1.67 cm, 60 ms. On a finer grid (1.11 cm) the errors of the engine out of sight changed by a median
-  of 0.17 dB (90th percentile 0.45 dB) on eight `val` plans, including a shift of the microphones of up to 0.83 cm
-  between the cell centres of the two grids; with the source and the microphones on grid points both grids share
+  of 0.17 dB (90th percentile 0.45 dB) on eight `val` plans, including a shift of the microphones of up to 1.4 cm
+  along each plan axis between the cell centres of the two grids; with the source and the microphones on grid points both grids share
   (eight `test` plans) the FDTD level itself changed by a median of 0.06 dB. Comparisons use 200-1500 Hz.
 
 ## Splits

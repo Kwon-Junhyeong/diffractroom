@@ -245,8 +245,8 @@ assuming second-order convergence); with a line of sight the remaining error ext
 i.e. it is FDTD grid error. Eight val plans recomputed because the engine's errors were large there (seeds 1005,
 1007, 1008, 1009, 1014, 1023, 1025, 1036; 52 NLOS arrays): the error out of sight changed between the grids by a
 median of 0.17 dB (p90 0.45 dB), and the errors of 5-11 dB changed by at most 0.32 dB, so they are errors of the
-engine. In these two checks the source and the microphones lie at cell centres, which are up to 0.83 cm apart on the
-two grids, so the change includes that shift. The third check, fixed before it was run, recomputed eight test plans
+engine. In these two checks the source and the microphones lie at cell centres, which are up to 1.4 cm apart on the
+two grids along each plan axis, so the change includes that shift. The third check, fixed before it was run, recomputed eight test plans
 (seeds 1081-1088, rigid) with the source and all microphones on grid points that both grids share: at the 43 NLOS
 arrays the median error of "fast" is 0.13 dB on the coarse grid, 0.07 dB on the fine grid and 0.05 dB extrapolated
 (90th percentile 0.62 dB), while the FDTD level itself changes by a median of 0.06 dB; with a line of sight (29
