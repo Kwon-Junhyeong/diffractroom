@@ -1,13 +1,42 @@
 # Validation
 
-The acoustic comparisons and preset timings below refer to version 0.1.0. Version 0.2.0 changes the edge grid
-and the set of reflected paths.
+We compared the engine with 3D finite-difference time-domain (FDTD) simulations and responses measured through
+three doors in two buildings. The [floor-plan benchmark](../benchmark/README.md) is available on
+[Zenodo](https://doi.org/10.5281/zenodo.25121120).
 
-The engine was compared with a 3D finite-difference time-domain (FDTD) simulation of the same scenes, with responses
-measured through three doors in two buildings (a meeting room and a hallway, an office and a kitchen, an office and a
-long hallway) and with an independent FDTD data set of the first two rooms. This page summarizes what was compared,
-how, and the results. The FDTD data of the random floor plans are the benchmark of this package
-([benchmark/README.md](../benchmark/README.md)), available on [Zenodo](https://doi.org/10.5281/zenodo.25121120).
+## Fast preset in 0.2.0
+
+Version 0.2.0 changes the edge grid and the set of reflected paths. We reran `fast` with the same scenes and
+windows. The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0.
+See [Speed](#speed) for kernel timings.
+
+### Simulated responses
+
+Of the 3,555 arrays on the [random floor plans](../benchmark/README.md#fast-preset-in-020), 2,590 were out of
+sight. With rigid walls the median absolute level error there was 0.28 dB (90th percentile 1.73 dB). With ξ = 18 it
+was 0.36 dB (2.01 dB). The early direction was within 5° at 2,391 and 2,407 arrays, respectively.
+All arrays received sound. The largest errors occurred on `deep-dev`, up to 15.68 dB with rigid walls.
+
+On the [independent FDTD data set](#an-independent-fdtd-data-set), the median absolute level error was 0.09 dB
+for 242 receivers in view and 1.06 dB for 1,868 out of sight. The mean error out of sight was +1.10 dB.
+This run used Numba in float64. The random plans and the measured scenes used Triton in float32.
+
+### Measurements
+
+We used the [measured responses](#measured-responses) with rigid walls and fitted the gain on pairs in view.
+The first three rows use the 0.1 m wall and an orientation offset fitted in view for each scene. The two directions
+through the kitchen door share one calibration. The last row uses the calibrated seven-microphone array and a
+2.34 m ceiling. The table gives absolute errors out of sight in the window ending 3 ms after onset.
+
+| Scene | Pairs | Level median / p90 (dB) | Azimuth median / p90 (°) |
+|---|---:|---:|---:|
+| Meeting room and hallway | 103 | 0.64 / 2.72 | 3.06 / 8.45 |
+| Office to kitchen | 47 | 0.76 / 2.15 | 2.54 / 9.05 |
+| Kitchen to office | 46 | 3.38 / 5.71 | 17.84 / 49.19 |
+| The Office | 667 | 1.22 / 3.89 | 7.00 / 14.00 |
+
+The model produced sound at every pair in the table. In The Office, 802 of 834 pairs passed the repeatability
+check. The early azimuth was within 5° at 273 of the 667 pairs out of sight, with no additional yaw correction.
 
 ## Setup
 
