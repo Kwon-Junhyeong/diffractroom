@@ -276,9 +276,11 @@ def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=Non
     require_torch()
     dt = dtype or torch.float64
     it = np.asarray(items, float)
+    total = np.zeros(len(f), complex)
+    if not len(it):
+        return total
     if it.shape[1] < 14:
         it = np.concatenate([it[:, :10], np.ones((len(it), 4))], 1)
-    total = np.zeros(len(f), complex)
     for _, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk):
         total += G.sum(0).cpu().numpy().astype(complex)
     return total
@@ -318,18 +320,23 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
         return
+    it = np.asarray(items, float)
+    active = it[:, 9] != 0
+    if not active.any():
+        return
     dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device)
     N = len(u)
-    it = np.asarray(items, float)
     H = it[:, 0] + it[:, 1] + it[:, 2]
     t0 = np.hypot(H, it[:, 4] - it[:, 3]) / C_SOUND                                 # per item
     t1 = (H + np.abs(it[:, 4] - it[:, 3]) + 4 * span) / C_SOUND
     if lcut is not None:
         t1 = np.minimum(t1, lcut / C_SOUND)
-    nloc = int(np.max(t1 - t0) / dtb) + 3
+    nloc = int(np.max(t1 - t0, where=active, initial=0.0) / dtb) + 3
     nA, cA, wA = _beta_terms(it[:, 5], it[:, 6], it[:, 0], it[:, 1], it[:, 10], it[:, 11])
     nB, cB, wB = _beta_terms(it[:, 7], it[:, 8], it[:, 1], it[:, 2], it[:, 12], it[:, 13])
     wA = wA * (it[:, 0] + it[:, 1]) / it[:, 0]                   # for fixed z1, along z2
+    # A zero-weight path must not set the refinement depth of the other paths. Keep its row for factor(sl).
+    wA[~active] = wB[~active] = np.inf
     (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
     M = N + 4 * K
     chunk = chunk or max(1, int(4e6 // (N * M)))
@@ -340,10 +347,11 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
     t0t = torch.tensor(t0, dtype=dt, device=device)
     lc = math.inf if lcut is None else float(lcut)
     fine = onA | onB
+    plain = active & ~fine
     for s0 in range(0, len(it), chunk):
         n = min(chunk, len(it) - s0)
         G = torch.zeros((n, len(ft)), dtype=ct, device=device)
-        for sel in (np.nonzero(~fine[s0:s0 + n])[0], np.nonzero(fine[s0:s0 + n])[0]):
+        for sel in (np.nonzero(plain[s0:s0 + n])[0], np.nonzero(fine[s0:s0 + n])[0]):
             if not len(sel):
                 continue
             g = s0 + sel

@@ -479,6 +479,29 @@ def test_btm_grid_near_boundary(dth):
         assert np.all(np.abs(g(8.5, torch.float32) / ref - 1) < 0.01)
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_btm2_zero_weight(precision):
+    """A vanishing path near a shadow boundary leaves the quadrature of every other path unchanged."""
+    torch = pytest.importorskip("torch")
+    pi = math.pi
+    f = np.array([500.0, 1000.0, 1700.0])
+    path = [3.0, 0.2, 3.0, 1.4, 1.2, 0.8, 1.5 * pi, 0.0, pi - 0.8, 0.5] + [1.0] * 4
+    zero = path[:8] + [pi - 1e-4, 0.0] + path[10:]
+    args = (f, 2.0, "cpu")
+    dt = getattr(torch, precision)
+    ref = diffraction.btm2_each([path], *args, dtype=dt)[0]
+    assert ref.abs().max() > 0
+    for rows, i in (([zero, path], 1), ([path, zero], 0)):
+        result = diffraction.btm2_each(rows, *args, dtype=dt)
+        torch.testing.assert_close(result[i], ref)
+        assert not result[1 - i].any()
+        weights = torch.tensor([[2.0], [3.0]], dtype=dt)
+        total = diffraction.btm2_weighted(rows, *args, lambda sl: weights[sl], dtype=dt, chunk=1)
+        torch.testing.assert_close(total, weights[i] * ref)
+    for rows in ([], [zero], [path]):
+        assert not diffraction.btm2_batch(rows, *args, dtype=dt, lcut=1.0).any()
+
+
 def test_btm2_jump_across_boundary():
     """The second-order field of a pair jumps at the shadow boundary of edge B by the first-order field of edge A
     (which starts there), and on the boundary it is the mean of the two sides."""
