@@ -22,6 +22,7 @@ import numpy as np
 from scipy.special import wofz
 
 from . import impedance
+from .diffraction import _btm_kernel
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, torch, utd_D
 from .geometry import C_SOUND
 from .paths import PathFinder
@@ -107,6 +108,9 @@ class Model:
         Default "torch" when PyTorch is installed; "numpy" computes UTD only (btm=False).
     use_numba : bool, optional
         Compiled path search; default when numba is installed.
+    btm_kernel : {"torch", "numba", "triton"}, optional
+        Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
+        on CUDA in float32. Other precisions use the torch integral.
 
     Raises
     ------
@@ -118,7 +122,8 @@ class Model:
 
     def __init__(self, geo, H, max_order=6, max_order_diff=3, max_len=16.0, mz=4, xi=None, btm=True,
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
-                 order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None):
+                 order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
+                 btm_kernel="torch"):
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
@@ -146,6 +151,11 @@ class Model:
             self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = "cpu"
+
+        if btm_kernel != "torch" and not self.btm:
+            raise ValueError("btm_kernel requires double_diffraction='btm' or 'hybrid'")
+        self.btm_kernel = btm_kernel
+        self._accumulate = _btm_kernel(btm_kernel, self.device)
 
     def _mid_legs(self, ca, cb, Lp):
         """Legs from corner ca to corner cb up to Lp (m). Those of a longer search serve a shorter one, filtered by
@@ -758,7 +768,8 @@ class Model:
             for flag in (0.0, 1.0):
                 sub = btm_rows[btm_rows[:, 14] == flag, :14]
                 if len(sub):
-                    G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc, ppw=self.btm_ppw)
+                    G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc,
+                                   ppw=self.btm_ppw, kernel=self._accumulate)
                     parts["d2"] += TC(G)
         # third order: far corner (UTD) + close pair (BTM), see _paths3
         d3 = [p for p in paths.get("d3", []) if p[0] in (1, 2)] if (self.order3 and self.btm) else []
@@ -811,7 +822,7 @@ class Model:
                                               P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
             parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                        ppw=self.btm_ppw).to(ct)
+                                        ppw=self.btm_ppw, kernel=self._accumulate).to(ct)
         # fourth order (see _paths4): the first pair of the chain by BTM on the unfolded legs; a far corner by its UTD
         # coefficient and spreading over the legs to the chain's end (source or receiver side) and to the next unit
         # towards the pair, as in third order; a second pair by its own BTM transfer function on those legs divided
@@ -870,7 +881,8 @@ class Model:
                                 P4(pw2),
                                 *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
                                                 P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
-                G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw)
+                G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
+                               kernel=self._accumulate)
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
                 Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
                 fac = lambda sl: Hrel[sl]
@@ -895,7 +907,7 @@ class Model:
                         out_ = t if out_ is None else out_ * t
                     return out_
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                                      ppw=self.btm_ppw).to(ct)
+                                                      ppw=self.btm_ppw, kernel=self._accumulate).to(ct)
         # three close corners (close_triples, see _paths_triples): third-order BTM on the unfolded legs, alone (third
         # order) or with a far corner by its UTD coefficient as in third order (fourth order)
         for kind, sel, anchor in (("d3", [p for p in paths.get("d3", []) if p[0] == 3], 0),

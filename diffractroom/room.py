@@ -170,6 +170,9 @@ class Room:
         (``double_diffraction="utd"``).
     use_numba : bool, optional
         Compiled path search; default when numba is installed.
+    btm_kernel : {"torch", "numba", "triton"}, optional
+        Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
+        on CUDA in float32. Other precisions use the torch integral.
     **params
         Parameters that override the preset (`PARAMETERS`).
 
@@ -198,7 +201,7 @@ class Room:
     """
 
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
-                 backend=None, use_numba=None, **params):
+                 backend=None, use_numba=None, btm_kernel="torch", **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -221,7 +224,7 @@ class Room:
             warnings.warn("%d corners: the path search grows with their number; a coarser or cleaned grid (cell=0.2 "
                           "in Room.from_ros_map) keeps it fast" % len(self.geometry.corners), stacklevel=2)
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
-                           **_presets.model_kwargs(self.params))
+                           btm_kernel=btm_kernel, **_presets.model_kwargs(self.params))
         self._lock = threading.RLock()
 
     def __getstate__(self):

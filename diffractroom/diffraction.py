@@ -259,7 +259,7 @@ def _edge_grid(f, span, ppw, dt, device):
     return dz, dtb, u, tap
 
 
-def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None):
+def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
     """Second-order BTM transfer function summed over items, at frequencies f (Hz) -> [F] complex (numpy).
 
     item = (rS, d0, rR, zs, zr, thS, thA, thB, thR, weight[, fA0, fAn, fB0, fBn]): plan distances source -> A,
@@ -281,12 +281,12 @@ def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=Non
         return total
     if it.shape[1] < 14:
         it = np.concatenate([it[:, :10], np.ones((len(it), 4))], 1)
-    for _, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk):
+    for _, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel):
         total += G.sum(0).cpu().numpy().astype(complex)
     return total
 
 
-def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None):
+def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
     """sum_i factor_i(f) G2_i(f): the second-order BTM transfer function of every item (as btm2_batch, with the
     14 columns) times a frequency-dependent factor (a callable: slice of items -> [n, F] complex tensor). Each item
     is binned on its own time axis (from its shortest path) and transformed separately. Returns a [F] complex
@@ -295,23 +295,23 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     total = torch.zeros(len(f), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
         total += (factor(sl) * G).sum(0)
     return total
 
 
-def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None):
+def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
     """The second-order BTM transfer function of every item (as btm2_weighted): [n, F] complex tensor."""
     require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     out = torch.zeros((len(items), len(f)), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
         out[sl] = G
     return out
 
 
-def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
+def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
     """(slice, G [n, F]) per chunk of items: their second-order BTM transfer functions (see btm2_weighted).
 
     z1 runs over the uniform edge grid. For each z1, z2 runs over the same grid and, when the source or the receiver is
@@ -346,6 +346,11 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
     sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
     t0t = torch.tensor(t0, dtype=dt, device=device)
     lc = math.inf if lcut is None else float(lcut)
+    native = torch.float32 if u.is_cuda else torch.float64
+    block = _btm2_block
+    if kernel is not None and dt == native:
+        from functools import partial
+        block = partial(_btm2_fused, accumulate=kernel)
     fine = onA | onB
     plain = active & ~fine
     for s0 in range(0, len(it), chunk):
@@ -355,11 +360,55 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
             if not len(sel):
                 continue
             g = s0 + sel
-            ir = _btm2_block(it[g], (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
-                             K if fine[g[0]] else 0, u, tap, dz, dtb, span, lc, nloc, t0t[g])
+            ir = block(it[g], (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
+                       K if fine[g[0]] else 0, u, tap, dz, dtb, span, lc, nloc, t0t[g])
             if ir is not None:
                 G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
         yield slice(s0, s0 + n), G * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]) / sinc2
+
+
+def _btm_kernel(name, device):
+    """Return the optional accumulator for the second-order integral."""
+    if name == "torch":
+        return None
+    if name == "numba":
+        if torch.device(device).type != "cpu":
+            raise ValueError("btm_kernel='numba' requires device='cpu'")
+        try:
+            from ._numba_btm import accumulate
+        except ImportError as exc:
+            raise ImportError("btm_kernel='numba' requires numba") from exc
+    elif name == "triton":
+        if torch.device(device).type != "cuda" or torch.version.cuda is None:
+            raise ValueError("btm_kernel='triton' requires CUDA")
+        try:
+            from ._triton_btm import accumulate
+        except ImportError as exc:
+            raise ImportError("btm_kernel='triton' requires Triton with CUDA support") from exc
+    else:
+        raise ValueError("btm_kernel must be 'torch', 'numba' or 'triton'")
+    return accumulate
+
+
+def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, accumulate):
+    """Pack the geometry, gain and four numerator and denominator pairs per edge into one row per path."""
+    n, count = len(it), len(u)
+    points = count * (count + 4 * K)
+    if u.is_cuda and (n * max(points, nloc, 22) >= 2 ** 31 or points > 65535 * 256):
+        return _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0)
+    p = np.column_stack((it[:, :5], it[:, 9], *beta))
+    p = torch.as_tensor(np.ascontiguousarray(p), dtype=u.dtype, device=u.device)
+    p[:, 5] *= NU_W ** 2 / (16 * math.pi ** 2)
+    grid = None
+    if K or not u.is_cuda:
+        rs, mid, rr = (p[:, j, None, None] for j in range(3))
+        rows = u[None, :, None].expand(n, -1, 1)
+        lines = [(rows * (rs + mid) / rs, steps[0], on[0]), (rows * rr / (rr + mid), steps[1], on[1])]
+        v, (da, db), w = _line_grid(u, rows, lines, K, dz)
+        grid = v, da, db, w * _taper(v, span)
+    ir = u.new_zeros((n, nloc))
+    accumulate(p, u, tap, dz, dtb, lcut, ir, t0, grid, C_SOUND)
+    return ir
 
 
 def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
