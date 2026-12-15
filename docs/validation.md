@@ -517,6 +517,24 @@ expected to be closer to diffuse, and level and decay should be calibrated on re
 
 ## Speed
 
+### Second-order integral in 0.2.0
+
+The comparison used `fast` on three four-microphone arrays per plan (seeds 202, 707, 1001 and 1002), ξ = 18,
+100-1699 Hz in 1 Hz steps and paths up to 4.5 m beyond the first arrival. Both kernels used the same paths.
+After a warm-up, we alternated the kernels and timed three transfers each. Each entry below is a median over
+the 12 arrays. The last column uses the ratio of the two times on each array.
+
+| Device and precision | PyTorch | Optional kernel | Speed ratio |
+|---|---:|---:|---:|
+| Core i5-13500, four cores, float64 | 14.27 s | Numba, 6.53 s | 2.34 |
+| RTX 4060 Ti, float32 | 2.66 s | Triton, 0.89 s | 2.22 |
+
+For each microphone we divided the largest absolute difference in the complex transfer function by the largest
+magnitude of the PyTorch result. The maximum over the arrays and repeats was below 2 × 10⁻¹⁵ on the CPU and
+4 × 10⁻⁶ on the GPU. Timings exclude path search and compilation. See the [timing example](../examples/README.md).
+
+### Presets in 0.1.0
+
 Per array of four microphones, absorbing walls, 100-1699 Hz in steps of 1 Hz, paths up to 4.5 m longer than the first
 arrival (as in the comparison, whose 10 ms window they cover), path search with numba, on an idle RTX 4060 Ti
 (`examples/benchmark.py --device cuda --seeds 202,707,1001,1002 --presets fast,quick,accurate --out benchmark_gpu.json`,
