@@ -91,7 +91,35 @@ then windowed from 1.5 ms before `t_first_s` to 3 ms ("early") and 10 ms after i
 
 `lmax` is the path length the reference evaluation keeps (first arrival + 4.5 m, enough for the 10 ms window).
 
-## Reference results (test, final and deep-test)
+## Fast preset in 0.2.0
+
+We reran all 395 plans with both wall conditions. The splits are the same as in 0.1.0, including `final`.
+Each row covers the arrays out of sight. Level errors are in dB at 200-1500 Hz over the 10 ms window.
+The last column counts early directions within 5° of the FDTD result.
+
+| Split | Walls | Arrays | Silent | Absolute error median / p90 / max | Signed mean | Absolute error > 3 dB | Within 5° |
+|---|---|---:|---:|---:|---:|---:|---:|
+| dev | rigid | 93 | 0 | 0.23 / 0.85 / 3.65 | +0.08 | 1 | 88 |
+| dev | ξ = 18 | 93 | 0 | 0.28 / 1.72 / 3.64 | +0.39 | 2 | 89 |
+| val | rigid | 484 | 0 | 0.25 / 1.44 / 10.50 | +0.08 | 12 | 450 |
+| val | ξ = 18 | 484 | 0 | 0.29 / 1.45 / 6.26 | +0.31 | 16 | 455 |
+| test | rigid | 713 | 0 | 0.24 / 1.18 / 10.57 | +0.18 | 23 | 673 |
+| test | ξ = 18 | 713 | 0 | 0.32 / 1.52 / 8.53 | +0.36 | 26 | 675 |
+| deep-dev | rigid | 179 | 0 | 0.56 / 4.58 / 15.68 | -0.24 | 28 | 156 |
+| deep-dev | ξ = 18 | 179 | 0 | 0.82 / 3.85 / 11.71 | +0.34 | 28 | 157 |
+| deep-test | rigid | 351 | 0 | 0.46 / 2.40 / 10.95 | +0.04 | 22 | 311 |
+| deep-test | ξ = 18 | 351 | 0 | 0.64 / 2.51 / 10.88 | +0.57 | 28 | 315 |
+| final | rigid | 770 | 0 | 0.27 / 1.58 / 8.50 | +0.29 | 35 | 713 |
+| final | ξ = 18 | 770 | 0 | 0.35 / 1.96 / 7.15 | +0.51 | 36 | 716 |
+
+To repeat the comparison with the same kernel and precision (CUDA, float32), run the following command.
+
+```bash
+python evaluate.py bench_dir --device cuda --preset fast --set btm_kernel=triton \
+    --splits dev,val,test,deep-dev,deep-test,final
+```
+
+## Reference results in 0.1.0 (test, final and deep-test)
 
 Arrays without a line of sight to the source, levels in dB (absolute error median / p90 / max and signed mean over the
 arrays that are not silent), directions of the early window within 5° of the FDTD. `test`: 120 plans, 713 arrays;
