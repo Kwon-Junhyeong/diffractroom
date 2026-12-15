@@ -3,10 +3,10 @@
 The image tree, the back-trace of every candidate image and the grid traversal of the line-of-sight test run
 compiled; Python only builds the Leg objects of the valid legs. Without numba the pure Python search of
 ``paths.PathFinder`` gives the same legs in the same order. The rules are those of ``geometry.Geometry``: a point on
-a grid line (within 1e-7 cell) is free when a cell on either side is; the line-of-sight test cuts the segment at the
-grid lines and tests the midpoint of every piece (1 mm kept off both ends) and blocks a segment through a pinch
-vertex (within 1e-6 cell, more than 1e-7 m from both ends); a reflection exactly at the end of a wall and a leg
-through a corner count 1/2.
+a grid line (within GRAZE) is free when a cell on either side is; the line-of-sight test cuts the segment at the
+grid lines, tests the midpoint of every piece, lets a cut of a corner by less than GRAZE pass and blocks a segment
+through a pinch vertex (within 1e-6 cell, more than 1e-7 m from both ends); a reflection at the end of a wall and a
+leg through a corner (within GRAZE) count 1/2.
 """
 import math
 
@@ -19,13 +19,17 @@ except ImportError:                       # pragma: no cover
     nb = None
     AVAILABLE = False
 
+GRAZE = 1e-7                              # m: a line closer than this to a corner or wall end passes through it
+ON_LINE = 1e-9                            # m: a point closer than this to a grid line lies on it (rounding)
+
 if AVAILABLE:
     @nb.njit(cache=True)
-    def free_pt(occ, cell, x, y):
+    def free_pt(occ, cell, x, y, tol):
         H, W = occ.shape
         fx, fy = x / cell, y / cell
-        for ei in (1e-7, -1e-7):
-            for ej in (1e-7, -1e-7):
+        tol = tol / cell
+        for ei in (tol, -tol):
+            for ej in (tol, -tol):
                 i = int(math.floor(fy + ei))
                 j = int(math.floor(fx + ej))
                 if 0 <= i < H and 0 <= j < W and occ[i, j] == 0:
@@ -33,13 +37,12 @@ if AVAILABLE:
         return False
 
     @nb.njit(cache=True)
-    def clear_seg(occ, pin, cell, ax, ay, bx, by):
+    def _open(occ, pin, cell, ax, ay, bx, by):
         dx, dy = bx - ax, by - ay
         L = math.sqrt(dx * dx + dy * dy)
-        if L < 2e-7:
-            return True
-        e0, e1 = 1e-7 / L, 1.0 - 1e-7 / L                   # the open segment, for the pinch vertices
-        t0, t1 = 1e-3 / L, 1.0 - 1e-3 / L
+        if L < 2 * GRAZE:
+            return 2
+        t0, t1 = GRAZE / L, 1.0 - GRAZE / L                  # the open segment
         ts = np.empty(2 * int(L / cell) + 12)
         n = 2
         ts[0], ts[1] = t0, t1
@@ -50,26 +53,39 @@ if AVAILABLE:
                 lo, hi = min(a_, a_ + d_) / cell, max(a_, a_ + d_) / cell
                 for j in range(int(math.ceil(lo)), int(math.floor(hi)) + 1):
                     t = (j * cell - a_) / d_
-                    if pin.shape[0] > 0 and e0 < t < e1:     # a crossing at a pinch vertex blocks the segment
+                    if pin.shape[0] > 0 and t0 < t < t1:     # a crossing at a pinch vertex blocks the segment
                         o = (o_ + t * e_) / cell
                         k = int(math.floor(o + 0.5))
                         if abs(o - k) < 1e-6:
                             pi, pj = (k, j) if axis == 0 else (j, k)
                             if 0 <= pi < pin.shape[0] and 0 <= pj < pin.shape[1] and pin[pi, pj]:
-                                return False
+                                return 0
                     if t0 < t < t1:
                         ts[n] = t
                         n += 1
-        if L < 2e-3:
-            return True
         tt = np.sort(ts[:n])
+        free = 2
         for i in range(n - 1):
             if tt[i + 1] <= tt[i]:
                 continue
             m = 0.5 * (tt[i] + tt[i + 1])
-            if not free_pt(occ, cell, ax + m * dx, ay + m * dy):
-                return False
-        return True
+            x, y = ax + m * dx, ay + m * dy
+            if not free_pt(occ, cell, x, y, ON_LINE):
+                if not free_pt(occ, cell, x, y, GRAZE):
+                    return 0
+                free = 1
+        return free
+
+    @nb.njit(cache=True)
+    def clear_seg(occ, pin, cell, ax, ay, bx, by):
+        c = _open(occ, pin, cell, ax, ay, bx, by)
+        if c != 1:
+            return c == 2
+        dx, dy = bx - ax, by - ay
+        s = GRAZE / math.sqrt(dx * dx + dy * dy)
+        sx, sy = -dy * s, dx * s
+        return (_open(occ, pin, cell, ax + sx, ay + sy, bx + sx, by + sy) == 2
+                or _open(occ, pin, cell, ax - sx, ay - sy, bx - sx, by - sy) == 2)
 
     @nb.njit(cache=True)
     def grazes(CP, ax, ay, bx, by):
@@ -81,8 +97,8 @@ if AVAILABLE:
         c = 0
         for i in range(CP.shape[0]):
             rx, ry = CP[i, 0] - ax, CP[i, 1] - ay
-            t = (rx * dx + ry * dy) / L2
-            if abs(rx * dy - ry * dx) / L < 1e-7 and 1e-9 < t < 1 - 1e-9:
+            s = (rx * dx + ry * dy) / L
+            if abs(rx * dy - ry * dx) / L < GRAZE and 10 * GRAZE < s < L - 10 * GRAZE:
                 c += 1
         return c
 
@@ -223,14 +239,15 @@ if AVAILABLE:
                 rx, ry = W0[k, 0] - cx, W0[k, 1] - cy
                 t = (rx * ey - ry * ex) / den
                 u = (rx * dy - ry * dx) / den
-                if not (1e-9 < t < 1 - 1e-9 and -1e-9 <= u <= 1 + 1e-9):
+                at_end = min(abs(u), abs(u - 1)) * abs(den) < GRAZE * math.sqrt(dx * dx + dy * dy)
+                if not (1e-9 < t < 1 - 1e-9 and (0 <= u <= 1 or at_end)):
                     good = False
                     break
                 qx, qy = cx + t * dx, cy + t * dy
                 if not clear_seg(occ, pin, cell, cx, cy, qx, qy):
                     good = False
                     break
-                if abs(u) <= 1e-7 or abs(u - 1) <= 1e-7:
+                if at_end:
                     wgt *= 0.5
                 wgt *= 0.5 ** grazes(CP, cx, cy, qx, qy)
                 rev[nr, 0], rev[nr, 1] = qx, qy

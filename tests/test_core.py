@@ -62,6 +62,12 @@ def test_line_of_sight():
     g = Geometry(l_room())
     assert g.clear(np.array([0.5, 0.5]), np.array([3.5, 0.5]))
     assert not g.clear(np.array([3.0, 1.0]), np.array([3.0, 3.0]))
+    h = 1e-4
+    for d, free in ((-1e-6, True), (0.0, True), (1e-7, True), (2e-7, False), (1e-6, False), (5e-4, False)):
+        e = h + d * math.sqrt(2)                             # segments across the corner, d (m) deep in the solid
+        for clear in (g.clear, g._clear_fn()):
+            assert clear(np.array([2.2 - h, 2.2 + e]), np.array([2.2 + e, 2.2 - h])) is free
+            assert clear(np.array([2.2 + e, 2.2 - h]), np.array([2.2 - h, 2.2 + e])) is free
 
 
 @pytest.mark.parametrize("use_numba", [False, True])
@@ -450,6 +456,29 @@ def test_btm2_jump_across_boundary():
                           one).reshape(-1)
     G1 = D / math.sqrt(3.0 * 3.1 * 6.1)
     assert np.all(np.abs(np.abs(hi - lo) / np.abs(G1) - 1) < 0.03)
+
+
+@pytest.mark.parametrize("xi", [None, 18.0])
+@pytest.mark.parametrize("src, mic", [((12.2, 4.2, 1.4), (4.2, 12.2, 1.2)), ((12.2, 4.2, 1.4), (12.2, 12.2, 1.2)),
+                                      ((13.2, 12.2, 1.4), (3.2, 12.2, 1.2))],
+                         ids=["shadow", "reflection", "image shadow"])
+def test_field_continuous_at_boundary(src, mic, xi):
+    """On a shadow or reflection boundary of a corner and within a micrometre of it the total field is the same, in
+    single precision too."""
+    torch = pytest.importorskip("torch")
+    occ = box(80, 80)
+    occ[1:41, 1:41] = 1                        # corner at (8.2, 8.2)
+    r = Room(occ, preset="fast", device="cpu", xi=xi, floor_ceiling_order=0)
+    f = np.array([250.0, 500.0, 1000.0, 1700.0])
+    axis = 1 if src[1] == mic[1] else 0
+    G = []
+    for d in (0.0, 1e-8, -1e-7, 1e-7, 3e-7, -3e-7, 1e-6, -1e-6):
+        m = np.array(mic)
+        m[axis] += d
+        for dt in (torch.float64, torch.float32):
+            G.append(np.asarray(r.transfer(src, MicArray([m]), f, lmax=13.0, dtype=dt)).reshape(-1))
+    G = np.array(G)
+    assert np.all(np.abs(G - G[0]) < 2e-3 * np.abs(G[0]))
 
 
 def slit_room():

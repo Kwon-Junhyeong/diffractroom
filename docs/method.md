@@ -36,10 +36,9 @@ and its pieces checked for line of sight.
 | three close corners (`close_triples`) | S → Ca → Cb → Cc → R; with `fourth_order` also a far corner before or after (C T, T C) | both links free and shorter than `third_order_far` |
 
 A reflection on a face of a corner right before or after that corner is excluded: the wedge coefficient holds it.
-A reflection exactly at the end of a wall, and a leg passing exactly through a corner, count with weight 1/2: such a
-path lies on a shadow or reflection boundary, where the geometrical field is half its value, and the diffraction
-term supplies the rest.
-
+A reflection at the end of a wall, and a leg through a corner, count with weight 1/2 when the line passes within 10⁻⁷
+m of the wall end or corner; farther on the solid side the leg is blocked. Such a path lies on a shadow or reflection
+boundary, where the geometrical field is half its value, and the diffraction term supplies the rest.
 **Floor and ceiling.** Rigid or absorbing horizontal planes at z = 0 and z = H are unfolded into images of the source
 at heights 2mH + z_s (2|m| reflections) and 2mH − z_s (|2m − 1| reflections), |m| ≤ `floor_ceiling_order`. Walls are
 vertical, so each plan path combines with every image; the 3D length is √(L_plan² + Δz²) and every leg keeps the
@@ -76,7 +75,8 @@ its limit
 
     cot(x) F(kLa) → n [ sgn(δ) √(2πkL) − 4kLnδ e^{jπ/4} ] e^{jπ/4},      δ = x − mπ,
 
-with sgn(δ) = 0 exactly on the boundary (the mean of both sides, matching the half weight of the path search).
+with sgn(δ) = 0 where the boundary passes within 10⁻⁷ m of the edge (the mean of both sides, matching the half weight
+of the path search). The angles are computed in double precision also when the fields are in single.
 R_0 and R_n multiply the reflection terms of the two faces (1 for rigid faces); Δ corrects them for absorbing faces
 (below).
 
@@ -118,16 +118,17 @@ zero on a boundary of the edge. The term peaks along the line x = 1, on which th
 
 with u, v the distances of z₁, z₂ from the stationary points. Along z₂ the peak is φ d₀/ν wide for edge A and
 φ d₀ r_R/(ν(d₀ + r_R)) for edge B: a fraction of a millimetre when the face between the corners is short and the source
-or the receiver lies close to its extension. The uniform grid misses such a peak or hits it by chance. For every z₁ the points z₂ are
-therefore the uniform grid and, around each of the two lines, points whose distance grows from 1/16 of the peak width
-in steps 1.15 times larger each, up to Δ; the merged points have midpoint weights. Pairs whose peaks are wider than
-8 Δ keep the uniform grid. Near the lines
+or the receiver lies close to its extension. The uniform grid misses such a peak or hits it by chance. For every z₁
+the points z₂ are therefore the uniform grid and, around each of the two lines, points whose distance grows from 1/16
+of the peak width in steps 1.15 times larger each, up to Δ; the merged points have midpoint weights. Pairs whose
+peaks are wider than 8 Δ keep the uniform grid. Near the lines
 
     x − 1 = (p b − q a)² / ((P Q + a b + p q) p q),      P² = p² + a²,  Q² = q² + b²
 
-(p, q the plan lengths of the two legs of the edge and a, b the rises along them) and cosh(νη) − cos ψ = 2 sinh²(νη/2) + 2 sin²(ψ/2) keep the digits that single
-precision would lose. The integral over a peak does not depend on its width, so φ is not taken below 10⁻⁵ rad. A term
-whose boundary passes within 10⁻⁷ m of the edge is dropped, the mean of its two sides.
+(p, q the plan lengths of the two legs of the edge and a, b the rises along them) and cosh(νη) − cos ψ = 2
+sinh²(νη/2) + 2 sin²(ψ/2) keep the digits that single precision would lose. The integral over a peak does not depend
+on its width, so φ is not taken below 10⁻⁵ rad. A term whose boundary passes within 10⁻⁷ m of the edge is dropped,
+the mean of its two sides.
 
 Check: a rigid room spans 0.2-12.2 m in x and y and is 2.5 m high; a wall along y = 6.0-6.2 m runs from its left wall
 to x = 6.0 m. The source is at (3, 9, 1.4) m and the receivers are at (6.0 + δ, 3, 1.2) m, on both sides of the

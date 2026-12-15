@@ -10,7 +10,7 @@ import math
 import numpy as np
 from scipy.special import fresnel
 
-from .geometry import C_SOUND
+from .geometry import C_SOUND, GRAZE
 
 try:
     import torch
@@ -98,35 +98,37 @@ def a_pm(beta, n, sign):
     return 2 * np.cos((2 * np.pi * n * N - beta) / 2) ** 2
 
 
-def _cot_F(xp, k, L, beta, n, sgn):
-    """cot((pi + sgn beta) / 2n) F(k L a(beta)): k [F], L and beta [P] -> [P, F]. When the cot argument x is within
-    1e-6 of a multiple of pi (shadow or reflection boundary) the product takes its Kouyoumjian-Pathak limit
-    n [sgn(d) sqrt(2 pi k L) - 4 k L n d e^{j pi/4}] e^{j pi/4}, d = x - m pi. Exactly on the boundary sgn(d) = 0,
-    the mean of the lit and shadow limits, to go with the half weight the path search gives a reflection at the end
-    of a wall or a leg through a corner."""
+def _cot_F(xp, k, L, h, beta, n, sgn):
+    """cot((pi + sgn beta) / 2n) F(k L a(beta)): k [F], L, h and beta [P] (float64 arrays) -> [P, F]. When the cot
+    argument x is within 1e-6 of a multiple of pi (shadow or reflection boundary) the product takes its
+    Kouyoumjian-Pathak limit n [sgn(d) sqrt(2 pi k L) - 4 k L n d e^{j pi/4}] e^{j pi/4}, d = x - m pi. Where the
+    boundary passes within GRAZE of the edge (2n |d| h, h = s s' / (s + s') in the plan) sgn(d) = 0, the mean of the
+    lit and shadow limits, to go with the half weight the path search gives a reflection at the end of a wall or a
+    leg through a corner."""
     x = (math.pi + sgn * beta) / (2 * n)
-    d = x - math.pi * xp.round(x / math.pi)
-    near = xp.abs(d) < 1e-6
-    N = xp.round((beta + sgn * math.pi) / (2 * math.pi * n))
-    a = 2 * xp.cos((2 * math.pi * n * N - beta) / 2) ** 2
-    kL = k[None, :] * L[:, None]
-    tx = xp.where(near, xp.ones_like(x), xp.tan(x))
-    far = F_t(xp, kL * a[:, None]) / tx[:, None]
-    s = xp.where(xp.abs(d) < 1e-10, xp.zeros_like(d), xp.sign(d))
+    d = x - math.pi * np.round(x / math.pi)
+    near = np.abs(d) < 1e-6
+    s = np.where(2 * n * np.abs(d) * h < GRAZE, 0.0, np.sign(d))
+    T = lambda v: torch.as_tensor(v, dtype=k.dtype, device=k.device)[:, None] if _is_torch(xp) else v[:, None]
+    kL = k[None, :] * T(L)
+    far = F_t(xp, kL * T(a_pm(beta, n, sgn))) / T(np.where(near, 1.0, np.tan(x)))
     e = _E_P4
-    nearv = n * (s[:, None] * xp.sqrt(2 * math.pi * kL) - 4 * kL * n * d[:, None] * e) * e
+    nearv = n * (T(s) * xp.sqrt(2 * math.pi * kL) - 4 * kL * n * T(d) * e) * e
+    near = torch.as_tensor(near, device=k.device) if _is_torch(xp) else near
     return xp.where(near[:, None], _cast(xp, nearv, far), far)
 
 
 def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
-    """Kouyoumjian-Pathak UTD coefficient of a wedge of exterior angle n pi with hard faces: k [F]; phi (receiver),
-    phip (source) angles from face 0, distance parameter L, sin of the cone angle sinb0, R0, Rn [P] or [P, F]
+    """Kouyoumjian-Pathak UTD coefficient of a wedge of exterior angle n pi with hard faces: k [F] in the namespace
+    xp; phi (receiver), phip (source) angles from face 0, distance parameter L and sin of the cone angle sinb0
+    (float64 arrays [P]: the angles decide the side of a boundary also in single precision); R0, Rn [P] or [P, F]
     factors of the reflection terms of face 0 and face n (1 = rigid) -> [P, F]. delta [P]: frequency-independent
     term added to the bracket (impedance.delta: Luebbers -> exact impedance wedge)."""
+    phi, phip, L, sinb0 = (np.asarray(v, float) for v in (phi, phip, L, sinb0))
     terms = 0
     for idx, beta in enumerate((phi - phip, phi + phip)):
         for sgn in (+1, -1):
-            c = _cot_F(xp, k, L, beta, n, sgn)
+            c = _cot_F(xp, k, L, L / sinb0, beta, n, sgn)
             if idx == 0:
                 terms = terms + c
             else:
@@ -134,7 +136,8 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
                 terms = terms + (Rf if Rf.ndim == 2 else Rf[:, None]) * c
     if delta is not None:
         terms = terms + (delta if delta.ndim == 2 else delta[:, None])
-    return -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sinb0[:, None]) * terms
+    sb = torch.as_tensor(sinb0, dtype=k.dtype, device=k.device) if _is_torch(xp) else sinb0
+    return -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sb[:, None]) * terms
 
 
 BTM_RATIO = 1.15                          # growth of the steps of the refined grids
@@ -147,7 +150,7 @@ def _beta_terms(th_s, th_r, p, q, r0, rn):
     [n, 4], and the width [n] (m) of the peak of beta along the edge.
 
     ph = nu (pi + a th_s + c th_r) is taken to (-pi, pi]; at ph = 0 the two legs lie on a shadow or reflection
-    boundary of the edge. Within 1e-7 m of it (as in Geometry.grazes for the paths) the term vanishes. The integral
+    boundary of the edge. Within GRAZE (m) of it, as for the paths, the term vanishes. The integral
     over the peak of a term does not depend on its width, so |ph| below PHI_MIN is raised to it."""
     h = p * q / (p + q)
     num, den = [], []
@@ -156,7 +159,7 @@ def _beta_terms(th_s, th_r, p, q, r0, rn):
         for c in (1, -1):
             ph = NU_W * (np.pi + a * th_s + c * th_r)
             ph = ph - 2 * np.pi * np.round(ph / (2 * np.pi))
-            on = np.abs(ph) * h > 1e-7 * NU_W
+            on = np.abs(ph) * h > GRAZE * NU_W
             ph = np.where(on & (np.abs(ph) < PHI_MIN), np.copysign(PHI_MIN, ph), ph)
             num.append(np.where(on, np.sin(ph), 0.0) * (rn if c == 1 else r0))
             den.append(np.where(on, 2 * np.sin(0.5 * ph) ** 2, 1.0))

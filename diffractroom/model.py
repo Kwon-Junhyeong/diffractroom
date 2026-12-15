@@ -655,7 +655,7 @@ class Model:
             return out
 
         def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
-            return utd_D(xp, k, T(phs[sl]), T(phps[sl]), T(Ls[sl]), T(sbs[sl]), T(R0p[sl]), T(Rnp[sl]),
+            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
                          delta=T(dlp[sl]))
 
         Pz = np.broadcast_to
