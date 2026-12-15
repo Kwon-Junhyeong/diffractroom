@@ -6,7 +6,7 @@ the FDTD comparison). The path search of the first array of a plan includes the 
 which the later arrays reuse. Path search with numba when it is installed (--python forces the Python search).
 
 usage: python examples/benchmark.py [--device cpu|cuda] [--seeds 202,707] [--arrays 3] [--presets fast,accurate]
-       [--python] [--out benchmark.json] -> examples/output/<out>
+       [--btm-kernel torch|numba|triton] [--python] [--out benchmark.json] -> examples/output/<out>
 """
 import argparse
 import json
@@ -32,6 +32,7 @@ def sync(device):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default=None)
+    ap.add_argument("--btm-kernel", choices=("torch", "numba", "triton"), default="torch")
     ap.add_argument("--seeds", default="202,707")
     ap.add_argument("--arrays", type=int, default=3)
     ap.add_argument("--presets", default="fast,accurate")
@@ -40,10 +41,11 @@ def main():
     args = ap.parse_args()
     use_numba = False if args.python else None
     res = {"freqs": [float(FREQS[0]), float(FREQS[-1]), len(FREQS)], "machine": platform.processor(),
-           "numba": numba_available() and not args.python, "runs": []}
+           "numba": numba_available() and not args.python, "btm_kernel": args.btm_kernel, "runs": []}
     for preset in args.presets.split(","):
         for seed in (int(s) for s in args.seeds.split(",")):
-            room = Room.random(seed, xi=18.0, preset=preset, device=args.device, use_numba=use_numba)
+            options = dict(xi=18.0, preset=preset, device=args.device, use_numba=use_numba, btm_kernel=args.btm_kernel)
+            room = Room.random(seed, **options)
             rng = np.random.default_rng(seed)
             src = room.random_source(rng)
             centres = room.random_points(src, args.arrays, rng)
@@ -51,7 +53,7 @@ def main():
             if preset == args.presets.split(",")[0] and seed == int(args.seeds.split(",")[0]):
                 # warm-up, not timed: compiles the path search, loads the tables; then a fresh room without caches
                 room.transfer(src, MicArray.square(centres[0]), FREQS[:8], lmax=5.0)
-                room = Room.random(seed, xi=18.0, preset=preset, device=args.device, use_numba=use_numba)
+                room = Room.random(seed, **options)
             for i, c in enumerate(centres):
                 arr = MicArray.square(c)
                 sync(dev)
