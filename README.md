@@ -174,12 +174,10 @@ function instead.
   furniture is not modelled. One real, frequency-independent impedance for all surfaces.
 - Diffraction around up to four corners, beyond two only in chains of close corner pairs (door jambs, wall ends) and
   far corners; behind three or more corners the errors grow.
-- A gap one or two cells wide rings like a duct, which edge diffraction does not reproduce: arrays whose first sound
-  passes such a gap were off by more than 3 dB seven times as often as the others with rigid walls and four times as
-  often with ξ = 18. A face shorter than the wavelength reflects like a mirror in the model.
-- Validated at 200-1500 Hz on random plans, up to 2.6 kHz on 24 of them and up to 4 kHz on a door. The diffuse tail is
-  calibrated on the FDTD of three random plans, and in empty rectangular rooms the FDTD decays more slowly than the
-  tail; calibrate it on recordings for a real room.
+- A gap one or two cells wide can ring like a duct. The model misses this resonance and treats even a wall face
+  shorter than the wavelength as a mirror.
+- The floor-plan benchmark covers 200-1500 Hz. The diffuse tail was fitted to three simulated floor plans.
+  For a real room, calibrate the tail on recordings.
 
 ## Documentation
 
