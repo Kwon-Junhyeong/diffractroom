@@ -104,25 +104,36 @@ with m, d, l the distances source → point z₁ on edge A → point z₂ on edg
     β(θ_S, θ_R, x) = Σ_{a,c = ±1} sin(ν(π + aθ_S + cθ_R)) / ( cosh(ν η) − cos(ν(π + aθ_S + cθ_R)) ),      η = arcosh x
     x_A = (m d + (z₁ − z_S)(z₁ − z₂)) / (r_S d₀),      x_B = (d l + (z₂ − z₁)(z₂ − z_R)) / (d₀ r_R)
 
-(r_S, d₀, r_R: plan distances). A term whose sine vanishes is dropped. When the middle leg runs along the face the
-two corners share, the pair gets weight 1/2. The integral is summed on a grid of step c/(`btm_ppw` f_max) over
-±`btm_span` around the stationary points with a cosine taper on the outer 20 %. When the span is within 10⁻⁶ of a
-whole number (one or more) of steps, the grid is moved by half a step so that no point falls on a stationary point:
-on a shadow or reflection boundary the integrand is singular there. The contributions are binned in time with step
+(r_S, d₀, r_R: plan distances). When the middle leg runs along the face the two corners share, the pair gets weight
+1/2. The integral is summed on a grid of step Δ = c/(`btm_ppw` f_max) over ±`btm_span` around the stationary points
+with a cosine taper on the outer 20 %; when the span is within 10⁻⁶ of a whole number (one or more) of steps, the grid
+is moved by half a step so that no point falls on a stationary point. The contributions are binned in time with step
 1/(32 f_max) and linear interpolation, Fourier transformed, and divided by the interpolation loss sinc²(f Δt). Points
 arriving later than the cut length plus `btm_margin` are skipped.
 
-Near a shadow or reflection boundary of the second edge (for the source, of the first) the integrand also peaks along
-a line through the stationary points (x_B = 1, or x_A = 1), the more narrowly the closer the receiver is to the
-boundary, and the grid resolves the peak only some way off. No general bound is given for the error this leaves; it
-was measured in one case. A rigid room spans 0.2-12.2 m in x and y and is 2.5 m high; a wall along y = 6.0-6.2 m
-runs from its left wall to x = 6.0 m. The source is at (3, 9, 1.4) m and the receivers are at (6.0 + δ, 3, 1.2) m,
-3 m from the wall end and δ from the boundary x = 6.0 m of its two edges (`fast`, `lmax` = 8 m). The magnitude of the
-whole transfer function at 500, 1000 and 1700 Hz, computed together so that 1700 Hz sets the grid step, was compared
-with `btm_ppw` = 68. With the default `btm_ppw` = 8.5 it was off by up to 6 dB at
-1700 Hz, 2.5 dB at 1000 Hz and 0.3 dB at 500 Hz for |δ| from 1 to 5 cm, by more closer in, and by less than 0.01 dB
-from |δ| = 0.5 m; with `btm_ppw` = 17 by less than 0.15 dB from |δ| = 1 cm. Within a few millimetres of the boundary
-even `btm_ppw` = 34 and 68 differ by 0.5 dB or more.
+**Near a shadow or reflection boundary.** Let φ be the distance of ν(π + aθ_S + cθ_R) to the nearest multiple of 2π,
+zero on a boundary of the edge. The term peaks along the line x = 1, on which the path runs straight across the edge:
+
+    x_A = 1:  v = u (r_S + d₀)/r_S,      x_B = 1:  v = u r_R/(r_R + d₀)
+
+with u, v the distances of z₁, z₂ from the stationary points. Along z₂ the peak is φ d₀/ν wide for edge A and
+φ d₀ r_R/(ν(d₀ + r_R)) for edge B: a fraction of a millimetre when the face between the corners is short and the source
+or the receiver lies close to its extension. The uniform grid misses such a peak or hits it by chance. For every z₁ the points z₂ are
+therefore the uniform grid and, around each of the two lines, points whose distance grows from 1/16 of the peak width
+in steps 1.15 times larger each, up to Δ; the merged points have midpoint weights. Pairs whose peaks are wider than
+8 Δ keep the uniform grid. Near the lines
+
+    x − 1 = (p b − q a)² / ((P Q + a b + p q) p q),      P² = p² + a²,  Q² = q² + b²
+
+(p, q the plan lengths of the two legs of the edge and a, b the rises along them) and cosh(νη) − cos ψ = 2 sinh²(νη/2) + 2 sin²(ψ/2) keep the digits that single
+precision would lose. The integral over a peak does not depend on its width, so φ is not taken below 10⁻⁵ rad. A term
+whose boundary passes within 10⁻⁷ m of the edge is dropped, the mean of its two sides.
+
+Check: a rigid room spans 0.2-12.2 m in x and y and is 2.5 m high; a wall along y = 6.0-6.2 m runs from its left wall
+to x = 6.0 m. The source is at (3, 9, 1.4) m and the receivers are at (6.0 + δ, 3, 1.2) m, on both sides of the
+boundary x = 6.0 m that the two edges of the wall end share (`fast`, `lmax` = 8 m). At 500, 1000 and 1700 Hz the
+magnitude of the whole transfer function with the default `btm_ppw` = 8.5 is within 0.02 dB of that with
+`btm_ppw` = 34 for |δ| from 1 mm to 1.5 m, in double and in single precision.
 
 ## Third-order diffraction
 
@@ -156,8 +167,9 @@ a whole (`close_triples`):
     G₃ = −ν³/(64π³) · w ∏R_i · ∫∫∫ β_A β_B β_C / (m d e l) · e^{−jk(m + d + e + l)} dz₁ dz₂ dz₃
 
 with e the distance from z₂ on edge B to z₃ on edge C, β_B evaluated with x_B = (d e + (z₂ − z₁)(z₂ − z₃))/(d₀ e₀),
-and each leg between two corners along a face they share weighted 1/2. The grid, taper, binning and cut are those of
-the second-order integral (the triple sum runs in slabs of z₁). With `fourth_order` a far corner before or after
+and each leg between two corners along a face they share weighted 1/2. The taper, binning and cut are those of
+the second-order integral. z₂ runs over the uniform grid, and for every z₂ the points z₁ and z₃ are refined around
+the lines x_A = 1 and x_C = 1. With `fourth_order` a far corner before or after
 the three enters by its UTD coefficient as in third order. The integral costs N³ instead of N² points per path
 (N ≈ 150 with the "fast" span and grid). For this cost and a mixed result deep in the shadow (fewer arrays off by
 more than 3 dB, a larger largest error; [validation](validation.md#random-floor-plans)) the presets leave it off.

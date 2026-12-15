@@ -416,6 +416,42 @@ def test_btm3_ray_limit():
     assert np.all(np.abs(np.degrees(np.angle(G3 / cascade))) < 5.0)
 
 
+@pytest.mark.parametrize("dth", [0.3, 0.03, 1e-3, 1e-4])
+def test_btm_grid_near_boundary(dth):
+    """Source or receiver dth (rad) off a shadow boundary of the pair: the sums over the edges do not depend on the
+    grid step or the float type, at second and at third order."""
+    torch = pytest.importorskip("torch")
+    pi = math.pi
+    f = np.array([500.0, 1000.0, 1700.0])
+    one = [1.0] * 4
+    pairs = [[3.0, 0.1, 3.0, 1.4, 1.2, 0.8, 1.5 * pi, 0.0, pi + s * dth, 0.5] + one for s in (1, -1)]
+    pairs += [[3.0, 0.1, 3.0, 1.4, 1.2, 0.5 * pi + s * dth, 1.5 * pi, 0.0, 2.0, 0.5] + one for s in (1, -1)]
+    triple = [[3.0, 0.2, 0.2, 3.0, 1.4, 1.2, 0.8, 1.5 * pi, 0.0, 1.5 * pi, 0.0, pi + dth, 0.25] + [1.0] * 6]
+    g2 = lambda ppw, dt: diffraction.btm2_each(pairs, f, 2.0, "cpu", dtype=dt, ppw=ppw).numpy()
+    g3 = lambda ppw, dt: diffraction.btm3_weighted(triple, f, 2.0, "cpu", dtype=dt, ppw=ppw).numpy()[None]
+    for g in (g2, g3):
+        ref = g(17.0, torch.float64)
+        assert np.all(np.abs(g(8.5, torch.float64) / ref - 1) < 0.01)
+        assert np.all(np.abs(g(8.5, torch.float32) / ref - 1) < 0.01)
+
+
+def test_btm2_jump_across_boundary():
+    """The second-order field of a pair jumps at the shadow boundary of edge B by the first-order field of edge A
+    (which starts there), and on the boundary it is the mean of the two sides."""
+    torch = pytest.importorskip("torch")
+    pi = math.pi
+    f = np.array([500.0, 1000.0, 1700.0])
+    item = lambda th: [3.0, 0.1, 3.0, 1.3, 1.3, 0.8, 1.5 * pi, 0.0, th, 0.5, 1.0, 1.0, 1.0, 1.0]
+    lo, on, hi = diffraction.btm2_each([item(pi + d) for d in (-1e-4, 0.0, 1e-4)], f, 3.0, "cpu", dtype=torch.float64,
+                                       ppw=17.0).numpy()
+    assert np.all(np.abs(on - 0.5 * (lo + hi)) < 0.01 * np.abs(hi - lo))
+    one = np.ones(1)
+    D = diffraction.utd_D(np, 2 * pi * f / C_SOUND, 1.5 * pi * one, 0.8 * one, 3.0 * 3.1 / 6.1 * one, one, one,
+                          one).reshape(-1)
+    G1 = D / math.sqrt(3.0 * 3.1 * 6.1)
+    assert np.all(np.abs(np.abs(hi - lo) / np.abs(G1) - 1) < 0.03)
+
+
 def slit_room():
     """Corridor and room joined only by a slit one cell wide down the side of a one-cell wall: the first sound bends
     at the top of the slit, at the end of that wall and around it, three corners closer than 3 m."""
