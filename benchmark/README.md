@@ -46,8 +46,8 @@ and metrics.
 
 ## Data
 
-The plans, the FDTD pressure and the source spectrum are in the Zenodo record of the paper,
-[doi:10.5281/zenodo.25019241](https://doi.org/10.5281/zenodo.25019241): `benchmark.zip` (190 MB, CC BY 4.0). It unpacks
+Download `benchmark.zip` (190 MB, CC BY 4.0) from [Zenodo](https://doi.org/10.5281/zenodo.25121120).
+It contains the plans, the FDTD pressure, the source spectrum and the split manifest. It unpacks
 into a folder `benchmark/` with `manifest.csv`, `source.npz` and `plans/`; unpack it outside this repository and give
 that folder to `evaluate.py` as `bench_dir`.
 

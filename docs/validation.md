@@ -4,8 +4,7 @@ The engine was compared with a 3D finite-difference time-domain (FDTD) simulatio
 measured through three doors in two buildings (a meeting room and a hallway, an office and a kitchen, an office and a
 long hallway) and with an independent FDTD data set of the first two rooms. This page summarizes what was compared,
 how, and the results. The FDTD data of the random floor plans are the benchmark of this package
-([benchmark/README.md](../benchmark/README.md)); the scripts and result files behind the other numbers are in the data
-set of the accompanying paper, [doi:10.5281/zenodo.25019241](https://doi.org/10.5281/zenodo.25019241).
+([benchmark/README.md](../benchmark/README.md)), available on [Zenodo](https://doi.org/10.5281/zenodo.25121120).
 
 ## Setup
 

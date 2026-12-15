@@ -13,7 +13,7 @@ line. Left of the line, image sources alone: none of their paths reaches the sid
 direct sound and its reflections through the door. Right of it, diffractroom adds the diffraction at the door jambs and
 wall ends, and the pulse reaches the four-microphone array in the side room. Colour: the pressure times the length of
 the shortest path around the walls to each point, which undoes the spreading of the first sound, on one compressed
-scale for both halves (`examples/wave_snapshot.py`).
+scale for both halves.
 
 - **Against a 3D wave simulation.** On 275 random floor plans the early level (200-1500 Hz, rigid walls) at the 1820
   arrays out of sight of the source is within a median of 0.29 dB of a finite-difference time-domain (FDTD)
@@ -211,9 +211,9 @@ function instead.
 
 ## Citation
 
-Kwon, J. diffractroom: multichannel room impulse responses with edge diffraction on floor plans. Zenodo.
-[doi:10.5281/zenodo.25023329](https://doi.org/10.5281/zenodo.25023329). The metadata are in
+For the software, cite the version you used with the metadata in
 [CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.1.0/CITATION.cff).
+If you use the [FDTD benchmark data](https://doi.org/10.5281/zenodo.25121120), cite the data set separately.
 
 ## License
 
