@@ -57,7 +57,7 @@ that folder to `evaluate.py` as `bench_dir`.
 |---|---|
 | `plans/plan_<seed>.npz` | `occupancy` [62, 62] uint8 (rows along y, 1 = solid, grid corner at the origin), `cell` (0.2 m), `height` (2.5 m), `source` [3], `microphones` [36, 3] (array a: rows 4a to 4a + 3), `centres` [9, 2], `fs` (Hz), `pressure_rigid` and `pressure_xi18` [n, 36] float32 (FDTD pressure from t = 0), `xi` (18) |
 | `source.npz` | `f` (Hz) and `Q` (complex): spectrum of the FDTD source in free field at 1 m, on the rfft grid of 2^15 points at `fs`; `delay`: the source pulse peaks this long after t = 0 |
-| `manifest.csv` | one row per array: `split`, `plan`, `array`, `los` (1 = the plan segment from the source to the array centre is free), the first arrival, from the geometry alone (the shortest free path around the walls, `Room.first_arrival`): `first_kind` (`spec` for the direct sound, `d1`, `d2`, ... for the number of corners it bends at, also in `first_corners`), `first_length_m` (3D, the shortest over the four microphones), `first_azimuth_deg` (the direction it comes from at the centre, counterclockwise from +x), `first_modelled` (1 = the path set of this package holds it), `t_first_s` (`delay` + `first_length_m` / 343 m/s: where the windows start, 1.5 ms earlier), `centre_x`, `centre_y` |
+| `manifest.csv` | one row per array: `split`, `plan`, `array`, `los` (1 = the plan segment from the source to the array centre is free), the first arrival, from the geometry alone (the shortest free path around the walls, `Room.first_arrival`): `first_kind` (`spec` for the direct sound, `d1`, `d2`, ... for the number of corners it bends at, also in `first_corners`), `first_length_m` (3D, the shortest over the four microphones), `first_azimuth_deg` (the direction it comes from at the centre, counterclockwise from +x), `first_modelled` (1 = the benchmark path set includes it), `t_first_s` (`delay` + `first_length_m` / 343 m/s: where the windows start, 1.5 ms earlier), `centre_x`, `centre_y` |
 
 All positions are in metres in the frame of the occupancy grid. The FDTD pressure is not an impulse response: it is
 the response to the source pulse, whose spectrum is `Q`.
@@ -95,7 +95,7 @@ then windowed from 1.5 ms before `t_first_s` to 3 ms ("early") and 10 ms after i
 
 Arrays without a line of sight to the source, levels in dB (absolute error median / p90 / max and signed mean over the
 arrays that are not silent), directions of the early window within 5° of the FDTD. `test`: 120 plans, 713 arrays;
-`final`: 120 plans, 770 arrays; `deep-test`: 39 plans, 351 arrays. The presets are those of this version (fourth
+`final`: 120 plans, 770 arrays; `deep-test`: 39 plans, 351 arrays. The table uses version 0.1.0 (fourth
 order, far corners from 1.5 m and the close pairs without a shared face included;
 [docs/validation.md](../docs/validation.md)). They were computed on a GPU, where the package computes in float32 by
 default; on a CPU it computes in float64, which on the 144 arrays of `dev`, each with both kinds of walls, changed the
@@ -104,20 +104,20 @@ broadband level of single arrays by up to 0.16 dB and the medians by up to 0.006
 | model | walls | split | silent | level error | mean | direction within 5° |
 |---|---|---|---|---|---|---|
 | image sources alone (`--preset accurate --kinds spec`) | rigid | test | 270 | 95 of the other 443 are more than 20 dB too low | | 45 |
-| this package, `fast` | rigid | test | 0 | 0.24 / 1.25 / 10.58 | +0.18 | 671 |
-| this package, `accurate` | rigid | test | 0 | 0.23 / 1.24 / 10.45 | +0.17 | 668 |
+| diffractroom, `fast` | rigid | test | 0 | 0.24 / 1.25 / 10.58 | +0.18 | 671 |
+| diffractroom, `accurate` | rigid | test | 0 | 0.23 / 1.24 / 10.45 | +0.17 | 668 |
 | image sources alone | ξ = 18 | test | 270 | 95 of the other 443 are more than 20 dB too low | | 44 |
-| this package, `fast` | ξ = 18 | test | 0 | 0.32 / 1.58 / 9.11 | +0.38 | 675 |
-| this package, `accurate` | ξ = 18 | test | 0 | 0.33 / 1.62 / 8.34 | +0.40 | 674 |
+| diffractroom, `fast` | ξ = 18 | test | 0 | 0.32 / 1.58 / 9.11 | +0.38 | 675 |
+| diffractroom, `accurate` | ξ = 18 | test | 0 | 0.33 / 1.62 / 8.34 | +0.40 | 674 |
 | image sources alone | rigid | final | 351 | 106 of the other 419 are more than 20 dB too low | | 38 |
-| this package, `fast` | rigid | final | 0 | 0.28 / 1.64 / 8.52 | +0.29 | 714 |
-| this package, `accurate` | rigid | final | 0 | 0.27 / 1.50 / 8.27 | +0.27 | 715 |
+| diffractroom, `fast` | rigid | final | 0 | 0.28 / 1.64 / 8.52 | +0.29 | 714 |
+| diffractroom, `accurate` | rigid | final | 0 | 0.27 / 1.50 / 8.27 | +0.27 | 715 |
 | image sources alone | ξ = 18 | final | 351 | 106 of the other 419 are more than 20 dB too low | | 44 |
-| this package, `fast` | ξ = 18 | final | 0 | 0.36 / 1.90 / 7.16 | +0.51 | 714 |
-| this package, `accurate` | ξ = 18 | final | 0 | 0.36 / 1.86 / 7.18 | +0.53 | 714 |
+| diffractroom, `fast` | ξ = 18 | final | 0 | 0.36 / 1.90 / 7.16 | +0.51 | 714 |
+| diffractroom, `accurate` | ξ = 18 | final | 0 | 0.36 / 1.86 / 7.18 | +0.53 | 714 |
 | image sources alone | rigid | deep-test | 248 | 24 of the other 103 are more than 20 dB too low | | 8 |
-| this package, `fast` | rigid | deep-test | 0 | 0.45 / 2.42 / 10.96 | +0.04 | 310 |
-| this package, `accurate` | rigid | deep-test | 0 | 0.46 / 2.28 / 10.90 | −0.00 | 309 |
+| diffractroom, `fast` | rigid | deep-test | 0 | 0.45 / 2.42 / 10.96 | +0.04 | 310 |
+| diffractroom, `accurate` | rigid | deep-test | 0 | 0.46 / 2.28 / 10.90 | −0.00 | 309 |
 | image sources alone | ξ = 18 | deep-test | 248 | 25 of the other 103 are more than 20 dB too low | | 12 |
-| this package, `fast` | ξ = 18 | deep-test | 0 | 0.61 / 2.52 / 10.89 | +0.58 | 314 |
-| this package, `accurate` | ξ = 18 | deep-test | 0 | 0.62 / 2.52 / 10.82 | +0.58 | 315 |
+| diffractroom, `fast` | ξ = 18 | deep-test | 0 | 0.61 / 2.52 / 10.89 | +0.58 | 314 |
+| diffractroom, `accurate` | ξ = 18 | deep-test | 0 | 0.62 / 2.52 / 10.82 | +0.58 | 315 |

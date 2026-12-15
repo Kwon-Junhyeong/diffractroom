@@ -1,5 +1,8 @@
 # Validation
 
+The acoustic comparisons and preset timings below refer to version 0.1.0. Version 0.2.0 changes the edge grid
+and the set of reflected paths.
+
 The engine was compared with a 3D finite-difference time-domain (FDTD) simulation of the same scenes, with responses
 measured through three doors in two buildings (a meeting room and a hallway, an office and a kitchen, an office and a
 long hallway) and with an independent FDTD data set of the first two rooms. This page summarizes what was compared,
