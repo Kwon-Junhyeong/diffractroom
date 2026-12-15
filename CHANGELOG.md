@@ -4,6 +4,23 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
+## 0.2.0 - unreleased
+
+### Added
+
+- `Room` accepts `btm_kernel="numba"` on the CPU and `btm_kernel="triton"` on CUDA.
+
+### Changed
+
+- Edge integrals use a finer grid near shadow and reflection boundaries. Results can change for the same input.
+
+### Fixed
+
+- Restore missing reflections at concave corners and the outermost ceiling image.
+- Apply face weights to rays along absorbing walls.
+- Align the path and diffraction tests at shadow boundaries.
+- Ignore zero-weight paths when sizing the second-order integration grid.
+
 ## 0.1.0 - 2026-12-10
 
 ### Added
