@@ -71,6 +71,43 @@ def test_line_of_sight():
 
 
 @pytest.mark.parametrize("use_numba", [False, True])
+@pytest.mark.parametrize("a, b", [((1.5, 1.5), (3.5, 3.5)), ((2.2, 1.2), (4.2, 2.2)), ((4.2, 2.2), (2.2, 1.2))])
+def test_reflections_through_a_concave_corner(a, b, use_numba):
+    """The legs of a line exactly through concave corners are those of a line just beside them."""
+    if use_numba and not numba_available():
+        pytest.skip("numba is not installed")
+    pf = PathFinder(Geometry(box(40, 40)), 4, 30.0, use_numba=use_numba)
+
+    def sums(d):
+        out = {}
+        for lg in pf.legs(np.array(a), np.array(b) + [d, 0.0]):
+            s = out.setdefault((len(lg.walls), round(lg.length, 2)), np.zeros(2))
+            s += lg.weight, lg.weight * sum(lg.cos_in)
+        return out
+
+    beside = sums(1e-5)
+    for d in (0.0, 1e-8, -1e-7, 3e-7, -1e-5):
+        got = sums(d)
+        assert got.keys() == beside.keys()
+        assert all(np.allclose(got[k], beside[k], atol=1e-4) for k in beside)
+
+
+@pytest.mark.parametrize("use_numba", [False, True])
+def test_legs_from_a_corner_back_to_it(use_numba):
+    """From the corner of the L-shaped room: through each of the three concave corners and back (two reflections there),
+    and along a face to the wall at its end and back (at the end of that wall: 1/2)."""
+    if use_numba and not numba_available():
+        pytest.skip("numba is not installed")
+    g = Geometry(l_room())
+    c = g.corners[0].pos
+    legs = PathFinder(g, 2, 10.0, use_numba=use_numba).legs(c, c)
+    got = [(len(lg.walls), lg.weight, round(lg.length, 6)) for lg in legs]
+    assert got.count((2, 1.0, round(4 * math.sqrt(2), 6))) == 3
+    assert got.count((1, 0.5, 4.0)) == 2
+    assert {k[1] for k in got if k[0] == 2 and k[2] < 5.7} == {1.0}
+
+
+@pytest.mark.parametrize("use_numba", [False, True])
 def test_cells_touching_at_a_vertex_close_the_free_space(use_numba):
     if use_numba and not numba_available():
         pytest.skip("numba not installed")
@@ -225,7 +262,7 @@ def test_reflection_count():
 
 
 # API, units
-def test_direct_and_floor_image_units():
+def test_direct_floor_and_ceiling_images():
     room = Room(box(100, 100), height=3.0, preset="fast", max_reflections=0, floor_ceiling_order=0,
                 double_diffraction="utd", backend="numpy")
     s, m = np.array([9.0, 10.0, 1.2]), np.array([12.0, 11.0, 0.8])
@@ -234,7 +271,8 @@ def test_direct_and_floor_image_units():
     k = 2 * np.pi * f / C_SOUND
     L1 = np.linalg.norm(s - m)
     L2 = np.linalg.norm(s * [1, 1, -1] - m)
-    assert np.allclose(G[0], np.exp(-1j * k * L1) / L1 + np.exp(-1j * k * L2) / L2, rtol=1e-12, atol=0)
+    L3 = np.linalg.norm(s * [1, 1, -1] + [0, 0, 6.0] - m)
+    assert np.allclose(G[0], sum(np.exp(-1j * k * L) / L for L in (L1, L2, L3)), rtol=1e-12, atol=0)
 
 
 def test_rir_direct_pulse():
@@ -456,6 +494,16 @@ def test_btm2_jump_across_boundary():
                           one).reshape(-1)
     G1 = D / math.sqrt(3.0 * 3.1 * 6.1)
     assert np.all(np.abs(np.abs(hi - lo) / np.abs(G1) - 1) < 0.03)
+
+
+@pytest.mark.parametrize("xi", [None, 18.0])
+def test_field_symmetric_in_height(xi):
+    """Turning the room upside down (source and microphone heights z -> H - z) does not change the field."""
+    r = Room(l_room(), height=2.5, preset="quick", backend="numpy", double_diffraction="utd", xi=xi)
+    f = np.array([250.0, 500.0, 1000.0])
+    a, b = (r.transfer((1.0, 1.1, zs), MicArray([(3.3, 1.3, zr)]), f, lmax=40.0)
+            for zs, zr in ((1.4, 0.3), (1.1, 2.2)))
+    assert np.allclose(a, b, rtol=1e-9, atol=1e-12)
 
 
 @pytest.mark.parametrize("xi", [None, 18.0])

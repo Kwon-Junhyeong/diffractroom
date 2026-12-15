@@ -38,11 +38,14 @@ and its pieces checked for line of sight.
 A reflection on a face of a corner right before or after that corner is excluded: the wedge coefficient holds it.
 A reflection at the end of a wall, and a leg through a corner, count with weight 1/2 when the line passes within 10⁻⁷
 m of the wall end or corner; farther on the solid side the leg is blocked. Such a path lies on a shadow or reflection
-boundary, where the geometrical field is half its value, and the diffraction term supplies the rest.
+boundary, where the geometrical field is half its value, and the diffraction term supplies the rest. In a concave
+corner, which does not diffract, a line through the corner keeps one of the two orders of its walls, as a line beside
+the corner does.
+
 **Floor and ceiling.** Rigid or absorbing horizontal planes at z = 0 and z = H are unfolded into images of the source
-at heights 2mH + z_s (2|m| reflections) and 2mH − z_s (|2m − 1| reflections), |m| ≤ `floor_ceiling_order`. Walls are
-vertical, so each plan path combines with every image; the 3D length is √(L_plan² + Δz²) and every leg keeps the
-slope of the unfolded path.
+at heights 2mH + z_s (2|m| reflections) and 2mH − z_s (|2m − 1| reflections), up to 2 `floor_ceiling_order` + 1
+reflections. Walls are vertical, so each plan path combines with every image; the 3D length is √(L_plan² + Δz²) and
+every leg keeps the slope of the unfolded path.
 
 **Reflection coefficients.** Walls, floor and ceiling are locally reacting with a real specific impedance ξ = Z/(ρc):
 
@@ -191,11 +194,12 @@ The exact far-field coefficient of the impedance wedge (Malyuzhinets 1958) in th
 with ψ the Malyuzhinets function of half-angle Φ. Both brackets have the same residues on the shadow and reflection
 boundaries, so Δ is finite and frequency independent. It is tabulated on a 1° grid of (φ, φ') for η' up to 0.95 and
 the three face combinations (both faces, face 0 only, face n only) and interpolated linearly (`impedance.py`; the
-table ships with the package). The BTM terms of absorbing edges are multiplied term by term by the same T₁ (terms
-with −θ_R) and T₂ (terms with +θ_R), faded out within about 10° of the incident shadow boundary, where the edge
-field is half the incident wave whatever the faces. T₁ and T₂ are tabulated as products with their cotangent sums;
-near the reflection boundary of face 0 the product (T₁ − 1)(c(π − β⁻) + c(π − β⁺)) is itself singular, like
-(R_0 − 1) c(π − β⁺), so the table holds its regular part and the singular term is added back exactly.
+table ships with the package); steeper paths (η' above 0.95) take its last value. The BTM terms of absorbing edges
+are multiplied term by term by the same T₁ (terms with −θ_R) and T₂ (terms with +θ_R), faded out within about 10° of
+the incident shadow boundary, where the edge field is half the incident wave whatever the faces. T₁ and T₂ are
+tabulated as products with their cotangent sums; near the reflection boundary of face 0 the product (T₁ − 1)(c(π −
+β⁻) + c(π − β⁺)) is itself singular, like (R_0 − 1) c(π − β⁺), so the table holds its regular part and the singular
+term is added back exactly.
 
 **Face weights.** A wedge face that is short (a 0.2 m jamb or wall end) or seen at grazing incidence acts as a
 rigid face: the exact coefficient assumes infinitely long faces. Each face gets one weight from the spherical-wave

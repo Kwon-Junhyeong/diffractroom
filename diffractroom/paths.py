@@ -11,7 +11,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import _numba_paths
-from .geometry import clip_to_beam, hit, reflect
+from ._numba_paths import GRAZE
+from .geometry import _cross, clip_to_beam, hit, reflect
 
 
 @dataclass
@@ -28,6 +29,18 @@ def _dist(p, q):
     """Plan distance in the arithmetic of the compiled search, so that both keep the same legs at the length limit."""
     dx, dy = p[0] - q[0], p[1] - q[1]
     return math.sqrt(dx * dx + dy * dy)
+
+
+def _cosines(pts, normals):
+    """In-plane cosines of the incidence angles at the reflection points pts[1:-1]. The second of two reflections at
+    the same point, a concave corner, has that of the piece after it."""
+    out = []
+    for i, n in enumerate(normals):
+        d = pts[i + 1] - pts[i]
+        if not d.any():
+            d = pts[i + 2] - pts[i + 1]
+        out.append(abs(float(np.dot(d / max(np.linalg.norm(d), 1e-12), n))))
+    return tuple(out)
 
 
 def numba_available():
@@ -115,15 +128,14 @@ class PathFinder:
             vb = b.copy()                                       # image of b seen from a
             for k in reversed(ws):
                 vb = reflect(vb, self.g.walls[k])
-            cos_in = tuple(abs(float(np.dot((pts[i + 1] - pts[i]) / max(np.linalg.norm(pts[i + 1] - pts[i]), 1e-12),
-                                            self.g.walls[k].n))) for i, k in enumerate(ws))
+            cos_in = _cosines(pts, [self.g.walls[k].n for k in ws])
             out.append(Leg(ws, img, vb, L, cos_in, wgt))
         return out
 
     def _legs_fast(self, a, b, mo, exclude_first, exclude_last, near, slack, lim):
         """legs() with the compiled image tree and back-trace; same legs in the same order."""
         g = self.g
-        occ, pin, W0, W1, WN, CP = g.arrays()
+        occ, pin, W0, W1, WN, CV, CP = g.arrays()
         a, b = np.asarray(a, float), np.asarray(b, float)
         if near is None:
             tree = _numba_paths.images(W0, W1, WN, a[0], a[1], b[0], b[1], mo, lim)
@@ -152,8 +164,8 @@ class PathFinder:
         idx = np.nonzero(sel)[0]
         if not len(idx):
             return []
-        okv, wv, pts = _numba_paths.trace_batch(occ, pin, g.cell, W0, W1, WN, CP, a[0], a[1], b[0], b[1], ws, cnt,
-                                                 idx)
+        okv, wv, pts = _numba_paths.trace_batch(occ, pin, g.cell, W0, W1, WN, CV, CP, a[0], a[1], b[0], b[1], ws,
+                                                 cnt, idx)
         out = []
         for r in np.nonzero(okv)[0]:
             e = idx[r]
@@ -163,15 +175,16 @@ class PathFinder:
             for k in reversed(walls):
                 vb = reflect(vb, g.walls[k])
             P = pts[r, :n + 2]
-            cos_in = tuple(abs(float(np.dot((P[i + 1] - P[i]) / max(np.linalg.norm(P[i + 1] - P[i]), 1e-12), WN[k])))
-                           for i, k in enumerate(walls))
+            cos_in = _cosines(P, WN[list(walls)])
             out.append(Leg(walls, np.array([px[e], py[e]]), vb, float(L[e]), cos_in, float(wv[r])))
         return out
 
     def _trace(self, a, b, ws, img):
         """Back-trace b -> image -> ... -> a; checks the reflection points and the clearance of every piece.
-        Returns (ok, points a .. b, weight): a reflection exactly at the end of a wall counts 1/2 (the edge term
-        that would complete it vanishes there; at a concave corner the neighbouring wall holds the other half)."""
+        Returns (ok, points a .. b, weight): a reflection at the end of a wall counts 1/2 (the edge term
+        completes it). A line through a concave corner reflects there on both walls, at the corner. The two orders
+        correspond to lines on either side of the corner. At the corner, keep the order on the left.
+        A line along the other wall counts as an ordinary reflection at the end of the first wall."""
         g = self.g
         if not ws:
             return g.clear(a, b), [a, b], 0.5 ** g.grazes(a, b)
@@ -181,20 +194,32 @@ class PathFinder:
         wgt = 1.0
         for k in ws:
             images.append(reflect(images[-1], g.walls[k]))
-        for idx in range(len(ws) - 1, -1, -1):
+        idx = len(ws) - 1
+        while idx >= 0:
             w = g.walls[ws[idx]]
-            if np.dot(cur - w.p0, w.n) <= 1e-9:                 # cur must be in front of the wall
+            if np.dot(cur - w.p0, w.n) <= 1e-12:                # cur must be in front of the wall
                 return False, None, 0.0
-            q, ok, at_end = hit(cur, images[idx + 1], w)
+            tgt = images[idx + 1]
+            off = lambda c, p: abs(np.dot(p - g.walls[c].p0, g.walls[c].n)) > GRAZE
+            cc = [c if c >= 0 and (off(c, cur) or off(c, tgt)) else -1 for c in g.concave[ws[idx]]]
+            q, ok, end = hit(cur, tgt, w, cc)
             if not ok:
                 return False, None, 0.0
+            pair = end >= 0 and cc[end] >= 0
+            if pair:
+                if idx == 0 or ws[idx - 1] != cc[end]:
+                    return False, None, 0.0
+                q, far = (w.p1, w.p0) if end else (w.p0, w.p1)
+                if _cross(q - cur, far - q) * (-1) ** (len(ws) - 1 - idx) <= 0:
+                    return False, None, 0.0
             if not g.clear(cur, q):
                 return False, None, 0.0
-            if at_end:
+            if end >= 0 and not pair:
                 wgt *= 0.5
             wgt *= 0.5 ** g.grazes(cur, q)
-            pts.append(q)
+            pts += [q, q] if pair else [q]
             cur = q
+            idx -= 2 if pair else 1
         if not g.clear(cur, a):
             return False, None, 0.0
         wgt *= 0.5 ** g.grazes(cur, a)

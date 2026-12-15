@@ -6,7 +6,7 @@ compiled; Python only builds the Leg objects of the valid legs. Without numba th
 a grid line (within GRAZE) is free when a cell on either side is; the line-of-sight test cuts the segment at the
 grid lines, tests the midpoint of every piece, lets a cut of a corner by less than GRAZE pass and blocks a segment
 through a pinch vertex (within 1e-6 cell, more than 1e-7 m from both ends); a reflection at the end of a wall and a
-leg through a corner (within GRAZE) count 1/2.
+leg through a corner (within GRAZE) count 1/2; of the two orders of the reflections in a concave corner one counts.
 """
 import math
 
@@ -21,6 +21,7 @@ except ImportError:                       # pragma: no cover
 
 GRAZE = 1e-7                              # m: a line closer than this to a corner or wall end passes through it
 ON_LINE = 1e-9                            # m: a point closer than this to a grid line lies on it (rounding)
+AT_CORNER = 1e-11                         # m: a line closer than this to a concave corner runs into it (rounding)
 
 if AVAILABLE:
     @nb.njit(cache=True)
@@ -195,7 +196,7 @@ if AVAILABLE:
         return ws[:n], cnt[:n], px[:n], py[:n]
 
     @nb.njit(cache=True)
-    def trace_batch(occ, pin, cell, W0, W1, WN, CP, ax, ay, bx, by, ws, cnt, idx):
+    def trace_batch(occ, pin, cell, W0, W1, WN, CV, CP, ax, ay, bx, by, ws, cnt, idx):
         """Back-trace b -> image -> ... -> a for the candidate images idx (as PathFinder._trace): (ok [m],
         weight [m], points [m, max_order + 2, 2] from a to b)."""
         m = idx.shape[0]
@@ -225,9 +226,10 @@ if AVAILABLE:
             rev[0, 0], rev[0, 1] = bx, by
             nr = 1
             good = True
-            for j in range(nws - 1, -1, -1):
+            j = nws - 1
+            while j >= 0:
                 k = ws[e, j]
-                if (cx - W0[k, 0]) * WN[k, 0] + (cy - W0[k, 1]) * WN[k, 1] <= 1e-9:
+                if (cx - W0[k, 0]) * WN[k, 0] + (cy - W0[k, 1]) * WN[k, 1] <= 1e-12:
                     good = False
                     break
                 dx, dy = imx[j + 1] - cx, imy[j + 1] - cy
@@ -239,20 +241,40 @@ if AVAILABLE:
                 rx, ry = W0[k, 0] - cx, W0[k, 1] - cy
                 t = (rx * ey - ry * ex) / den
                 u = (rx * dy - ry * dx) / den
-                at_end = min(abs(u), abs(u - 1)) * abs(den) < GRAZE * math.sqrt(dx * dx + dy * dy)
-                if not (1e-9 < t < 1 - 1e-9 and (0 <= u <= 1 or at_end)):
+                end = 0 if abs(u) < abs(u - 1) else 1
+                out = (u - 1.0 if end else -u) * abs(den) / math.sqrt(dx * dx + dy * dy)
+                c = CV[k, end]                               # the other wall of a concave corner, unless the line
+                if c >= 0:                                   # runs along it
+                    d0 = (cx - W0[c, 0]) * WN[c, 0] + (cy - W0[c, 1]) * WN[c, 1]
+                    if abs(d0) <= GRAZE and abs(d0 + dx * WN[c, 0] + dy * WN[c, 1]) <= GRAZE:
+                        c = -1
+                if abs(out) >= (AT_CORNER if c >= 0 else GRAZE):
+                    end = -1
+                if not (0 < t < 1 - 1e-9 and (0 <= u <= 1 or end >= 0)):
                     good = False
                     break
                 qx, qy = cx + t * dx, cy + t * dy
+                pair = end >= 0 and c >= 0                   # both walls of a concave corner, at the corner
+                if pair:
+                    if j == 0 or ws[e, j - 1] != c:
+                        good = False
+                        break
+                    sg = (1 - 2 * end) * (1 - 2 * ((nws - 1 - j) % 2))
+                    qx, qy = (W1[k, 0], W1[k, 1]) if end else (W0[k, 0], W0[k, 1])
+                    if ((qx - cx) * ey - (qy - cy) * ex) * sg <= 0:
+                        good = False
+                        break
                 if not clear_seg(occ, pin, cell, cx, cy, qx, qy):
                     good = False
                     break
-                if at_end:
+                if end >= 0 and not pair:
                     wgt *= 0.5
                 wgt *= 0.5 ** grazes(CP, cx, cy, qx, qy)
-                rev[nr, 0], rev[nr, 1] = qx, qy
-                nr += 1
+                for _ in range(2 if pair else 1):
+                    rev[nr, 0], rev[nr, 1] = qx, qy
+                    nr += 1
                 cx, cy = qx, qy
+                j -= 2 if pair else 1
             if not good or not clear_seg(occ, pin, cell, cx, cy, ax, ay):
                 continue
             wgt *= 0.5 ** grazes(CP, cx, cy, ax, ay)

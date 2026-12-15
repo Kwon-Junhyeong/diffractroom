@@ -43,8 +43,9 @@ def _once(paths, pair_length):
 
 
 def z_images(zs, H, mz):
-    """(height, number of floor and ceiling reflections) of every image of a source at height zs, |m| <= mz."""
-    out = []
+    """(height, number of floor and ceiling reflections) of every image of a source at height zs with up to 2 mz + 1
+    reflections, whichever of the two planes comes first."""
+    out = [(2 * (mz + 1) * H - zs, 2 * mz + 1)]
     for m in range(-mz, mz + 1):
         out.append((2 * m * H + zs, 2 * abs(m)))
         out.append((2 * m * H - zs, abs(2 * m - 1)))
@@ -70,7 +71,7 @@ class Model:
     max_len : float, optional
         Longest plan path length searched, m.
     mz : int, optional
-        Order of the floor/ceiling images: heights 2 m H + zs and 2 m H - zs for |m| <= mz (`z_images`), every
+        Order of the floor/ceiling images: up to 2 mz + 1 reflections in all (`z_images`), every
         image up to 2 mz reflections and one with 2 mz + 1 (mz = 0: the direct path and the floor reflection).
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
@@ -550,6 +551,19 @@ class Model:
               + (1 - W0) * Wn * impedance.delta(ph, php, z, eta))
         return R0, Rn, dl
 
+    def _btm_out(self, php, ph):
+        """Angles ph at which the paths leave the edges of the BTM terms, entered at php. Straight along the extension
+        of a face (ph = pi/2, pi: two edges in line across a door) the two BTM terms of a factor T cancel and T is
+        infinite; their product is finite. With absorbing walls such an angle is moved by up to 1e-4 rad, 1 % of its
+        distance to the nearest shadow or reflection boundary."""
+        ph, php = np.asarray(ph, float), np.asarray(php, float)
+        if self.xi is None:
+            return ph
+        at = np.minimum(np.abs(ph - np.pi), np.abs(ph - 0.5 * np.pi)) < 1e-4
+        gap = np.min([np.abs(np.abs(ph - php) - np.pi), np.abs(ph + php - np.pi), np.abs(ph + php - 2 * np.pi)], 0)
+        near = np.where(np.abs(ph - np.pi) < 1.0, np.pi, 0.5 * np.pi)
+        return np.where(at & (gap > 1e-7), near + np.minimum(1e-4, 0.01 * gap), ph)
+
     def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
         """BTM term factors (T1, T2 of A, T1, T2 of B) with the same face weights as the UTD (edge_weights): the
         Tiberio-Pelosi-Manara factors of the four face states mixed bilinearly. sS, s0, sR: 3D legs source -> A,
@@ -593,6 +607,7 @@ class Model:
         ang_in = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_]].virt_a) for n_ in ia]
         ang_out = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_] + 1].virt_b) for n_ in ia]
         tS, tA, tB0, tB1, tC, tR = ang_in(A), ang_out(A), ang_in(A + 1), ang_out(A + 1), ang_in(A + 2), ang_out(A + 2)
+        tA, tB1, tR = self._btm_out(tS, tA), self._btm_out(tB0, tB1), self._btm_out(tC, tR)
         rS, d0, d1, rR = X[ia, A], hs[ia, A + 1], hs[ia, A + 2], Ht[:, 0] - X[ia, A + 2]
         cA, cB, cC = (P_([sel[n_][1][A[n_] + j] for n_ in ia]).astype(int) for j in range(3))
         sb = sinb[m]
@@ -730,7 +745,7 @@ class Model:
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
                 cols.append(Pz(zi[None, :], m.shape)[mb])
                 cols.append(np.full(int(mb.sum()), zr))
-                for x in (pap, pa, pbp, pb):
+                for x in (pap, self._btm_out(pap, pa), pbp, self._btm_out(pbp, pb)):
                     cols.append(Pz(x[:, None], m.shape)[mb])
                 cols.append(np.where(kd[mb] == 2, 0.5, 1.0) * r[mb])
                 cols += list(self.btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
@@ -780,6 +795,7 @@ class Model:
                     iin.append(2), iout.append(3)
                     cf.append(c2), cpa.append(ca), cpb.append(cb)
                 tA.append(cor(ca).phi(*lm.virt_b)), tB.append(cor(cb).phi(*lm.virt_a))
+            tA, tR = self._btm_out(tS, tA), self._btm_out(tB, tR)
             P3 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
             sb = sinb[m]
             hin = P3(hs[np.arange(len(d3)), iin])
@@ -830,6 +846,7 @@ class Model:
             tA = [phi(n_, A[n_], sel[n_][2][A[n_] + 1], "b") for n_ in ia]
             tB = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 1], "a") for n_ in ia]
             tR = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 2], "b") for n_ in ia]
+            tA, tR = self._btm_out(tS, tA), self._btm_out(tB, tR)
             rS, d0, rR = X[ia, A], hs[ia, A + 1], Ht[:, 0] - X[ia, A + 1]
             P4 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
             sb = sinb[m]
@@ -844,6 +861,7 @@ class Model:
                 zl = np.broadcast_to(zi[None, :], m.shape) + (zr - zi[None, :]) * X[:, 1:2] / Ht   # [P, Z]
                 u = [phi(n_, 2, sel[n_][2][2], "a") for n_ in ia], [phi(n_, 2, sel[n_][2][3], "b") for n_ in ia], \
                     [phi(n_, 3, sel[n_][2][3], "a") for n_ in ia], [phi(n_, 3, sel[n_][2][4], "b") for n_ in ia]
+                u = u[0], self._btm_out(u[0], u[1]), u[2], self._btm_out(u[2], u[3])
                 c2 = np.array([sel[n_][1][2] for n_ in ia])
                 c3 = np.array([sel[n_][1][3] for n_ in ia])
                 g2, g3, g4 = hs[:, 2], hs[:, 3], hs[:, 4]

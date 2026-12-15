@@ -13,7 +13,8 @@ import math
 PARAMETERS = {
     "max_reflections": "wall reflections of a specular path",
     "diffraction_reflections": "wall reflections per leg of a diffraction path",
-    "floor_ceiling_order": "order m of the floor/ceiling images (4m + 2 images per path before the length cut)",
+    "floor_ceiling_order": "order m of the floor/ceiling images (up to 2m + 1 reflections; 4m + 3 images per path "
+                           "before the length cut)",
     "double_diffraction": "'btm' (every corner pair by BTM), 'hybrid' (BTM for pairs along a shared face and pairs "
                           "closer than btm_near, UTD for the others), 'utd' (UTD only and no third or fourth order; no "
                           "PyTorch needed)",

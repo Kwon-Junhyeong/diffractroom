@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import _numba_paths
-from ._numba_paths import GRAZE, ON_LINE
+from ._numba_paths import AT_CORNER, GRAZE, ON_LINE
 
 C_SOUND = 343.0        # speed of sound (m/s)
 
@@ -117,6 +117,7 @@ class Geometry:
         return walls
 
     def _corners(self):
+        """Convex corners; fills concave [W, 2]: the wall met at a concave corner at each end of a wall (-1: none)."""
         occ, c = self.occ, self.cell
         quad = {(1, 1): 0.0, (1, 0): 0.5 * math.pi, (0, 0): math.pi, (0, 1): 1.5 * math.pi}   # (row, col) offsets
         ends = {}                                               # grid vertex (column, row) -> walls ending there
@@ -132,11 +133,19 @@ class Geometry:
             cn = Corner(np.array([j * c, i * c]), quad[(int(r), int(s))])
             cn.faces.update(ends.get((j, i), ()))
             out.append(cn)
+        self.concave = np.full((len(self.walls), 2), -1)
+        for i0, j0 in zip(*np.nonzero(solid == 3)):
+            v = (int(j0) + 1, int(i0) + 1)
+            ks = ends.get(v, ())
+            for k, other in (ks, ks[::-1]) if len(ks) == 2 else ():
+                p = self.walls[k].p0 / c
+                self.concave[k, 0 if (int(round(p[0])), int(round(p[1]))) == v else 1] = other
         return out
 
     def free(self, x, y, tol=GRAZE):
         """Free-space test of points. A point on a grid line (within tol, m) is free when a cell on either side is
-        free, so that legs along a face (between two corners of the same wall, grazing) are not blocked by rounding. Points outside the grid are solid."""
+        free, so that legs along a face (between two corners of the same wall, grazing) are not blocked by
+        rounding. Points outside the grid are solid."""
         fx, fy = np.asarray(x, float) / self.cell, np.asarray(y, float) / self.cell
         H, W = self.occ.shape
         out = np.zeros(np.shape(fx), bool)
@@ -164,15 +173,15 @@ class Geometry:
         return best
 
     def arrays(self):
-        """(occ uint8, pinch, W0, W1, WN, corner positions) as contiguous arrays for the compiled path search; pinch
-        is empty when the grid has no such vertex."""
+        """(occ uint8, pinch, W0, W1, WN, concave, corner positions) as contiguous arrays for the compiled path
+        search; pinch is empty when the grid has no such vertex."""
         if not hasattr(self, "_arr"):
             pin = self.pinch if self._pinched else np.zeros((0, 0), bool)
             self._arr = (np.ascontiguousarray(self.occ, np.uint8), np.ascontiguousarray(pin),
                          np.array([w.p0 for w in self.walls], float).reshape(-1, 2),
                          np.array([w.p1 for w in self.walls], float).reshape(-1, 2),
                          np.array([w.n for w in self.walls], float).reshape(-1, 2),
-                         np.ascontiguousarray(self._cpos, float))
+                         np.ascontiguousarray(self.concave, np.int64), np.ascontiguousarray(self._cpos, float))
         return self._arr
 
     def grazes(self, a, b):
@@ -320,18 +329,22 @@ def reflect(p, w):
     return p - 2 * d * w.n
 
 
-def hit(a, b, w, tol=1e-9):
-    """Intersection of the line a -> b with wall w: (point, ok, at_end), where ok means inside both segments and
-    at_end that the line passes an end of the wall within GRAZE."""
+def hit(a, b, w, concave=(-1, -1)):
+    """Intersection of the line a -> b with wall w: (point, ok, end), where ok means inside both segments and end is
+    the end of the wall (0 or 1) that the line passes within GRAZE (-1: neither). At a concave corner (concave: the
+    wall met at each end, -1 for none) the line must run into the corner itself (within AT_CORNER)."""
     d, e = b - a, w.p1 - w.p0
     den = d[0] * e[1] - d[1] * e[0]
     if abs(den) < 1e-14:
-        return None, False, False
+        return None, False, -1
     r = w.p0 - a
     t = (r[0] * e[1] - r[1] * e[0]) / den
     u = (r[0] * d[1] - r[1] * d[0]) / den
-    at_end = min(abs(u), abs(u - 1)) * abs(den) < GRAZE * math.hypot(d[0], d[1])
-    return a + t * d, (tol < t < 1 - tol) and (0 <= u <= 1 or at_end), at_end
+    end = 0 if abs(u) < abs(u - 1) else 1
+    out = (u - end if end else -u) * abs(den) / math.hypot(d[0], d[1])
+    if abs(out) >= (AT_CORNER if concave[end] >= 0 else GRAZE):
+        end = -1
+    return a + t * d, (0 < t < 1 - 1e-9) and (0 <= u <= 1 or end >= 0), end
 
 
 def _cross(a, b):
