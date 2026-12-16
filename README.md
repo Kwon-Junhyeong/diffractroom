@@ -192,7 +192,7 @@ function instead.
 
 ## Citation
 
-For the software, cite the version you used with the metadata in
+Use the DOI for the version you ran. See the [software archive](https://doi.org/10.5281/zenodo.25261334) or
 [CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CITATION.cff).
 If you use the [FDTD benchmark data](https://doi.org/10.5281/zenodo.25121120), cite the data set separately.
 
