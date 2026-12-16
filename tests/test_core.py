@@ -62,6 +62,49 @@ def test_line_of_sight():
     g = Geometry(l_room())
     assert g.clear(np.array([0.5, 0.5]), np.array([3.5, 0.5]))
     assert not g.clear(np.array([3.0, 1.0]), np.array([3.0, 3.0]))
+    h = 1e-4
+    for d, free in ((-1e-6, True), (0.0, True), (1e-7, True), (2e-7, False), (1e-6, False), (5e-4, False)):
+        e = h + d * math.sqrt(2)                             # segments across the corner, d (m) deep in the solid
+        for clear in (g.clear, g._clear_fn()):
+            assert clear(np.array([2.2 - h, 2.2 + e]), np.array([2.2 + e, 2.2 - h])) is free
+            assert clear(np.array([2.2 + e, 2.2 - h]), np.array([2.2 - h, 2.2 + e])) is free
+
+
+@pytest.mark.parametrize("use_numba", [False, True])
+@pytest.mark.parametrize("a, b", [((1.5, 1.5), (3.5, 3.5)), ((2.2, 1.2), (4.2, 2.2)), ((4.2, 2.2), (2.2, 1.2))])
+def test_reflections_through_a_concave_corner(a, b, use_numba):
+    """The legs of a line exactly through concave corners are those of a line just beside them."""
+    if use_numba and not numba_available():
+        pytest.skip("numba is not installed")
+    pf = PathFinder(Geometry(box(40, 40)), 4, 30.0, use_numba=use_numba)
+
+    def sums(d):
+        out = {}
+        for lg in pf.legs(np.array(a), np.array(b) + [d, 0.0]):
+            s = out.setdefault((len(lg.walls), round(lg.length, 2)), np.zeros(2))
+            s += lg.weight, lg.weight * sum(lg.cos_in)
+        return out
+
+    beside = sums(1e-5)
+    for d in (0.0, 1e-8, -1e-7, 3e-7, -1e-5):
+        got = sums(d)
+        assert got.keys() == beside.keys()
+        assert all(np.allclose(got[k], beside[k], atol=1e-4) for k in beside)
+
+
+@pytest.mark.parametrize("use_numba", [False, True])
+def test_legs_from_a_corner_back_to_it(use_numba):
+    """From the corner of the L-shaped room: through each of the three concave corners and back (two reflections there),
+    and along a face to the wall at its end and back (at the end of that wall: 1/2)."""
+    if use_numba and not numba_available():
+        pytest.skip("numba is not installed")
+    g = Geometry(l_room())
+    c = g.corners[0].pos
+    legs = PathFinder(g, 2, 10.0, use_numba=use_numba).legs(c, c)
+    got = [(len(lg.walls), lg.weight, round(lg.length, 6)) for lg in legs]
+    assert got.count((2, 1.0, round(4 * math.sqrt(2), 6))) == 3
+    assert got.count((1, 0.5, 4.0)) == 2
+    assert {k[1] for k in got if k[0] == 2 and k[2] < 5.7} == {1.0}
 
 
 @pytest.mark.parametrize("use_numba", [False, True])
@@ -219,7 +262,7 @@ def test_reflection_count():
 
 
 # API, units
-def test_direct_and_floor_image_units():
+def test_direct_floor_and_ceiling_images():
     room = Room(box(100, 100), height=3.0, preset="fast", max_reflections=0, floor_ceiling_order=0,
                 double_diffraction="utd", backend="numpy")
     s, m = np.array([9.0, 10.0, 1.2]), np.array([12.0, 11.0, 0.8])
@@ -228,7 +271,8 @@ def test_direct_and_floor_image_units():
     k = 2 * np.pi * f / C_SOUND
     L1 = np.linalg.norm(s - m)
     L2 = np.linalg.norm(s * [1, 1, -1] - m)
-    assert np.allclose(G[0], np.exp(-1j * k * L1) / L1 + np.exp(-1j * k * L2) / L2, rtol=1e-12, atol=0)
+    L3 = np.linalg.norm(s * [1, 1, -1] + [0, 0, 6.0] - m)
+    assert np.allclose(G[0], sum(np.exp(-1j * k * L) / L for L in (L1, L2, L3)), rtol=1e-12, atol=0)
 
 
 def test_rir_direct_pulse():
@@ -414,6 +458,98 @@ def test_btm3_ray_limit():
                                    "cpu", dtype=torch.float64, ppw=4.0).numpy()
     assert np.all(np.abs(20 * np.log10(np.abs(G3 / cascade))) < 0.7)
     assert np.all(np.abs(np.degrees(np.angle(G3 / cascade))) < 5.0)
+
+
+@pytest.mark.parametrize("dth", [0.3, 0.03, 1e-3, 1e-4])
+def test_btm_grid_near_boundary(dth):
+    """Source or receiver dth (rad) off a shadow boundary of the pair: the sums over the edges do not depend on the
+    grid step or the float type, at second and at third order."""
+    torch = pytest.importorskip("torch")
+    pi = math.pi
+    f = np.array([500.0, 1000.0, 1700.0])
+    one = [1.0] * 4
+    pairs = [[3.0, 0.1, 3.0, 1.4, 1.2, 0.8, 1.5 * pi, 0.0, pi + s * dth, 0.5] + one for s in (1, -1)]
+    pairs += [[3.0, 0.1, 3.0, 1.4, 1.2, 0.5 * pi + s * dth, 1.5 * pi, 0.0, 2.0, 0.5] + one for s in (1, -1)]
+    triple = [[3.0, 0.2, 0.2, 3.0, 1.4, 1.2, 0.8, 1.5 * pi, 0.0, 1.5 * pi, 0.0, pi + dth, 0.25] + [1.0] * 6]
+    g2 = lambda ppw, dt: diffraction.btm2_each(pairs, f, 2.0, "cpu", dtype=dt, ppw=ppw).numpy()
+    g3 = lambda ppw, dt: diffraction.btm3_weighted(triple, f, 2.0, "cpu", dtype=dt, ppw=ppw).numpy()[None]
+    for g in (g2, g3):
+        ref = g(17.0, torch.float64)
+        assert np.all(np.abs(g(8.5, torch.float64) / ref - 1) < 0.01)
+        assert np.all(np.abs(g(8.5, torch.float32) / ref - 1) < 0.01)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_btm2_zero_weight(precision):
+    """A vanishing path near a shadow boundary leaves the quadrature of every other path unchanged."""
+    torch = pytest.importorskip("torch")
+    pi = math.pi
+    f = np.array([500.0, 1000.0, 1700.0])
+    path = [3.0, 0.2, 3.0, 1.4, 1.2, 0.8, 1.5 * pi, 0.0, pi - 0.8, 0.5] + [1.0] * 4
+    zero = path[:8] + [pi - 1e-4, 0.0] + path[10:]
+    args = (f, 2.0, "cpu")
+    dt = getattr(torch, precision)
+    ref = diffraction.btm2_each([path], *args, dtype=dt)[0]
+    assert ref.abs().max() > 0
+    for rows, i in (([zero, path], 1), ([path, zero], 0)):
+        result = diffraction.btm2_each(rows, *args, dtype=dt)
+        torch.testing.assert_close(result[i], ref)
+        assert not result[1 - i].any()
+        weights = torch.tensor([[2.0], [3.0]], dtype=dt)
+        total = diffraction.btm2_weighted(rows, *args, lambda sl: weights[sl], dtype=dt, chunk=1)
+        torch.testing.assert_close(total, weights[i] * ref)
+    for rows in ([], [zero], [path]):
+        assert not diffraction.btm2_batch(rows, *args, dtype=dt, lcut=1.0).any()
+
+
+def test_btm2_jump_across_boundary():
+    """The second-order field of a pair jumps at the shadow boundary of edge B by the first-order field of edge A
+    (which starts there), and on the boundary it is the mean of the two sides."""
+    torch = pytest.importorskip("torch")
+    pi = math.pi
+    f = np.array([500.0, 1000.0, 1700.0])
+    item = lambda th: [3.0, 0.1, 3.0, 1.3, 1.3, 0.8, 1.5 * pi, 0.0, th, 0.5, 1.0, 1.0, 1.0, 1.0]
+    lo, on, hi = diffraction.btm2_each([item(pi + d) for d in (-1e-4, 0.0, 1e-4)], f, 3.0, "cpu", dtype=torch.float64,
+                                       ppw=17.0).numpy()
+    assert np.all(np.abs(on - 0.5 * (lo + hi)) < 0.01 * np.abs(hi - lo))
+    one = np.ones(1)
+    D = diffraction.utd_D(np, 2 * pi * f / C_SOUND, 1.5 * pi * one, 0.8 * one, 3.0 * 3.1 / 6.1 * one, one, one,
+                          one).reshape(-1)
+    G1 = D / math.sqrt(3.0 * 3.1 * 6.1)
+    assert np.all(np.abs(np.abs(hi - lo) / np.abs(G1) - 1) < 0.03)
+
+
+@pytest.mark.parametrize("xi", [None, 18.0])
+def test_field_symmetric_in_height(xi):
+    """Turning the room upside down (source and microphone heights z -> H - z) does not change the field."""
+    r = Room(l_room(), height=2.5, preset="quick", backend="numpy", double_diffraction="utd", xi=xi)
+    f = np.array([250.0, 500.0, 1000.0])
+    a, b = (r.transfer((1.0, 1.1, zs), MicArray([(3.3, 1.3, zr)]), f, lmax=40.0)
+            for zs, zr in ((1.4, 0.3), (1.1, 2.2)))
+    assert np.allclose(a, b, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("xi", [None, 18.0])
+@pytest.mark.parametrize("src, mic", [((12.2, 4.2, 1.4), (4.2, 12.2, 1.2)), ((12.2, 4.2, 1.4), (12.2, 12.2, 1.2)),
+                                      ((13.2, 12.2, 1.4), (3.2, 12.2, 1.2))],
+                         ids=["shadow", "reflection", "image shadow"])
+def test_field_continuous_at_boundary(src, mic, xi):
+    """On a shadow or reflection boundary of a corner and within a micrometre of it the total field is the same, in
+    single precision too."""
+    torch = pytest.importorskip("torch")
+    occ = box(80, 80)
+    occ[1:41, 1:41] = 1                        # corner at (8.2, 8.2)
+    r = Room(occ, preset="fast", device="cpu", xi=xi, floor_ceiling_order=0)
+    f = np.array([250.0, 500.0, 1000.0, 1700.0])
+    axis = 1 if src[1] == mic[1] else 0
+    G = []
+    for d in (0.0, 1e-8, -1e-7, 1e-7, 3e-7, -3e-7, 1e-6, -1e-6):
+        m = np.array(mic)
+        m[axis] += d
+        for dt in (torch.float64, torch.float32):
+            G.append(np.asarray(r.transfer(src, MicArray([m]), f, lmax=13.0, dtype=dt)).reshape(-1))
+    G = np.array(G)
+    assert np.all(np.abs(G - G[0]) < 2e-3 * np.abs(G[0]))
 
 
 def slit_room():

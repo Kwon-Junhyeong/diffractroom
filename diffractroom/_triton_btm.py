@@ -1,0 +1,84 @@
+"""Second-order edge integration on CUDA, with one thread per quadrature point."""
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+
+@triton.jit
+def _beta(coeff, e):
+    eta = libdevice.log1p(e + libdevice.sqrt_rn(e * (e + 2.0)))
+    s = libdevice.sinh(eta * (1.0 / 3.0))
+    sh = 2.0 * (s * s)
+    total = tl.full(e.shape, 0., tl.float32)
+    for j in tl.static_range(4):
+        num = tl.load(coeff + j)
+        den = tl.load(coeff + (4 + j))
+        total += libdevice.div_rn(num, sh + den)
+    return total
+
+
+@triton.jit
+def _bin(coeffs, u, tap, vv, da, db, weight, t0, ir, N, M, bins, dz, dtb, cut,
+         REFINE: tl.constexpr, SPEED: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    q = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = q < N * M
+    i = q // M
+    j = q % M
+    ptr = coeffs + row * 22
+    rs = tl.load(ptr)
+    mid = tl.load(ptr + 1)
+    rr = tl.load(ptr + 2)
+    zs = tl.load(ptr + 3)
+    zr = tl.load(ptr + 4)
+    gain = tl.load(ptr + 5)
+    z1 = tl.load(u + i, mask, 0.)
+    if REFINE:
+        ix = row * N * M + q
+        z2 = tl.load(vv + ix, mask, 0.)
+        diff_a = tl.load(da + ix, mask, 0.)
+        diff_b = tl.load(db + ix, mask, 0.)
+        w = tl.load(weight + ix, mask, 0.)
+    else:
+        z2 = tl.load(u + j, mask, 0.)
+        diff_a = z2 - libdevice.div_rn(z1 * (rs + mid), rs)
+        diff_b = z2 - libdevice.div_rn(z1 * rr, rr + mid)
+        w = dz * tl.load(tap + j, mask, 0.)
+    w = w * (dz * tl.load(tap + i, mask, 0.))
+    h = rs + mid + rr
+    a = libdevice.div_rn((zr - zs) * rs, h) + z1
+    b = libdevice.div_rn((zr - zs) * mid, h) + z2 - z1
+    c = libdevice.div_rn((zr - zs) * rr, h) - z2
+    m = libdevice.sqrt_rn(rs * rs + a * a)
+    leg = libdevice.sqrt_rn(mid * mid + b * b)
+    r = libdevice.sqrt_rn(rr * rr + c * c)
+    length = m + leg + r
+    keep = mask & (length <= cut) & (w != 0.)
+    xa = rs * diff_a
+    xb = (rr + mid) * diff_b
+    ea = libdevice.div_rn(xa * xa, (m * leg + a * b + rs * mid) * rs * mid)
+    eb = libdevice.div_rn(xb * xb, (leg * r + b * c + mid * rr) * mid * rr)
+    ga = _beta(ptr + 6, ea)
+    gb = _beta(ptr + 14, eb)
+    amp = libdevice.div_rn(gain * ga * gb, m * leg * r) * w
+    pos = libdevice.div_rn(libdevice.div_rn(length, SPEED) - tl.load(t0 + row), dtb)
+    lo = tl.floor(pos)
+    frac = pos - lo
+    idx = row * bins + tl.maximum(0, tl.minimum(lo.to(tl.int32), bins - 2))
+    tl.atomic_add(ir + idx, amp * (1. - frac), mask=keep, sem="relaxed")
+    tl.atomic_add(ir + idx + 1, amp * frac, mask=keep, sem="relaxed")
+
+
+def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
+    n, bins = ir.shape
+    if grid is None:
+        v = da = db = w = u
+        width = len(u)
+    else:
+        v, da, db, w = (x.contiguous() for x in grid)
+        width = v.size(-1)
+    with torch.cuda.device(u.device):
+        launch = (n, triton.cdiv(len(u) * width, 256))
+        _bin[launch](p, u, tap, v, da, db, w, t0, ir, len(u), width, bins, dz, dtb, float(cut),
+                     grid is not None, speed, 256, enable_fp_fusion=False)

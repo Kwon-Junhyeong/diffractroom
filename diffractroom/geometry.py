@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import _numba_paths
+from ._numba_paths import AT_CORNER, GRAZE, ON_LINE
 
 C_SOUND = 343.0        # speed of sound (m/s)
 
@@ -116,6 +117,7 @@ class Geometry:
         return walls
 
     def _corners(self):
+        """Convex corners; fills concave [W, 2]: the wall met at a concave corner at each end of a wall (-1: none)."""
         occ, c = self.occ, self.cell
         quad = {(1, 1): 0.0, (1, 0): 0.5 * math.pi, (0, 0): math.pi, (0, 1): 1.5 * math.pi}   # (row, col) offsets
         ends = {}                                               # grid vertex (column, row) -> walls ending there
@@ -131,17 +133,25 @@ class Geometry:
             cn = Corner(np.array([j * c, i * c]), quad[(int(r), int(s))])
             cn.faces.update(ends.get((j, i), ()))
             out.append(cn)
+        self.concave = np.full((len(self.walls), 2), -1)
+        for i0, j0 in zip(*np.nonzero(solid == 3)):
+            v = (int(j0) + 1, int(i0) + 1)
+            ks = ends.get(v, ())
+            for k, other in (ks, ks[::-1]) if len(ks) == 2 else ():
+                p = self.walls[k].p0 / c
+                self.concave[k, 0 if (int(round(p[0])), int(round(p[1]))) == v else 1] = other
         return out
 
-    def free(self, x, y):
-        """Free-space test of points. A point on a grid line (within 1e-7 cell) is free when a cell on either side
-        is free, so that legs along a face (between two corners of the same wall, grazing) are not blocked by
+    def free(self, x, y, tol=GRAZE):
+        """Free-space test of points. A point on a grid line (within tol, m) is free when a cell on either side is
+        free, so that legs along a face (between two corners of the same wall, grazing) are not blocked by
         rounding. Points outside the grid are solid."""
         fx, fy = np.asarray(x, float) / self.cell, np.asarray(y, float) / self.cell
         H, W = self.occ.shape
         out = np.zeros(np.shape(fx), bool)
-        for ei in (1e-7, -1e-7):
-            for ej in (1e-7, -1e-7):
+        tol = tol / self.cell
+        for ei in (tol, -tol):
+            for ej in (tol, -tol):
                 i, j = np.floor(fy + ei).astype(int), np.floor(fx + ej).astype(int)
                 ok = (i >= 0) & (i < H) & (j >= 0) & (j < W)
                 out[ok] |= self.occ[i[ok], j[ok]] == 0
@@ -163,20 +173,21 @@ class Geometry:
         return best
 
     def arrays(self):
-        """(occ uint8, pinch, W0, W1, WN, corner positions) as contiguous arrays for the compiled path search; pinch
-        is empty when the grid has no such vertex."""
+        """(occ uint8, pinch, W0, W1, WN, concave, corner positions) as contiguous arrays for the compiled path
+        search; pinch is empty when the grid has no such vertex."""
         if not hasattr(self, "_arr"):
             pin = self.pinch if self._pinched else np.zeros((0, 0), bool)
             self._arr = (np.ascontiguousarray(self.occ, np.uint8), np.ascontiguousarray(pin),
                          np.array([w.p0 for w in self.walls], float).reshape(-1, 2),
                          np.array([w.p1 for w in self.walls], float).reshape(-1, 2),
                          np.array([w.n for w in self.walls], float).reshape(-1, 2),
-                         np.ascontiguousarray(self._cpos, float))
+                         np.ascontiguousarray(self.concave, np.int64), np.ascontiguousarray(self._cpos, float))
         return self._arr
 
     def grazes(self, a, b):
-        """Number of corners that the open segment a-b passes exactly through (within 1e-7 m): such a leg lies on
-        the shadow boundary of the corner and counts 1/2, like a reflection at the end of a wall."""
+        """Number of corners that the open segment a-b passes exactly through (within GRAZE): such a leg lies on
+        the shadow boundary of the corner and counts 1/2, like a reflection at the end of a wall. Corners at the
+        ends of the segment (within 10 GRAZE) do not count: a reflection at the end of a wall has its own 1/2."""
         if not len(self._cpos):
             return 0
         d = np.asarray(b, float) - np.asarray(a, float)
@@ -184,20 +195,32 @@ class Geometry:
         if L2 < 1e-12:
             return 0
         r = self._cpos - np.asarray(a, float)
-        t = r @ d / L2
-        off = np.abs(r[:, 0] * d[1] - r[:, 1] * d[0]) / math.sqrt(L2)
-        return int(np.sum((off < 1e-7) & (t > 1e-9) & (t < 1 - 1e-9)))
+        L = math.sqrt(L2)
+        s = r @ d / L
+        off = np.abs(r[:, 0] * d[1] - r[:, 1] * d[0]) / L
+        return int(np.sum((off < GRAZE) & (s > 10 * GRAZE) & (s < L - 10 * GRAZE)))
 
     def clear(self, a, b):
         """Is the open segment a-b inside the free space? Exact grid traversal: the segment is cut where it crosses
-        the grid lines and the midpoint of every piece (one point inside each cell it passes through, 1 mm kept off
-        both ends) is tested with free(). A segment through a pinch vertex (within 1e-6 cell, and more than 1e-7 m
-        from both ends) is blocked: it would pass between two solid cells that touch there."""
+        the grid lines and the midpoint of every piece (one point inside each cell it passes through) is tested with
+        free(). A segment that cuts a corner by less than GRAZE, measured at right angles to the segment, is clear.
+        A segment through a pinch vertex (within 1e-6 cell, and more than 1e-7 m from both ends) is blocked: it would
+        pass between two solid cells that touch there."""
+        c = self._open(a, b)
+        if c != 1:
+            return c == 2
         L = math.dist(a, b)
-        if L < 2e-7:
-            return True
-        e0, e1 = 1e-7 / L, 1 - 1e-7 / L                  # the open segment, for the pinch vertices
-        t0, t1 = 1e-3 / L, 1 - 1e-3 / L
+        s = np.array([-(b[1] - a[1]), b[0] - a[0]]) * (GRAZE / L)
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        return self._open(a + s, b + s) == 2 or self._open(a - s, b - s) == 2
+
+    def _open(self, a, b):
+        """2 when the open segment a-b is free, 1 when it is only with every point moved by up to GRAZE, 0 when it is
+        blocked."""
+        L = math.dist(a, b)
+        if L < 2 * GRAZE:
+            return 2
+        t0, t1 = GRAZE / L, 1 - GRAZE / L                # the open segment
         ts = [np.array([t0, t1])]
         for ax in (0, 1):
             d = b[ax] - a[ax]
@@ -206,20 +229,19 @@ class Geometry:
                 js = np.arange(math.ceil(lo), math.floor(hi) + 1)
                 tt = (js * self.cell - a[ax]) / d
                 if self._pinched:
-                    inner = (tt > e0) & (tt < e1)
+                    inner = (tt > t0) & (tt < t1)
                     o = (a[1 - ax] + tt[inner] * (b[1 - ax] - a[1 - ax])) / self.cell     # the other coordinate
                     k = np.round(o).astype(int)
                     at = np.abs(o - k) < 1e-6                                         # crossings at a grid vertex
                     i, j = (k[at], js[inner][at]) if ax == 0 else (js[inner][at], k[at])
                     ok = (i >= 0) & (i < self.pinch.shape[0]) & (j >= 0) & (j < self.pinch.shape[1])
                     if np.any(self.pinch[i[ok], j[ok]]):
-                        return False
+                        return 0
                 ts.append(tt[(tt > t0) & (tt < t1)])
-        if L < 2e-3:
-            return True
         t = np.unique(np.concatenate(ts))
         t = 0.5 * (t[:-1] + t[1:])
-        return bool(np.all(self.free(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))))
+        x, y = a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])
+        return 2 if np.all(self.free(x, y, ON_LINE)) else int(np.all(self.free(x, y)))
 
     def _clear_fn(self):
         """clear(a, b), compiled when numba is installed (same rule)."""
@@ -307,17 +329,22 @@ def reflect(p, w):
     return p - 2 * d * w.n
 
 
-def hit(a, b, w, tol=1e-9):
-    """Intersection of the line a -> b with wall w: (point, ok, at_end), where ok means inside both segments and
-    at_end that the point is an end of the wall (within 1e-7 of the wall length)."""
+def hit(a, b, w, concave=(-1, -1)):
+    """Intersection of the line a -> b with wall w: (point, ok, end), where ok means inside both segments and end is
+    the end of the wall (0 or 1) that the line passes within GRAZE (-1: neither). At a concave corner (concave: the
+    wall met at each end, -1 for none) the line must run into the corner itself (within AT_CORNER)."""
     d, e = b - a, w.p1 - w.p0
     den = d[0] * e[1] - d[1] * e[0]
     if abs(den) < 1e-14:
-        return None, False, False
+        return None, False, -1
     r = w.p0 - a
     t = (r[0] * e[1] - r[1] * e[0]) / den
     u = (r[0] * d[1] - r[1] * d[0]) / den
-    return a + t * d, (tol < t < 1 - tol) and (-tol <= u <= 1 + tol), (abs(u) <= 1e-7 or abs(u - 1) <= 1e-7)
+    end = 0 if abs(u) < abs(u - 1) else 1
+    out = (u - end if end else -u) * abs(den) / math.hypot(d[0], d[1])
+    if abs(out) >= (AT_CORNER if concave[end] >= 0 else GRAZE):
+        end = -1
+    return a + t * d, (0 < t < 1 - 1e-9) and (0 <= u <= 1 or end >= 0), end
 
 
 def _cross(a, b):

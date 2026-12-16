@@ -22,6 +22,7 @@ import numpy as np
 from scipy.special import wofz
 
 from . import impedance
+from .diffraction import _btm_kernel
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, torch, utd_D
 from .geometry import C_SOUND
 from .paths import PathFinder
@@ -43,8 +44,9 @@ def _once(paths, pair_length):
 
 
 def z_images(zs, H, mz):
-    """(height, number of floor and ceiling reflections) of every image of a source at height zs, |m| <= mz."""
-    out = []
+    """(height, number of floor and ceiling reflections) of every image of a source at height zs with up to 2 mz + 1
+    reflections, whichever of the two planes comes first."""
+    out = [(2 * (mz + 1) * H - zs, 2 * mz + 1)]
     for m in range(-mz, mz + 1):
         out.append((2 * m * H + zs, 2 * abs(m)))
         out.append((2 * m * H - zs, abs(2 * m - 1)))
@@ -70,7 +72,7 @@ class Model:
     max_len : float, optional
         Longest plan path length searched, m.
     mz : int, optional
-        Order of the floor/ceiling images: heights 2 m H + zs and 2 m H - zs for |m| <= mz (`z_images`), every
+        Order of the floor/ceiling images: up to 2 mz + 1 reflections in all (`z_images`), every
         image up to 2 mz reflections and one with 2 mz + 1 (mz = 0: the direct path and the floor reflection).
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
@@ -106,6 +108,9 @@ class Model:
         Default "torch" when PyTorch is installed; "numpy" computes UTD only (btm=False).
     use_numba : bool, optional
         Compiled path search; default when numba is installed.
+    btm_kernel : {"torch", "numba", "triton"}, optional
+        Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
+        on CUDA in float32. Other precisions use the torch integral.
 
     Raises
     ------
@@ -117,7 +122,8 @@ class Model:
 
     def __init__(self, geo, H, max_order=6, max_order_diff=3, max_len=16.0, mz=4, xi=None, btm=True,
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
-                 order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None):
+                 order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
+                 btm_kernel="torch"):
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
@@ -145,6 +151,11 @@ class Model:
             self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = "cpu"
+
+        if btm_kernel != "torch" and not self.btm:
+            raise ValueError("btm_kernel requires double_diffraction='btm' or 'hybrid'")
+        self.btm_kernel = btm_kernel
+        self._accumulate = _btm_kernel(btm_kernel, self.device)
 
     def _mid_legs(self, ca, cb, Lp):
         """Legs from corner ca to corner cb up to Lp (m). Those of a longer search serve a shorter one, filtered by
@@ -550,6 +561,19 @@ class Model:
               + (1 - W0) * Wn * impedance.delta(ph, php, z, eta))
         return R0, Rn, dl
 
+    def _btm_out(self, php, ph):
+        """Angles ph at which the paths leave the edges of the BTM terms, entered at php. Straight along the extension
+        of a face (ph = pi/2, pi: two edges in line across a door) the two BTM terms of a factor T cancel and T is
+        infinite; their product is finite. With absorbing walls such an angle is moved by up to 1e-4 rad, 1 % of its
+        distance to the nearest shadow or reflection boundary."""
+        ph, php = np.asarray(ph, float), np.asarray(php, float)
+        if self.xi is None:
+            return ph
+        at = np.minimum(np.abs(ph - np.pi), np.abs(ph - 0.5 * np.pi)) < 1e-4
+        gap = np.min([np.abs(np.abs(ph - php) - np.pi), np.abs(ph + php - np.pi), np.abs(ph + php - 2 * np.pi)], 0)
+        near = np.where(np.abs(ph - np.pi) < 1.0, np.pi, 0.5 * np.pi)
+        return np.where(at & (gap > 1e-7), near + np.minimum(1e-4, 0.01 * gap), ph)
+
     def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
         """BTM term factors (T1, T2 of A, T1, T2 of B) with the same face weights as the UTD (edge_weights): the
         Tiberio-Pelosi-Manara factors of the four face states mixed bilinearly. sS, s0, sR: 3D legs source -> A,
@@ -593,6 +617,7 @@ class Model:
         ang_in = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_]].virt_a) for n_ in ia]
         ang_out = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_] + 1].virt_b) for n_ in ia]
         tS, tA, tB0, tB1, tC, tR = ang_in(A), ang_out(A), ang_in(A + 1), ang_out(A + 1), ang_in(A + 2), ang_out(A + 2)
+        tA, tB1, tR = self._btm_out(tS, tA), self._btm_out(tB0, tB1), self._btm_out(tC, tR)
         rS, d0, d1, rR = X[ia, A], hs[ia, A + 1], hs[ia, A + 2], Ht[:, 0] - X[ia, A + 2]
         cA, cB, cC = (P_([sel[n_][1][A[n_] + j] for n_ in ia]).astype(int) for j in range(3))
         sb = sinb[m]
@@ -655,7 +680,7 @@ class Model:
             return out
 
         def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
-            return utd_D(xp, k, T(phs[sl]), T(phps[sl]), T(Ls[sl]), T(sbs[sl]), T(R0p[sl]), T(Rnp[sl]),
+            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
                          delta=T(dlp[sl]))
 
         Pz = np.broadcast_to
@@ -730,7 +755,7 @@ class Model:
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
                 cols.append(Pz(zi[None, :], m.shape)[mb])
                 cols.append(np.full(int(mb.sum()), zr))
-                for x in (pap, pa, pbp, pb):
+                for x in (pap, self._btm_out(pap, pa), pbp, self._btm_out(pbp, pb)):
                     cols.append(Pz(x[:, None], m.shape)[mb])
                 cols.append(np.where(kd[mb] == 2, 0.5, 1.0) * r[mb])
                 cols += list(self.btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
@@ -743,7 +768,8 @@ class Model:
             for flag in (0.0, 1.0):
                 sub = btm_rows[btm_rows[:, 14] == flag, :14]
                 if len(sub):
-                    G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc, ppw=self.btm_ppw)
+                    G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc,
+                                   ppw=self.btm_ppw, kernel=self._accumulate)
                     parts["d2"] += TC(G)
         # third order: far corner (UTD) + close pair (BTM), see _paths3
         d3 = [p for p in paths.get("d3", []) if p[0] in (1, 2)] if (self.order3 and self.btm) else []
@@ -780,6 +806,7 @@ class Model:
                     iin.append(2), iout.append(3)
                     cf.append(c2), cpa.append(ca), cpb.append(cb)
                 tA.append(cor(ca).phi(*lm.virt_b)), tB.append(cor(cb).phi(*lm.virt_a))
+            tA, tR = self._btm_out(tS, tA), self._btm_out(tB, tR)
             P3 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
             sb = sinb[m]
             hin = P3(hs[np.arange(len(d3)), iin])
@@ -795,7 +822,7 @@ class Model:
                                               P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
             parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                        ppw=self.btm_ppw).to(ct)
+                                        ppw=self.btm_ppw, kernel=self._accumulate).to(ct)
         # fourth order (see _paths4): the first pair of the chain by BTM on the unfolded legs; a far corner by its UTD
         # coefficient and spreading over the legs to the chain's end (source or receiver side) and to the next unit
         # towards the pair, as in third order; a second pair by its own BTM transfer function on those legs divided
@@ -830,6 +857,7 @@ class Model:
             tA = [phi(n_, A[n_], sel[n_][2][A[n_] + 1], "b") for n_ in ia]
             tB = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 1], "a") for n_ in ia]
             tR = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 2], "b") for n_ in ia]
+            tA, tR = self._btm_out(tS, tA), self._btm_out(tB, tR)
             rS, d0, rR = X[ia, A], hs[ia, A + 1], Ht[:, 0] - X[ia, A + 1]
             P4 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
             sb = sinb[m]
@@ -844,6 +872,7 @@ class Model:
                 zl = np.broadcast_to(zi[None, :], m.shape) + (zr - zi[None, :]) * X[:, 1:2] / Ht   # [P, Z]
                 u = [phi(n_, 2, sel[n_][2][2], "a") for n_ in ia], [phi(n_, 2, sel[n_][2][3], "b") for n_ in ia], \
                     [phi(n_, 3, sel[n_][2][3], "a") for n_ in ia], [phi(n_, 3, sel[n_][2][4], "b") for n_ in ia]
+                u = u[0], self._btm_out(u[0], u[1]), u[2], self._btm_out(u[2], u[3])
                 c2 = np.array([sel[n_][1][2] for n_ in ia])
                 c3 = np.array([sel[n_][1][3] for n_ in ia])
                 g2, g3, g4 = hs[:, 2], hs[:, 3], hs[:, 4]
@@ -852,7 +881,8 @@ class Model:
                                 P4(pw2),
                                 *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
                                                 P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
-                G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw)
+                G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
+                               kernel=self._accumulate)
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
                 Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
                 fac = lambda sl: Hrel[sl]
@@ -877,7 +907,7 @@ class Model:
                         out_ = t if out_ is None else out_ * t
                     return out_
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                                      ppw=self.btm_ppw).to(ct)
+                                                      ppw=self.btm_ppw, kernel=self._accumulate).to(ct)
         # three close corners (close_triples, see _paths_triples): third-order BTM on the unfolded legs, alone (third
         # order) or with a far corner by its UTD coefficient as in third order (fourth order)
         for kind, sel, anchor in (("d3", [p for p in paths.get("d3", []) if p[0] == 3], 0),

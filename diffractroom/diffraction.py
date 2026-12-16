@@ -10,7 +10,7 @@ import math
 import numpy as np
 from scipy.special import fresnel
 
-from .geometry import C_SOUND
+from .geometry import C_SOUND, GRAZE
 
 try:
     import torch
@@ -98,35 +98,37 @@ def a_pm(beta, n, sign):
     return 2 * np.cos((2 * np.pi * n * N - beta) / 2) ** 2
 
 
-def _cot_F(xp, k, L, beta, n, sgn):
-    """cot((pi + sgn beta) / 2n) F(k L a(beta)): k [F], L and beta [P] -> [P, F]. When the cot argument x is within
-    1e-6 of a multiple of pi (shadow or reflection boundary) the product takes its Kouyoumjian-Pathak limit
-    n [sgn(d) sqrt(2 pi k L) - 4 k L n d e^{j pi/4}] e^{j pi/4}, d = x - m pi. Exactly on the boundary sgn(d) = 0,
-    the mean of the lit and shadow limits, to go with the half weight the path search gives a reflection at the end
-    of a wall or a leg through a corner."""
+def _cot_F(xp, k, L, h, beta, n, sgn):
+    """cot((pi + sgn beta) / 2n) F(k L a(beta)): k [F], L, h and beta [P] (float64 arrays) -> [P, F]. When the cot
+    argument x is within 1e-6 of a multiple of pi (shadow or reflection boundary) the product takes its
+    Kouyoumjian-Pathak limit n [sgn(d) sqrt(2 pi k L) - 4 k L n d e^{j pi/4}] e^{j pi/4}, d = x - m pi. Where the
+    boundary passes within GRAZE of the edge (2n |d| h, h = s s' / (s + s') in the plan) sgn(d) = 0, the mean of the
+    lit and shadow limits, to go with the half weight the path search gives a reflection at the end of a wall or a
+    leg through a corner."""
     x = (math.pi + sgn * beta) / (2 * n)
-    d = x - math.pi * xp.round(x / math.pi)
-    near = xp.abs(d) < 1e-6
-    N = xp.round((beta + sgn * math.pi) / (2 * math.pi * n))
-    a = 2 * xp.cos((2 * math.pi * n * N - beta) / 2) ** 2
-    kL = k[None, :] * L[:, None]
-    tx = xp.where(near, xp.ones_like(x), xp.tan(x))
-    far = F_t(xp, kL * a[:, None]) / tx[:, None]
-    s = xp.where(xp.abs(d) < 1e-10, xp.zeros_like(d), xp.sign(d))
+    d = x - math.pi * np.round(x / math.pi)
+    near = np.abs(d) < 1e-6
+    s = np.where(2 * n * np.abs(d) * h < GRAZE, 0.0, np.sign(d))
+    T = lambda v: torch.as_tensor(v, dtype=k.dtype, device=k.device)[:, None] if _is_torch(xp) else v[:, None]
+    kL = k[None, :] * T(L)
+    far = F_t(xp, kL * T(a_pm(beta, n, sgn))) / T(np.where(near, 1.0, np.tan(x)))
     e = _E_P4
-    nearv = n * (s[:, None] * xp.sqrt(2 * math.pi * kL) - 4 * kL * n * d[:, None] * e) * e
+    nearv = n * (T(s) * xp.sqrt(2 * math.pi * kL) - 4 * kL * n * T(d) * e) * e
+    near = torch.as_tensor(near, device=k.device) if _is_torch(xp) else near
     return xp.where(near[:, None], _cast(xp, nearv, far), far)
 
 
 def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
-    """Kouyoumjian-Pathak UTD coefficient of a wedge of exterior angle n pi with hard faces: k [F]; phi (receiver),
-    phip (source) angles from face 0, distance parameter L, sin of the cone angle sinb0, R0, Rn [P] or [P, F]
+    """Kouyoumjian-Pathak UTD coefficient of a wedge of exterior angle n pi with hard faces: k [F] in the namespace
+    xp; phi (receiver), phip (source) angles from face 0, distance parameter L and sin of the cone angle sinb0
+    (float64 arrays [P]: the angles decide the side of a boundary also in single precision); R0, Rn [P] or [P, F]
     factors of the reflection terms of face 0 and face n (1 = rigid) -> [P, F]. delta [P]: frequency-independent
     term added to the bracket (impedance.delta: Luebbers -> exact impedance wedge)."""
+    phi, phip, L, sinb0 = (np.asarray(v, float) for v in (phi, phip, L, sinb0))
     terms = 0
     for idx, beta in enumerate((phi - phip, phi + phip)):
         for sgn in (+1, -1):
-            c = _cot_F(xp, k, L, beta, n, sgn)
+            c = _cot_F(xp, k, L, L / sinb0, beta, n, sgn)
             if idx == 0:
                 terms = terms + c
             else:
@@ -134,27 +136,92 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
                 terms = terms + (Rf if Rf.ndim == 2 else Rf[:, None]) * c
     if delta is not None:
         terms = terms + (delta if delta.ndim == 2 else delta[:, None])
-    return -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sinb0[:, None]) * terms
+    sb = torch.as_tensor(sinb0, dtype=k.dtype, device=k.device) if _is_torch(xp) else sinb0
+    return -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sb[:, None]) * terms
 
 
-def _beta_t(th_s, th_r, x, r0=None, rn=None):
-    """BTM beta for a batch: th_s, th_r [B, 1, 1] tensors, x [B, N, N]. r0, rn [B, 1, 1]: factors of the two terms
-    with -th_r (T1) and the two with +th_r (T2) of an impedance wedge."""
-    ch = torch.cosh(NU_W * torch.acosh(torch.clamp(x, min=1.0)))
-    b = torch.zeros_like(x)
+BTM_RATIO = 1.15                          # growth of the steps of the refined grids
+PHI_MIN = 1e-5                            # rad, smallest angular distance to a singular boundary in _beta_terms
+
+
+def _beta_terms(th_s, th_r, p, q, r0, rn):
+    """The four terms of beta of one edge for the items (float64 arrays [n]), with p, q the plan lengths of its two
+    legs: numerators [n, 4] (sin(ph) times the factor of the term: r0 for -th_r, rn for +th_r), 2 sin^2(ph / 2)
+    [n, 4], and the width [n] (m) of the peak of beta along the edge.
+
+    ph = nu (pi + a th_s + c th_r) is taken to (-pi, pi]; at ph = 0 the two legs lie on a shadow or reflection
+    boundary of the edge. Within GRAZE (m) of it, as for the paths, the term vanishes. The integral
+    over the peak of a term does not depend on its width, so |ph| below PHI_MIN is raised to it."""
+    h = p * q / (p + q)
+    num, den = [], []
+    phi = np.full(len(th_s), np.pi)
     for a in (1, -1):
         for c in (1, -1):
-            ph = NU_W * (math.pi + a * th_s + c * th_r)
-            s = torch.sin(ph)
-            tol = 1e-9 if s.dtype == torch.float64 else 1e-5                # float32: angles carry ~1e-7 rad
-            s = torch.where(torch.abs(s) > tol, s, torch.zeros_like(s))      # sin = 0: the term vanishes
-            if c == 1 and rn is not None:
-                s = s * rn
-            if c == -1 and r0 is not None:
-                s = s * r0
-            den = ch - torch.cos(ph)
-            b = b + torch.where(s == 0, torch.zeros_like(den), s / torch.where(den == 0, torch.ones_like(den), den))
-    return b
+            ph = NU_W * (np.pi + a * th_s + c * th_r)
+            ph = ph - 2 * np.pi * np.round(ph / (2 * np.pi))
+            on = np.abs(ph) * h > GRAZE * NU_W
+            ph = np.where(on & (np.abs(ph) < PHI_MIN), np.copysign(PHI_MIN, ph), ph)
+            num.append(np.where(on, np.sin(ph), 0.0) * (rn if c == 1 else r0))
+            den.append(np.where(on, 2 * np.sin(0.5 * ph) ** 2, 1.0))
+            phi = np.where(on, np.minimum(phi, np.abs(ph)), phi)
+    return np.stack(num, 1), np.stack(den, 1), phi * h / NU_W
+
+
+def _beta(num, den, e):
+    """beta at the points e = x - 1 >= 0 from num, den [..., 4] of _beta_terms, with cosh(nu eta) - cos(ph) =
+    2 sinh^2(nu eta / 2) + 2 sin^2(ph / 2), which keeps its digits near x = 1."""
+    eta = torch.log1p(e + torch.sqrt(e * (e + 2.0)))                     # arcosh(1 + e)
+    sh = 2.0 * torch.sinh(0.5 * NU_W * eta) ** 2
+    return sum(num[..., i] / (sh + den[..., i]) for i in range(4))
+
+
+def _refinement(widths, dz):
+    """First steps a (an eighth of the peak widths, a list of arrays [n]), which of them lie below the step dz, and
+    the number K of steps per side in which the finest of them grows to dz."""
+    a = [w / 8 for w in widths]
+    on = [x < dz for x in a]
+    amin = min(np.min(x[o], initial=dz) for x, o in zip(a, on))
+    return a, on, int(math.ceil(math.log(dz / amin) / math.log(BTM_RATIO))) + 1 if amin < dz else 0
+
+
+def _line_grid(u, rows, lines, K, dz):
+    """Integration points along one edge for every point rows [n, R, 1] of its neighbour: the uniform grid u [N] and,
+    for each line (centre [n, R, 1], first step a [n], on [n]), 2 K points at +-a/2 around the centre and on with
+    steps that grow by BTM_RATIO up to dz. Returns the sorted offsets V [n, R, M], the distances of the points from
+    the centre of each line and the midpoint weights. An item whose line is off gets copies of the grid point at its
+    row instead, which leave the sum unchanged."""
+    n, R = rows.shape[:2]
+    V = [u.expand(n, R, len(u))]
+    own = []
+    k = torch.arange(K, dtype=u.dtype, device=u.device)
+    for centre, a, on in lines if K else ():
+        a = torch.as_tensor(a, dtype=u.dtype, device=u.device)[:, None]
+        on = torch.as_tensor(on, device=u.device)[:, None, None]
+        step = torch.clamp(a * BTM_RATIO ** k, max=dz)
+        off = torch.cumsum(step, 1) - 0.5 * step[:, :1]
+        off = torch.cat([-off.flip(1), off], 1)[:, None, :].expand(n, R, 2 * K)
+        V.append(torch.where(on, centre + off, rows.expand(n, R, 2 * K)))
+        own.append((off, on))
+    D = [[v - centre for v in V] for centre, _, _ in lines]
+    for j, (off, on) in enumerate(own):
+        D[j][j + 1] = torch.where(on, off, D[j][j + 1])                 # exact, also in float32
+    D = [torch.cat(x, 2) for x in D]
+    if not K:
+        return V[0], D, torch.full_like(V[0], dz)
+    ids = torch.cat([torch.full_like(v, j) for j, v in enumerate(V)], 2)
+    V, order = torch.sort(torch.cat(V, 2), 2)
+    D = [torch.gather(x, 2, order) for x in D]
+    ids = torch.gather(ids, 2, order)
+    step = V[..., 1:] - V[..., :-1]
+    for j, x in enumerate(D):                                            # two neighbours around the same line
+        step = torch.where((ids[..., 1:] == j + 1) & (ids[..., :-1] == j + 1), x[..., 1:] - x[..., :-1], step)
+    return V, D, torch.cat([step[..., :1], 0.5 * (step[..., 1:] + step[..., :-1]), step[..., -1:]], 2)
+
+
+def _taper(v, span):
+    """Cosine taper over the outer 20 % of +-span, zero beyond."""
+    t = 0.5 + 0.5 * torch.cos(math.pi * torch.clamp((torch.abs(v) / span - 0.8) / 0.2, 0, 1))
+    return torch.where(torch.abs(v) <= span, t, torch.zeros_like(t))
 
 
 def _phases(ft, tl, budget=2 ** 24):
@@ -181,8 +248,7 @@ def _edge_grid(f, span, ppw, dt, device):
     """Edge grid step dz (ppw points per wavelength at the highest frequency), time bin dtb, the offsets u of the
     grid around the stationary points and its cosine taper over the outer 20 % of the span. When span is within 1e-6
     of a whole number (one or more) of steps the grid is moved by half a step, so that no point falls on a stationary
-    point: on a shadow or reflection boundary the integrand is singular there (docs/method.md for the lines through
-    them)."""
+    point, where the integrand peaks on a shadow or reflection boundary."""
     fmax = float(np.max(f))
     dz = C_SOUND / (ppw * fmax)
     dtb = 1.0 / (32.0 * fmax)              # binning step; the linear-interpolation loss sinc^2(f dtb) is divided out
@@ -193,7 +259,7 @@ def _edge_grid(f, span, ppw, dt, device):
     return dz, dtb, u, tap
 
 
-def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None):
+def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
     """Second-order BTM transfer function summed over items, at frequencies f (Hz) -> [F] complex (numpy).
 
     item = (rS, d0, rR, zs, zr, thS, thA, thB, thR, weight[, fA0, fAn, fB0, fBn]): plan distances source -> A,
@@ -205,66 +271,22 @@ def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=Non
         G2 = nu^2 / (16 pi^2) * weight * int int beta1 beta2 / (m d l) exp(-jk (m + d + l)) dz1 dz2
 
     The double integral over the two edges is summed on a grid of step dz (span m on both sides of the stationary
-    points), binned in time with linear interpolation and Fourier transformed."""
+    points), refined near a shadow or reflection boundary (_btm2_items), binned in time with linear interpolation and
+    Fourier transformed."""
     require_torch()
     dt = dtype or torch.float64
-    lcut = math.inf if lcut is None else lcut
-    dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device)
-    N = len(u)
-    chunk = chunk or max(1, int(4e6 // (N * N)))
-    it = torch.tensor(np.array(items, float), dtype=dt, device=device)
-    rS, d0, rR, zs, zr = (it[:, i, None, None] for i in range(5))
-    tS, tA, tB, tR, wgt = (it[:, i, None, None] for i in range(5, 10))
-    if it.shape[1] >= 14:
-        fA0, fAn, fB0, fBn = (it[:, i, None, None] for i in range(10, 14))
-    else:
-        fA0 = fAn = fB0 = fBn = None
-    H = rS + d0 + rR
-    z1c, z2c = zs + (zr - zs) * rS / H, zs + (zr - zs) * (rS + d0) / H
-    tmin = float(torch.min(torch.sqrt(H[:, 0, 0] ** 2 + (zr - zs)[:, 0, 0] ** 2))) / C_SOUND
-    tmax = float(torch.max(H[:, 0, 0] + torch.abs(zr - zs)[:, 0, 0] + 4 * span)) / C_SOUND    # m + d + l bound
-    nb = int((tmax - tmin) / dtb) + 3
-    ir = torch.zeros(nb, dtype=dt, device=device)
-    for s in range(0, len(it), chunk):
-        sl = slice(s, s + chunk)
-        z1 = z1c[sl] + u[None, :, None]
-        z2 = z2c[sl] + u[None, None, :]
-        m = torch.sqrt(rS[sl] ** 2 + (z1 - zs[sl]) ** 2)
-        l = torch.sqrt(rR[sl] ** 2 + (z2 - zr[sl]) ** 2)
-        d = torch.sqrt(d0[sl] ** 2 + (z2 - z1) ** 2)
-        m, l = m.expand_as(d), l.expand_as(d)
-        x1 = (m * d + (z1 - zs[sl]) * (z1 - z2)) / (rS[sl] * d0[sl])
-        x2 = (d * l + (z2 - z1) * (z2 - zr[sl])) / (d0[sl] * rR[sl])
-        mdl = m + d + l
-        keep = (mdl <= lcut).nonzero(as_tuple=True)
-        if not len(keep[0]):
-            continue
-        bi = keep[0]
-        th = lambda v: None if v is None else v[sl][bi]           # [n, 1, 1]
-        amp = ((NU_W ** 2 / (16 * math.pi ** 2)) * wgt[sl][bi, 0, 0]
-               * _beta_t(th(tS), th(tA), x1[keep][:, None, None], th(fA0), th(fAn))[:, 0, 0]
-               * _beta_t(th(tB), th(tR), x2[keep][:, None, None], th(fB0), th(fBn))[:, 0, 0]
-               / (m[keep] * d[keep] * l[keep]) * dz * dz * tap[keep[1]] * tap[keep[2]])
-        pos = (mdl[keep] / C_SOUND - tmin) / dtb
-        i0 = torch.floor(pos)
-        fr = pos - i0
-        i0 = i0.long().clamp(0, nb - 2).flatten()
-        a = amp.flatten()
-        fr = fr.flatten()
-        ir.index_add_(0, i0, a * (1 - fr))
-        ir.index_add_(0, i0 + 1, a * fr)
-    h = ir.cpu().numpy().astype(float)
-    tt = tmin + dtb * np.arange(nb)
-    fa = np.asarray(f, float)
-    G = np.empty(len(fa), complex)
-    rows = max(1, int(4e6 // max(nb, 1)))                     # frequency rows per block of the transform
-    for r0 in range(0, len(fa), rows):
-        G[r0:r0 + rows] = np.exp(-2j * np.pi * np.outer(fa[r0:r0 + rows], tt)) @ h
-    G /= np.sinc(fa * dtb) ** 2
-    return G
+    it = np.asarray(items, float)
+    total = np.zeros(len(f), complex)
+    if not len(it):
+        return total
+    if it.shape[1] < 14:
+        it = np.concatenate([it[:, :10], np.ones((len(it), 4))], 1)
+    for _, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel):
+        total += G.sum(0).cpu().numpy().astype(complex)
+    return total
 
 
-def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None):
+def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
     """sum_i factor_i(f) G2_i(f): the second-order BTM transfer function of every item (as btm2_batch, with the
     14 columns) times a frequency-dependent factor (a callable: slice of items -> [n, F] complex tensor). Each item
     is binned on its own time axis (from its shortest path) and transformed separately. Returns a [F] complex
@@ -273,78 +295,163 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     total = torch.zeros(len(f), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
         total += (factor(sl) * G).sum(0)
     return total
 
 
-def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None):
+def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
     """The second-order BTM transfer function of every item (as btm2_weighted): [n, F] complex tensor."""
     require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     out = torch.zeros((len(items), len(f)), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
         out[sl] = G
     return out
 
 
-def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk):
-    """(slice, G [n, F]) per chunk of items: their second-order BTM transfer functions (see btm2_weighted)."""
+def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
+    """(slice, G [n, F]) per chunk of items: their second-order BTM transfer functions (see btm2_weighted).
+
+    z1 runs over the uniform edge grid. For each z1, z2 runs over the same grid and, when the source or the receiver is
+    close to a singular boundary of edge A or B, also over a refined grid around the line on which the integrand
+    peaks (x_A = 1 or x_B = 1, docs/method.md), with midpoint weights over the merged points."""
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
         return
+    it = np.asarray(items, float)
+    active = it[:, 9] != 0
+    if not active.any():
+        return
     dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device)
     N = len(u)
-    chunk = chunk or max(1, int(4e6 // (N * N)))
-    it = np.asarray(items, float)
     H = it[:, 0] + it[:, 1] + it[:, 2]
     t0 = np.hypot(H, it[:, 4] - it[:, 3]) / C_SOUND                                 # per item
     t1 = (H + np.abs(it[:, 4] - it[:, 3]) + 4 * span) / C_SOUND
     if lcut is not None:
         t1 = np.minimum(t1, lcut / C_SOUND)
-    nloc = int(np.max(t1 - t0) / dtb) + 3
+    nloc = int(np.max(t1 - t0, where=active, initial=0.0) / dtb) + 3
+    nA, cA, wA = _beta_terms(it[:, 5], it[:, 6], it[:, 0], it[:, 1], it[:, 10], it[:, 11])
+    nB, cB, wB = _beta_terms(it[:, 7], it[:, 8], it[:, 1], it[:, 2], it[:, 12], it[:, 13])
+    wA = wA * (it[:, 0] + it[:, 1]) / it[:, 0]                   # for fixed z1, along z2
+    # A zero-weight path must not set the refinement depth of the other paths. Keep its row for factor(sl).
+    wA[~active] = wB[~active] = np.inf
+    (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
+    M = N + 4 * K
+    chunk = chunk or max(1, int(4e6 // (N * M)))
     ft = torch.tensor(np.asarray(f, float), dtype=dt, device=device)
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
     E = _phases(ft, tl)                                                              # [F, nloc] or None
     sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
-    itt = torch.tensor(it, dtype=dt, device=device)
     t0t = torch.tensor(t0, dtype=dt, device=device)
+    lc = math.inf if lcut is None else float(lcut)
+    native = torch.float32 if u.is_cuda else torch.float64
+    block = _btm2_block
+    if kernel is not None and dt == native:
+        from functools import partial
+        block = partial(_btm2_fused, accumulate=kernel)
+    fine = onA | onB
+    plain = active & ~fine
     for s0 in range(0, len(it), chunk):
-        sl = slice(s0, s0 + chunk)
-        rS, d0, rR, zs, zr = (itt[sl, i, None, None] for i in range(5))
-        tS, tA, tB, tR, wgt = (itt[sl, i, None, None] for i in range(5, 10))
-        fA0, fAn, fB0, fBn = (itt[sl, i, None, None] for i in range(10, 14))
-        Hc = rS + d0 + rR
-        z1 = zs + (zr - zs) * rS / Hc + u[None, :, None]
-        z2 = zs + (zr - zs) * (rS + d0) / Hc + u[None, None, :]
-        mm = torch.sqrt(rS ** 2 + (z1 - zs) ** 2).expand(-1, N, N)
-        ll = torch.sqrt(rR ** 2 + (z2 - zr) ** 2).expand(-1, N, N)
-        dd = torch.sqrt(d0 ** 2 + (z2 - z1) ** 2)
-        mdl = mm + dd + ll
-        keep = (mdl <= (lcut if lcut is not None else float("inf"))).nonzero(as_tuple=True)
-        if not len(keep[0]):
-            continue
-        bi = keep[0]
-        z1k, z2k = z1.expand(-1, N, N)[keep], z2.expand(-1, N, N)[keep]
-        x1 = (mm[keep] * dd[keep] + (z1k - zs[bi, 0, 0]) * (z1k - z2k)) / (rS[bi, 0, 0] * d0[bi, 0, 0])
-        x2 = (dd[keep] * ll[keep] + (z2k - z1k) * (z2k - zr[bi, 0, 0])) / (d0[bi, 0, 0] * rR[bi, 0, 0])
-        th = lambda v: v[bi]
-        amp = ((NU_W ** 2 / (16 * math.pi ** 2)) * wgt[bi, 0, 0]
-               * _beta_t(th(tS), th(tA), x1[:, None, None], th(fA0), th(fAn))[:, 0, 0]
-               * _beta_t(th(tB), th(tR), x2[:, None, None], th(fB0), th(fBn))[:, 0, 0]
-               / (mm[keep] * dd[keep] * ll[keep]) * dz * dz * tap[keep[1]] * tap[keep[2]])
-        pos = (mdl[keep] / C_SOUND - t0t[s0:s0 + chunk][bi]) / dtb
-        i0 = torch.floor(pos)
-        fr = pos - i0
-        i0 = i0.long().clamp(0, nloc - 2)
-        n = int(rS.shape[0])
-        ir = torch.zeros(n * nloc, dtype=dt, device=device)
-        ir.index_add_(0, bi * nloc + i0, amp * (1 - fr))
-        ir.index_add_(0, bi * nloc + i0 + 1, amp * fr)
-        G = (_transform(ir.view(n, nloc).to(ct), ft, tl, E)
-             * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + chunk, None]))
-        yield slice(s0, s0 + n), G / sinc2
+        n = min(chunk, len(it) - s0)
+        G = torch.zeros((n, len(ft)), dtype=ct, device=device)
+        for sel in (np.nonzero(plain[s0:s0 + n])[0], np.nonzero(fine[s0:s0 + n])[0]):
+            if not len(sel):
+                continue
+            g = s0 + sel
+            ir = block(it[g], (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
+                       K if fine[g[0]] else 0, u, tap, dz, dtb, span, lc, nloc, t0t[g])
+            if ir is not None:
+                G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
+        yield slice(s0, s0 + n), G * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]) / sinc2
+
+
+def _btm_kernel(name, device):
+    """Return the optional accumulator for the second-order integral."""
+    if name == "torch":
+        return None
+    if name == "numba":
+        if torch.device(device).type != "cpu":
+            raise ValueError("btm_kernel='numba' requires device='cpu'")
+        try:
+            from ._numba_btm import accumulate
+        except ImportError as exc:
+            raise ImportError("btm_kernel='numba' requires numba") from exc
+    elif name == "triton":
+        if torch.device(device).type != "cuda" or torch.version.cuda is None:
+            raise ValueError("btm_kernel='triton' requires CUDA")
+        try:
+            from ._triton_btm import accumulate
+        except ImportError as exc:
+            raise ImportError("btm_kernel='triton' requires Triton with CUDA support") from exc
+    else:
+        raise ValueError("btm_kernel must be 'torch', 'numba' or 'triton'")
+    return accumulate
+
+
+def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, accumulate):
+    """Pack the geometry, gain and four numerator and denominator pairs per edge into one row per path."""
+    n, count = len(it), len(u)
+    points = count * (count + 4 * K)
+    if u.is_cuda and (n * max(points, nloc, 22) >= 2 ** 31 or points > 65535 * 256):
+        return _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0)
+    p = np.column_stack((it[:, :5], it[:, 9], *beta))
+    p = torch.as_tensor(np.ascontiguousarray(p), dtype=u.dtype, device=u.device)
+    p[:, 5] *= NU_W ** 2 / (16 * math.pi ** 2)
+    grid = None
+    if K or not u.is_cuda:
+        rs, mid, rr = (p[:, j, None, None] for j in range(3))
+        rows = u[None, :, None].expand(n, -1, 1)
+        lines = [(rows * (rs + mid) / rs, steps[0], on[0]), (rows * rr / (rr + mid), steps[1], on[1])]
+        v, (da, db), w = _line_grid(u, rows, lines, K, dz)
+        grid = v, da, db, w * _taper(v, span)
+    ir = u.new_zeros((n, nloc))
+    accumulate(p, u, tap, dz, dtb, lcut, ir, t0, grid, C_SOUND)
+    return ir
+
+
+def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
+    """Binned second-order BTM impulse responses [n, nloc] of the items it (time from t0 [n]), or None when every
+    point is cut. beta: num, den of edge A and of edge B (_beta_terms); steps, on, K: the refined grids of z2 around
+    the lines x_A = 1 and x_B = 1 (_refinement)."""
+    dt, device = u.dtype, u.device
+    n = len(it)
+    itt = torch.tensor(it[:, :10], dtype=dt, device=device)
+    nA, cA, nB, cB = (torch.tensor(x, dtype=dt, device=device) for x in beta)
+    rS, d0, rR, zs, zr = (itt[:, i, None, None] for i in range(5))
+    H = rS + d0 + rR
+    U = u[None, :, None].expand(n, -1, 1)                                   # offsets of z1 and z2 from the
+    V, (DA, DB), w = _line_grid(u, U, [(U * (rS + d0) / rS, steps[0], on[0]),    # stationary points
+                                       (U * rR / (rR + d0), steps[1], on[1])], K, dz)
+    a = (zr - zs) * rS / H + U                                              # z1 - zs
+    b = (zr - zs) * d0 / H + V - U                                          # z2 - z1
+    c = (zr - zs) * rR / H - V                                              # zr - z2
+    m = torch.sqrt(rS ** 2 + a ** 2)
+    d = torch.sqrt(d0 ** 2 + b ** 2)
+    l = torch.sqrt(rR ** 2 + c ** 2)
+    L = m + d + l
+    w = w * _taper(V, span) * (dz * tap)[None, :, None]
+    keep = ((L <= lcut) & (w != 0)).nonzero(as_tuple=True)
+    bi = keep[0]
+    if not len(bi):
+        return None
+    m, a = m.expand_as(V)[keep], a.expand_as(V)[keep]
+    b, c, d, l, L = b[keep], c[keep], d[keep], l[keep], L[keep]
+    rS, d0, rR = (itt[bi, i] for i in range(3))
+    # x - 1 without cancellation: (p b - a q)^2 / ((P Q + a b + p q) p q), P^2 = p^2 + a^2, Q^2 = q^2 + b^2
+    eA = (rS * DA[keep]) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)
+    eB = ((rR + d0) * DB[keep]) ** 2 / ((d * l + b * c + d0 * rR) * d0 * rR)
+    amp = (NU_W ** 2 / (16 * math.pi ** 2) * itt[bi, 9] * _beta(nA[bi], cA[bi], eA) * _beta(nB[bi], cB[bi], eB)
+           / (m * d * l) * w[keep])
+    pos = (L / C_SOUND - t0[bi]) / dtb
+    i0 = torch.floor(pos)
+    fr = pos - i0
+    i0 = bi * nloc + i0.long().clamp(0, nloc - 2)
+    ir = torch.zeros(n * nloc, dtype=dt, device=device)
+    ir.index_add_(0, i0, amp * (1 - fr))
+    ir.index_add_(0, i0 + 1, amp * fr)
+    return ir.view(n, nloc)
 
 
 def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5):
@@ -359,8 +466,8 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
 
         G3 = -nu^3 / (64 pi^3) * weight * int int int beta1 beta2 beta3 / (m d e l) exp(-jk (m + d + e + l)) dz1 dz2 dz3
 
-    the edge-source chain of btm2_batch with one more edge, on the same edge grid (in slabs of z1), binned in time per
-    item and Fourier transformed."""
+    the edge-source chain of btm2_batch with one more edge; for every z2 the grids of z1 and z3 are refined near a
+    shadow or reflection boundary. Binned in time per item and Fourier transformed."""
     require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
@@ -388,44 +495,52 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64):
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
     E = _phases(ft, tl)                                                              # [F, nloc] or None
     sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
-    K = -(NU_W ** 3 / (64 * math.pi ** 3)) * dz ** 3
-    slab = max(1, int(2e6 // (N * N)))
+    C3 = -(NU_W ** 3 / (64 * math.pi ** 3)) * dz                # dz: step of z2
     cut = math.inf if lcut is None else float(lcut)
+    rS, d0, d1, rR = it[:, :4].T
+    nA, cA, wA = _beta_terms(it[:, 6], it[:, 7], rS, d0, it[:, 13], it[:, 14])
+    nB, cB, _ = _beta_terms(it[:, 8], it[:, 9], d0, d1, it[:, 15], it[:, 16])
+    nC, cC, wC = _beta_terms(it[:, 10], it[:, 11], d1, rR, it[:, 17], it[:, 18])
+    beta = [torch.tensor(x, dtype=dt, device=device) for x in (nA, cA, nB, cB, nC, cC)]
     t0t = torch.tensor(t0, dtype=dt, device=device)
     IR = torch.zeros((group, nloc), dtype=dt, device=device)
     for i in range(len(it)):
         if i % group == 0:
             IR.zero_()
         rS, d0, d1, rR, zs, zr = (float(v) for v in it[i, :6])
-        th = [torch.tensor(float(v), dtype=dt, device=device) for v in it[i, 6:19]]
-        tS, tA, tB0, tB1, tC, tR, w, fA0, fAn, fB0, fBn, fC0, fCn = th
-        Hi = rS + d0 + d1 + rR
-        z1c = zs + (zr - zs) * rS / Hi
-        z2 = zs + (zr - zs) * (rS + d0) / Hi + u                                         # [N]
-        z3 = zs + (zr - zs) * (rS + d0 + d1) / Hi + u                                    # [N]
-        e = torch.sqrt(d1 ** 2 + (z3[None, :] - z2[:, None]) ** 2)                       # [N2, N3]
-        lr = torch.sqrt(rR ** 2 + (z3 - zr) ** 2)                                        # [N3]
-        x3 = (e * lr[None, :] + (z3[None, :] - z2[:, None]) * (z3[None, :] - zr)) / (d1 * rR)
-        g23 = _beta_t(tC, tR, x3, fC0, fCn) / (e * lr[None, :]) * tap[:, None] * tap[None, :]
+        nA, cA, nB, cB, nC, cC = (x[i] for x in beta)
+        slope = (zr - zs) / (rS + d0 + d1 + rR)
+        (a1,), (on1,), K1 = _refinement([wA[i:i + 1]], dz)
+        (a3,), (on3,), K3 = _refinement([wC[i:i + 1]], dz)
+        slab = max(1, int(2e6 // ((N + 2 * K1) * (N + 2 * K3))))
         for s in range(0, N, slab):
-            z1 = z1c + u[s:s + slab]                                                     # [n1]
-            m = torch.sqrt(rS ** 2 + (z1 - zs) ** 2)
-            d = torch.sqrt(d0 ** 2 + (z2[None, :] - z1[:, None]) ** 2)                   # [n1, N2]
-            x1 = (m[:, None] * d + (z1[:, None] - zs) * (z1[:, None] - z2[None, :])) / (rS * d0)
-            g1 = _beta_t(tS, tA, x1, fA0, fAn) / (m[:, None] * d) * tap[s:s + slab, None]
-            x2 = (d[:, :, None] * e[None] + (z2[None, :, None] - z1[:, None, None])
-                  * (z2[None, :, None] - z3[None, None, :])) / (d0 * d1)                  # [n1, N2, N3]
-            amp = (K * w) * g1[:, :, None] * _beta_t(tB0, tB1, x2, fB0, fBn) * g23[None]
-            L = m[:, None, None] + d[:, :, None] + e[None] + lr[None, None, :]
+            U = u[None, s:s + slab, None]                                                # offsets of z2 [1, R, 1]
+            V1, (D1,), w1 = _line_grid(u, U, [(U * rS / (rS + d0), a1, on1)], K1, dz)
+            V3, (D3,), w3 = _line_grid(u, U, [(U * rR / (rR + d1), a3, on3)], K3, dz)
+            U = U[0]
+            V1, D1, w1, V3, D3, w3 = (x[0] for x in (V1, D1, w1, V3, D3, w3))            # [R, M1], [R, M3]
+            a, b = slope * rS + V1, slope * d0 + U - V1                                  # z1 - zs, z2 - z1
+            g, c = slope * d1 + V3 - U, slope * rR - V3                                  # z3 - z2, zr - z3
+            m, d = torch.sqrt(rS ** 2 + a ** 2), torch.sqrt(d0 ** 2 + b ** 2)
+            e, l = torch.sqrt(d1 ** 2 + g ** 2), torch.sqrt(rR ** 2 + c ** 2)
+            # x - 1 of the three edges as in _btm2_block
+            gA = (_beta(nA, cA, ((rS + d0) * D1) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)) / (m * d)
+                  * w1 * _taper(V1, span) * tap[s:s + slab, None])
+            gC = (_beta(nC, cC, ((rR + d1) * D3) ** 2 / ((e * l + g * c + d1 * rR) * d1 * rR)) / (e * l)
+                  * w3 * _taper(V3, span))
+            d, b, e, g = d[:, :, None], b[:, :, None], e[:, None, :], g[:, None, :]
+            eB = (d0 * g - d1 * b) ** 2 / ((d * e + b * g + d0 * d1) * d0 * d1)          # [R, M1, M3]
+            amp = (C3 * it[i, 12]) * gA[:, :, None] * _beta(nB, cB, eB) * gC[:, None, :]
+            L = m[:, :, None] + d + e + l[:, None, :]
             if cut < math.inf:
                 amp = torch.where(L <= cut, amp, torch.zeros_like(amp))
             pos = (L / C_SOUND - t0[i]) / dtb
             i0 = torch.floor(pos)
             fr = (pos - i0).flatten()
             idx = (i % group) * nloc + i0.long().clamp(0, nloc - 2).flatten()
-            a = amp.flatten()
-            IR.view(-1).index_add_(0, idx, a * (1 - fr))
-            IR.view(-1).index_add_(0, idx + 1, a * fr)
+            amp = amp.flatten()
+            IR.view(-1).index_add_(0, idx, amp * (1 - fr))
+            IR.view(-1).index_add_(0, idx + 1, amp * fr)
         if i % group == group - 1 or i == len(it) - 1:
             s0 = i - i % group
             n = i - s0 + 1
