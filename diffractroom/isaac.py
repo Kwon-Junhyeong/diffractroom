@@ -1,21 +1,6 @@
-"""Isaac Sim bridge: the room from the collision geometry of a USD stage, and the signals of a microphone array on a
-robot, one block per physics step.
+"""Build rooms from USD collision geometry and sample microphone arrays at each Isaac Sim physics step.
 
-Inside Isaac Sim (a standalone SimulationApp script or the script editor), once the stage is loaded:
-
-    from diffractroom import MicArray
-    from diffractroom.isaac import room_from_stage, IsaacAudio
-
-    room = room_from_stage(free_point=(1.0, 1.0), height=2.5, xi=18.0)       # occupancy map of the PhysX shapes
-    audio = IsaacAudio(room, "/World/robot/base_link", MicArray.square((0.0, 0.0, 0.3)).positions, fs=16000,
-                       fmax=4000.0, background=True)
-    audio.add_source("speech", "/World/speaker", signal)
-    audio.on_block(lambda block, t: ...)         # block [M, n] for every physics step, t: simulation time at its end
-    # while the timeline plays, blocks follow the physics steps; audio.labels() gives the first sound per source
-
-Coordinates are converted from the stage units (metersPerUnit) to metres. The Kit modules (omni.*, pxr) are imported
-only when these functions are called, so the package itself does not need Isaac Sim; outside Isaac Sim the functions
-that read the stage raise ImportError.
+Stage coordinates are converted to metres using metersPerUnit.
 """
 import contextlib
 
@@ -91,8 +76,7 @@ def occupancy_from_stage(free_point, cell=0.2, z_range=(0.1, 2.0), bounds=None, 
         ((xmin, ymin), (xmax, ymax)) of the map, m; default the extent of the collision prims that reach above
         z_range[0], with one cell of margin.
     stage : Usd.Stage, optional
-        Stage of the units and of the default bounds; default the stage of the open USD context. The generator maps
-        the stage of the open USD context, which PhysX simulates, so a stage given here should be that one.
+        Stage used for units and default bounds. It must match the active USD stage simulated by PhysX.
 
     Returns
     -------
@@ -111,12 +95,9 @@ def occupancy_from_stage(free_point, cell=0.2, z_range=(0.1, 2.0), bounds=None, 
 
     Notes
     -----
-    The generator (extension isaacsim.asset.gen.omap, enabled here when it is off) needs a PhysX scene and the
-    timeline playing; the timeline is started for the map when it is not, and stopped again. The generator lays its
-    cells out from the point it starts from, but the positions it returns are those of a grid aligned to multiples of
-    cell; the two agree only when that point is a grid vertex, so the generator is started from the vertex nearest
-    to free_point. A face that lies exactly on a cell boundary may mark the cell beyond it or not (floating-point
-    rounding).
+    The occupancy generator requires a PhysX scene and a running timeline. The function restores
+    the initial play state. Mapping starts at the grid vertex nearest free_point to align cell centres.
+    Rounding can affect occupancy when a face lies on a cell boundary.
     """
     with _needs("Isaac Sim"):
         import omni.kit.app
@@ -125,7 +106,7 @@ def occupancy_from_stage(free_point, cell=0.2, z_range=(0.1, 2.0), bounds=None, 
         import omni.usd
 
     manager = omni.kit.app.get_app().get_extension_manager()
-    if not manager.is_extension_enabled("isaacsim.asset.gen.omap"):        # off in the default Isaac Sim app
+    if not manager.is_extension_enabled("isaacsim.asset.gen.omap"):
         manager.set_extension_enabled_immediate("isaacsim.asset.gen.omap", True)
     from isaacsim.asset.gen.omap.bindings import _omap
 
@@ -139,7 +120,7 @@ def occupancy_from_stage(free_point, cell=0.2, z_range=(0.1, 2.0), bounds=None, 
     else:
         b = np.asarray(bounds, float) / mpu
     fp_user = np.asarray(free_point, float)[:2] / mpu
-    fp = np.round(fp_user / c) * c                          # the nearest grid vertex
+    fp = np.round(fp_user / c) * c
     origin = (fp[0], fp[1], 0.5 * (z0 + z1))
 
     timeline = omni.timeline.get_timeline_interface()
@@ -155,16 +136,15 @@ def occupancy_from_stage(free_point, cell=0.2, z_range=(0.1, 2.0), bounds=None, 
                           (b[1, 0] - origin[0], b[1, 1] - origin[1], z1 - origin[2]))
         gen.generate2d()
         free = np.array([_vec(p) for p in gen.get_free_positions()], float).reshape(-1, 3)
-        lo = np.round(np.array(_vec(gen.get_min_bound()), float) / c) * c     # a grid vertex, given in float32
+        lo = np.round(np.array(_vec(gen.get_min_bound()), float) / c) * c     # Grid vertex rounded to float32
         dims = [int(d) for d in _vec(gen.get_dimensions())]
     finally:
         if not was_playing:
             timeline.stop()
-            # let the app process the stop: otherwise, in the default Isaac Sim app, rigid bodies added to the stage
-            # afterwards are not taken into the next simulation and do not move
+            # Flush the stop event before the next simulation starts.
             omni.kit.app.get_app().update()
     if not len(free):
-        raise ValueError("the map has no free cell: is free_point in the free space and the timeline playing?")
+        raise ValueError("no free cells found. Check free_point and the simulation timeline.")
     occ, origin = grid_from_cells(free[:, :2], lo[:2], dims[:2], c, fp_user)
     return occ, origin * mpu
 
@@ -210,13 +190,13 @@ def grid_from_cells(centres, lo, dims, cell, seed):
         raise RuntimeError("free cell positions off the grid")
     mask = np.zeros((int(dims[1]), int(dims[0])), bool)
     mask[k[:, 1], k[:, 0]] = True
-    lab, _ = ndimage.label(mask)                            # 4-connected: no sound through a corner contact
+    lab, _ = ndimage.label(mask)                            # Four-connected free cells
     si, sj = (int(np.floor((seed[1] - lo[1]) / c)), int(np.floor((seed[0] - lo[0]) / c)))
     if not (0 <= si < mask.shape[0] and 0 <= sj < mask.shape[1]) or not mask[si, sj]:
         raise ValueError("free_point is not in a free cell of the map")
     occ = (lab != lab[si, sj]).astype(np.uint8)
     rows, cols = np.flatnonzero((occ == 0).any(1)), np.flatnonzero((occ == 0).any(0))
-    i0, i1 = max(rows[0] - 1, 0), min(rows[-1] + 2, occ.shape[0])        # the free cells and one ring around them
+    i0, i1 = max(rows[0] - 1, 0), min(rows[-1] + 2, occ.shape[0])
     j0, j1 = max(cols[0] - 1, 0), min(cols[-1] + 2, occ.shape[1])
     return occ[i0:i1, j0:j1].copy(), lo + c * np.array([j0, i0])
 
@@ -327,10 +307,8 @@ class IsaacAudio:
 
     Notes
     -----
-    The poses are read during the physics step, before the physics engine writes the new ones: each block is made
-    with the poses at the start of its step (for a rigid body, the PhysX pose at the end of the previous step). This
-    holds in the default Isaac Sim 6.0 app and in one without a renderer, without omni.physx.fabric; with it the
-    poses may not be written to USD, and pose should be given (examples/isaac_door.py).
+    Each block uses the poses at the start of the physics step.
+    Supply pose when the simulator does not write updated transforms to USD.
     """
 
     def __init__(self, room, array_prim, offsets, fs=16000, pose=None, stage=None, **aur_kw):
@@ -437,7 +415,7 @@ class IsaacAudio:
     def _on_physics_step(self, dt):
         try:
             self.step(dt)
-        except Exception as e:                  # raising here would only be logged by Kit, step after step
+        except Exception as e:
             self.error = e
             self.stop()
 
