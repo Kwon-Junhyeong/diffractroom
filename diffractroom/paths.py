@@ -1,10 +1,4 @@
-"""Image-source search of the reflection legs between two points of the plan.
-
-All legs are straight in the plan once unfolded by the image method; walls are vertical, so the height is not
-affected and the floor and ceiling are handled later as z-images. A leg runs from point A to point B with up to
-``max_order`` wall reflections. The search uses the compiled kernels of ``_numba_paths`` when numba is installed
-(same legs, same order) and pure Python otherwise.
-"""
+"""Find specular reflection paths between two points in the floor plan."""
 import math
 from dataclasses import dataclass
 
@@ -17,12 +11,12 @@ from .geometry import _cross, clip_to_beam, hit, reflect
 
 @dataclass
 class Leg:
-    walls: tuple           # reflection walls in the order met from A to B
-    virt_a: np.ndarray     # image of A seen from B (the unfolded start)
-    virt_b: np.ndarray     # image of B seen from A (the unfolded end)
-    length: float          # unfolded plan length
-    cos_in: tuple = ()     # in-plane cosine of the incidence angle at each reflection
-    weight: float = 1.0    # 1/2 per reflection exactly at the end of a wall and per corner the leg passes through
+    walls: tuple           # Wall indices from A to B
+    virt_a: np.ndarray     # Image of A seen from B
+    virt_b: np.ndarray     # Image of B seen from A
+    length: float          # Unfolded plan length (m)
+    cos_in: tuple = ()     # Plan incidence cosines
+    weight: float = 1.0    # Half per wall end or corner crossing
 
 
 def _dist(p, q):
@@ -59,16 +53,13 @@ class PathFinder:
 
     def __init__(self, geo, max_order=6, max_len=20.0, use_numba=None):
         self.g, self.max_order, self.max_len = geo, max_order, max_len
-        self._img, self._img_near = {}, None   # image trees around one receiver point 'near' (see legs)
+        self._img, self._img_near = {}, None
         if use_numba and not _numba_paths.AVAILABLE:
             raise ImportError("use_numba=True needs numba: pip install numba")
         self.use_numba = _numba_paths.AVAILABLE if use_numba is None else bool(use_numba)
 
     def images(self, a, near, max_order, slack=0.0, max_len=None):
-        """Image sequences of point a: list of (walls tuple, image). Pruned: the image must be behind each wall
-        (the previous image in front), within max_len (default self.max_len) + slack of the point 'near', and the
-        wall must meet the beam of the previous image (the cone from that image through the part of the previous wall
-        it can reach); the exact validity is checked later by _trace."""
+        """Return candidate (walls, image) pairs for a receiver within slack of near (m)."""
         lim = self.max_len if max_len is None else max_len
         out = [((), a)]
         frontier = [((), a, None)]
@@ -78,7 +69,7 @@ class PathFinder:
                 for k, w in enumerate(self.g.walls):
                     if ws and ws[-1] == k:
                         continue
-                    if np.dot(p - w.p0, w.n) <= 1e-9:            # the image must lie in front of the wall
+                    if np.dot(p - w.p0, w.n) <= 1e-9:
                         continue
                     q = reflect(p, w)
                     if _dist(q, near) > lim + slack:
@@ -92,11 +83,11 @@ class PathFinder:
         return out
 
     def legs(self, a, b, max_order=None, exclude_first=(), exclude_last=(), near=None, slack=0.1, max_len=None):
-        """All valid legs from a to b with up to max_order reflections. exclude_first / exclude_last: walls that the
-        first / last reflection may not use (the faces of a corner at a or b, whose reflections the wedge
-        diffraction coefficient already holds). With 'near' (a point within slack of b, e.g. the centre of a
-        microphone array) the image tree of a is pruned around 'near' and kept for the next b near the same point,
-        so the microphones of one array share it. max_len: the longest leg (m), default self.max_len."""
+        """Find legs from a to b with at most max_order reflections and length up to max_len (m).
+
+        exclude_first and exclude_last omit reflections already included in the wedge coefficients.
+        Receivers within slack of near share the image tree.
+        """
         mo = self.max_order if max_order is None else max_order
         lim = self.max_len if max_len is None else float(max_len)
         if self.use_numba:
@@ -125,7 +116,7 @@ class PathFinder:
             ok, pts, wgt = self._trace(a, b, ws, img)
             if not ok:
                 continue
-            vb = b.copy()                                       # image of b seen from a
+            vb = b.copy()
             for k in reversed(ws):
                 vb = reflect(vb, self.g.walls[k])
             cos_in = _cosines(pts, [self.g.walls[k].n for k in ws])
@@ -133,7 +124,7 @@ class PathFinder:
         return out
 
     def _legs_fast(self, a, b, mo, exclude_first, exclude_last, near, slack, lim):
-        """legs() with the compiled image tree and back-trace; same legs in the same order."""
+        """Find legs with the compiled image search and back-trace."""
         g = self.g
         occ, pin, W0, W1, WN, CV, CP = g.arrays()
         a, b = np.asarray(a, float), np.asarray(b, float)
@@ -180,11 +171,10 @@ class PathFinder:
         return out
 
     def _trace(self, a, b, ws, img):
-        """Back-trace b -> image -> ... -> a; checks the reflection points and the clearance of every piece.
-        Returns (ok, points a .. b, weight): a reflection at the end of a wall counts 1/2 (the edge term
-        completes it). A line through a concave corner reflects there on both walls, at the corner. The two orders
-        correspond to lines on either side of the corner. At the corner, keep the order on the left.
-        A line along the other wall counts as an ordinary reflection at the end of the first wall."""
+        """Trace an image back to a and return (valid, points from a to b, weight).
+
+        A wall-end reflection has half weight. At a concave corner, keep the left-hand reflection order.
+        """
         g = self.g
         if not ws:
             return g.clear(a, b), [a, b], 0.5 ** g.grazes(a, b)
@@ -197,7 +187,7 @@ class PathFinder:
         idx = len(ws) - 1
         while idx >= 0:
             w = g.walls[ws[idx]]
-            if np.dot(cur - w.p0, w.n) <= 1e-12:                # cur must be in front of the wall
+            if np.dot(cur - w.p0, w.n) <= 1e-12:
                 return False, None, 0.0
             tgt = images[idx + 1]
             off = lambda c, p: abs(np.dot(p - g.walls[c].p0, g.walls[c].n)) > GRAZE
