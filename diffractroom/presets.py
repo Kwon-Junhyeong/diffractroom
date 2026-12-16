@@ -1,13 +1,4 @@
-"""Named settings of the engine: which paths are searched and how they are computed.
-
-"fast" (the default) and "accurate" search the same path kinds: image sources, single and double diffraction,
-third-order chains of a close corner pair and a far corner at least 1.5 m away, fourth-order chains, and close pairs
-that share no face. "accurate" adds wall reflections (6 against 4) and floor/ceiling images (order 4 against 2) and
-integrates every corner pair by BTM; "fast" integrates by BTM the pairs along a shared face and those with a middle
-leg shorter than 3 m and computes the others by UTD. "quick" is "fast" without fourth order, with far corners from
-3 m and with close pairs only on one face: it leaves out paths that reach the deepest shadow, for large training sets
-where the cost matters more. The accuracy against FDTD and the cost of the presets are in docs/validation.md.
-"""
+"""Path search and diffraction settings for each preset."""
 import math
 
 PARAMETERS = {
