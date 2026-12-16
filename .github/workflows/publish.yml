@@ -1,7 +1,6 @@
 name: publish
 
-# a published release goes to PyPI, a manual run to the target it names; both by trusted publishing (no tokens).
-# "check" runs the release checks and the build on a pushed tag without uploading, before the release is published
+# The check target builds the distributions without uploading them.
 on:
   release:
     types: [published]
@@ -14,7 +13,6 @@ on:
         options: [check, testpypi, pypi]
 
 jobs:
-  # nothing is uploaded unless the tests pass on the commit being released
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -65,8 +63,7 @@ jobs:
           pins = {((a or b).lower(), ref) for a, b, ref in links}
           assert pins == {(repo.lower(), tag)}, f"README.md links to {sorted(pins)}, not only to {tag} of {repo}"
           PY
-      # TestPyPI also takes each file name only once: a trial gets a development version of its own (run number and
-      # attempt), and the README its links and figures from this commit, as the release tag does not exist yet
+      # TestPyPI requires a unique version for each upload.
       - name: trial version
         if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
         run: |
