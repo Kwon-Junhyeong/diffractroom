@@ -1,11 +1,4 @@
-"""ros2_publisher (diffractroom.isaac) with the ROS 2 Humble libraries shipped with Isaac Sim: blocks published by one
-node arrive at another unchanged (float32), with the layout of channels and samples. Needs no Kit and no GPU.
-
-With the Python of Isaac Sim (6.0), its ROS 2 libraries and only local traffic:
-    R=<site-packages>/isaacsim/exts/isaacsim.ros2.core/humble
-    ROS_DISTRO=humble RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=1 LD_LIBRARY_PATH=$R/lib \
-        PYTHONPATH=$R/rclpy:.. python examples/isaac_ros2.py
-"""
+"""Check the sample values and channel layout of microphone blocks sent over ROS 2."""
 import time
 
 import numpy as np
@@ -32,7 +25,7 @@ while sub.count_publishers(TOPIC) == 0 or pub.count_subscribers(TOPIC) == 0:
         raise RuntimeError("the nodes did not discover each other")
 time.sleep(0.5)
 blocks = [np.random.default_rng(k).standard_normal((4, n)) for k, n in enumerate((267, 266, 267, 320, 1))]
-for k, b in enumerate(blocks):                      # block lengths of 60 Hz physics steps at 16 kHz, and odd ones
+for k, b in enumerate(blocks):                      # Samples per block
     send(b, (k + 1) / 60)
 t0 = time.time()
 while len(got) < len(blocks) and time.time() - t0 < 10:

@@ -1,14 +1,4 @@
-"""A microphone array on a robot driving past a door, with a source in the next room (Auralizer).
-
-The room of door_grid (12 m x 12 m, a wall at y = 6 m with a 1 m door): the source plays noise at (3, 9) m, the
-array (four microphones, 0.2 m high) moves along y = 4 m from x = 1 m to 11 m at 0.5 m/s and sees the source through
-the door only for x between 7.65 and 9.0 m. The signals are made block by block (20 ms) by Auralizer, which recomputes
-the impulse responses whenever the array has moved 0.1 m. Every 0.2 s the script compares the direction of the first
-sound (Auralizer.labels, from the geometry) with an SRP-PHAT estimate from the simulated signals and records both with
-the level at the array.
-
-usage: python examples/moving_array.py [device]   -> examples/output/moving_array.json
-"""
+"""Compare first-arrival directions with SRP-PHAT estimates as an array moves past a doorway."""
 import json
 import os
 import sys
@@ -19,10 +9,10 @@ import numpy as np
 from diffractroom import Auralizer, MicArray, Room
 from scenes import MIC_Z, SRC_Z, door_grid, outdir
 
-FS, BLOCK, WIN, SPEED = 16000, 320, 3200, 0.5          # sample rate, block (20 ms), analysis window (0.2 s), m/s
+FS, BLOCK, WIN, SPEED = 16000, 320, 3200, 0.5          # Hz, samples, samples, m/s
 SRC = (3.0, 9.0, SRC_Z)
 X0, X1, Y = 1.0, 11.0, 4.0
-F_LO, F_HI = 300.0, 2500.0                             # SRP-PHAT band (below spatial aliasing of the array)
+F_LO, F_HI = 300.0, 2500.0                             # SRP-PHAT band (Hz)
 
 
 def srp_phat(x, mics, grid):
@@ -45,7 +35,7 @@ def srp_phat(x, mics, grid):
 def main(device=None):
     room = Room(door_grid(), cell=0.2, height=2.5, xi=18.0, preset="fast", device=device)
     rng = np.random.default_rng(0)
-    sig = rng.standard_normal(FS * 2)                                                 # looped
+    sig = rng.standard_normal(FS * 2)
     aur = Auralizer(room, fs=FS, duration=0.1, tol=0.1, fmax=4000.0)
     n_blocks = int(round((X1 - X0) / SPEED * FS / BLOCK))
     grid = np.arange(0.0, 360.0, 1.0)

@@ -1,12 +1,4 @@
-"""One convex corner: sound bends into the shadow, where image sources alone give nothing until the first echo.
-
-A 12 m x 12 m room, 2.5 m high, rigid, whose quadrant x, y >= 6.2 m is solid. The source stands below the block,
-three 4-microphone arrays left of it: in view of the source, near the shadow boundary and deep in the shadow. For the
-first microphone of each array it prints the arrival of the first sound and of the first image source, and the peak
-of the impulse response with all paths and with image sources alone, relative to the array in view.
-
-usage: python examples/corner.py
-"""
+"""Compare arrival times and peak responses across the shadow boundary of a corner."""
 import math
 import time
 

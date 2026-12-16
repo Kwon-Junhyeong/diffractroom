@@ -1,13 +1,4 @@
-"""A door in a 0.2 m wall: sound reaches the next room through the door and around its jambs.
-
-Two rooms (12 m x 6 m each, 2.5 m high) share a 0.2 m wall with a 1.0 m door. Walls, floor and ceiling absorb
-(xi = 18, random-incidence absorption 0.32). The source is in the lower room; three arrays stand in the upper room:
-in view through the door, behind the left jamb (reached only by diffraction at the two corners of the jamb) and far
-to the right. For the first microphone of each array it prints the early energy of the diffracted paths and of the
-image sources relative to all paths (the impulse responses include the diffuse tail).
-
-usage: python examples/door.py
-"""
+"""Compare early specular and diffracted energy at three arrays across a doorway."""
 import time
 
 import numpy as np

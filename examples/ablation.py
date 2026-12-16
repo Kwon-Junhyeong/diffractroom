@@ -1,17 +1,4 @@
-"""Path sets that differ only in diffraction, for ablation studies and training data.
-
-One computation per array returns the parts by path kind (components=True): image sources ("spec") and one, two and
-three diffractions ("d1", "d2", "d3"). Summing fewer kinds gives the same scene without that diffraction, with the
-same arrays, the same source and the same window, so that a comparison between the sets measures the diffraction
-alone. Double diffraction by UTD only comes from a second room with double_diffraction="utd". Room.first_arrival gives
-the window (the delay of the shortest path) and a direction label (the direction the first sound comes from).
-
-On random absorbing plans (xi = 18) with arrays out of sight of the source, the script prints for each set the level
-of the window from 1.5 ms before to 10 ms after the first arrival (200-1500 Hz) relative to the full engine, and the
-number of arrays where the set has no path at all (silent; paths are computed up to 4.5 m beyond the first arrival).
-
-usage: python examples/ablation.py [n_plans]   -> examples/output/ablation.json
-"""
+"""Compare early sound levels and silent array counts across diffraction orders."""
 import json
 import os
 import sys
@@ -22,9 +9,9 @@ from diffractroom import MicArray, Room
 from scenes import outdir
 
 FS, DURATION, FMIN, FMAX, XI = 8000, 0.08, 200.0, 1500.0, 18.0
-W_BEFORE, W_AFTER, EXTRA = 1.5e-3, 10e-3, 4.5          # window (s) and paths kept beyond the first arrival (m)
+W_BEFORE, W_AFTER, EXTRA = 1.5e-3, 10e-3, 4.5          # Window (s) and excess length (m)
 SETS = ("image sources", "+ single diffraction", "+ double diffraction, UTD", "engine")
-SILENT = -100.0                     # dB below the engine: the set has no path (only rounding is left)
+SILENT = -100.0                     # dB relative to the full response
 
 
 def path_sets(parts, parts_utd):

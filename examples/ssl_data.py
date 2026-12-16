@@ -1,20 +1,4 @@
-"""Training data for sound source localization on floor plans, in the layout of gpuRIR pipelines.
-
-Pipelines built on gpuRIR call gpuRIR.simulateRIR(room_sz, beta, pos_src, pos_rcv, nb_img, Tmax, fs) for a shoebox
-room and convolve a dry signal with the result [sources, receivers, samples]. Room.rirs returns the same layout for
-a floor plan, with the sound that reaches the array around corners. This script makes examples on random plans: a
-source, a 4-microphone circular array (in sight or not), the dry signal convolved with the impulse responses
-(deterministic part up to fmax, diffuse tail after it) and white noise; labels: the direction of the first arrival
-(Room.first_arrival), the direction of the straight line to the source, the line of sight, the kind of the first
-path and whether the engine computes it ("modelled"; where it does not, the first sound of the example comes later
-than the label says). Out of sight the two directions differ, and which one a network should learn is a choice of
-the task.
-
-The dry signal here is a noise burst; replace it with speech. A GPU is recommended (BTM terms up to fmax).
-
-usage: python examples/ssl_data.py [n_examples] [--fs 16000] [--fmax 4000] [--device cuda]
-       -> examples/output/ssl_data.npz
-"""
+"""Generate microphone signals with source directions, first-arrival directions and visibility labels."""
 import os
 import sys
 
@@ -46,7 +30,7 @@ def main():
                 continue
             mics = MicArray.circle(centre, RADIUS, 4)
             h = room.rirs(src, mics.positions, fs=FS, duration=DURATION, fmax=FMAX, tail=True, seed=rng,
-                          lmax=fa["length"] + EXTRA)[0]                       # [M, n], as gpuRIR [0]
+                          lmax=fa["length"] + EXTRA)[0]                       # [M, n]
             dry = rng.standard_normal(int(SIGNAL_S * FS))
             x = np.stack([fftconvolve(dry, hm)[:len(dry)] for hm in h])
             x += rng.standard_normal(x.shape) * np.sqrt(np.mean(x ** 2) / 10 ** (SNR_DB / 10))

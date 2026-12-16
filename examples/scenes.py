@@ -1,13 +1,10 @@
-"""Scenes shared by the examples and the benchmark.
-
-Random sources and arrays come from Room.random_source and Room.random_points.
-"""
+"""Floor plans and array positions shared by the examples and benchmark."""
 import os
 
 import numpy as np
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
-SRC_Z, MIC_Z = 1.4, 0.2         # source and microphone heights (m) of the validation scenes
+SRC_Z, MIC_Z = 1.4, 0.2         # Source and microphone heights (m)
 
 
 def outdir():

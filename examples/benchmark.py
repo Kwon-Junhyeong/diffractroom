@@ -1,13 +1,4 @@
-"""Time of the path search and of the transfer functions per 4-microphone array, for each preset given.
-
-Random floor plans of the validation (12 m windows), absorbing (xi = 18), one source per plan and several arrays,
-frequencies 100-1699 Hz in 1 Hz steps and paths up to 4.5 m longer than the first arrival (the band and window of
-the FDTD comparison). The path search of the first array of a plan includes the legs from the source to the corners,
-which the later arrays reuse. Path search with numba when it is installed (--python forces the Python search).
-
-usage: python examples/benchmark.py [--device cpu|cuda] [--seeds 202,707] [--arrays 3] [--presets fast,accurate]
-       [--btm-kernel torch|numba|triton] [--repeat N] [--python] [--out benchmark.json] -> examples/output/<out>
-"""
+"""Time path search and transfer calculations separately for four microphones per array."""
 import argparse
 import json
 import os
@@ -20,7 +11,7 @@ from diffractroom import MicArray, Model, Room, numba_available
 from scenes import outdir
 
 FREQS = np.arange(100.0, 1700.0, 1.0)
-L_EXTRA = 4.5          # paths up to 4.5 m longer than the first arrival, the window of the validation
+L_EXTRA = 4.5          # Excess path length (m)
 
 
 def sync(device):
@@ -54,7 +45,7 @@ def main():
             centres = room.random_points(src, args.arrays, rng)
             dev = room.model.device
             if preset == args.presets.split(",")[0] and seed == int(args.seeds.split(",")[0]):
-                # warm-up, not timed: compiles the path search, loads the tables; then a fresh room without caches
+                # Exclude compilation and table initialization from timings.
                 room.transfer(src, MicArray.square(centres[0]), FREQS[:8], lmax=5.0)
                 room = Room.random(seed, **options)
             for i, c in enumerate(centres):
