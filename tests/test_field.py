@@ -1,0 +1,233 @@
+"""Array path correspondence and horizontal transfer functions."""
+
+import numpy as np
+import pytest
+
+from diffractroom import C_SOUND, MicArray, Room
+from examples.scenes import door_grid
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_path_transfers_at_door(backend, monkeypatch):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    opts = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(door_grid(), device="cpu", backend=backend, use_numba=False, xi=18., **opts)
+    source = (4.5, 4.5, 1.4)
+    array = MicArray.square((6.775, 7.6, .2))
+    f = [0., .5, 250., 500., 750., 1000.]
+    parts = room.transfer(source, array, f, lmax=8., components=True)
+    geometry = room.array_paths(source, array, lmax=8.)
+    transfer = room.model.transfer
+
+    def small_chunks(*args, **kwargs):
+        return transfer(*args, chunk_elems=1, **kwargs)
+
+    monkeypatch.setattr(room.model, "transfer", small_chunks)
+    paths = room.path_transfers(source, array, f, lmax=8.)
+    for p, g in zip(paths, geometry, strict=True):
+        assert (p["kind"], p["events"]) == (g["kind"], g["events"])
+        np.testing.assert_array_equal(p["present"], g["present"])
+        assert p["transfer"].shape == (4, len(f))
+        assert not p["transfer"][~p["present"]].any()
+        assert not p["transfer"][:, :2].any()
+    for kind, expected in parts.items():
+        total = sum(p["transfer"] for p in paths if p["kind"] == kind)
+        np.testing.assert_allclose(total, expected, atol=1e-13, rtol=1e-12)
+    first = room.path_transfers(source, array.positions, f, lmax=8., limit=3)
+    for p, q in zip(first, paths[:3], strict=True):
+        assert p["events"] == q["events"]
+        np.testing.assert_allclose(p["transfer"], q["transfer"])
+
+
+def test_doorway_response_after_frequency_changes():
+    room = Room(door_grid(), device="cpu", use_numba=False)
+    source = (4.5, 4.5, 1.4)
+    array = MicArray.square((6.775, 7.6, .2))
+    x, ix = np.unique(array.positions[:, 0], return_inverse=True)
+    y, iy = np.unique(array.positions[:, 1], return_inverse=True)
+    freqs = [250., 500., 750., 1000.]
+    reference = room.transfer(source, array, freqs, lmax=8.).copy()
+    assert np.isfinite(reference).all() and reference.any()
+    other = [250., 500., 750., 1500.]
+    fresh = Room(door_grid(), device="cpu", use_numba=False)
+    expected = fresh.transfer(source, array, other, lmax=8.)
+    assert np.isfinite(expected).all() and expected.any()
+    changed = room.transfer(source, array, other, lmax=8.)
+    np.testing.assert_allclose(changed, expected, atol=1e-13, rtol=1e-12)
+
+    paths = room.path_transfers(source, array, freqs, lmax=8.)
+    grid = room.transfer_grid(source, x, y, array.positions[0, 2], freqs, lmax=8.)
+    repeated = room.transfer(source, array, freqs, lmax=8.)
+    for result in (sum(p["transfer"] for p in paths), grid[iy, ix], repeated):
+        np.testing.assert_allclose(result, reference, atol=1e-13, rtol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_prepared_sweeps(backend, monkeypatch):
+    opts = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(door_grid(), backend=backend, device="cpu", use_numba=False, **opts)
+    source = np.array([4.5, 4.5, 1.4])
+    array = MicArray.square((6.775, 7.6, .2))
+    freqs = [750., 0., -1., 1000., 250., 750., 500.]
+    reference = room.transfer(source, array, freqs, lmax=8., components=True)
+    prepared = room.prepare(source, array, lmax=8.)
+    source[:] = 0.
+    array.positions[:] = 0.
+    monkeypatch.setattr(room.model, "paths", lambda *a, **kw: pytest.fail("repeated search"))
+    for bad in ([], [np.nan], [[1.]]):
+        with pytest.raises(ValueError, match="freqs"):
+            prepared.transfer(bad)
+    for size in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="block_size"):
+            prepared.transfer(freqs, block_size=size)
+    with pytest.raises(ValueError, match="limit"):
+        prepared.path_transfers(freqs, limit=0)
+    actual, info = prepared.transfer(freqs, block_size=2, components=True, profile=True)
+    assert info["backend"] == backend and info["search"] == "python"
+    assert info["output_bytes"] == sum(v.nbytes for v in reference.values())
+    assert info["prepare_seconds"] >= 0 and info["transfer_seconds"] >= 0
+    for k, expected in reference.items():
+        np.testing.assert_allclose(actual[k], expected, atol=1e-12, rtol=1e-10)
+    paths = prepared.path_transfers(freqs)
+    np.testing.assert_allclose(sum(p["transfer"] for p in paths), sum(reference.values()), atol=1e-12)
+    np.testing.assert_allclose(prepared.transfer(freqs), sum(reference.values()), atol=1e-12)
+    assert not prepared.transfer([0., -1.]).any()
+
+
+def test_prepared_length_limit_and_wall():
+    room = Room(door_grid(), backend="numpy", double_diffraction="utd", use_numba=False)
+    source = (4.5, 4.5, 1.4)
+    with pytest.raises(ValueError, match="wall"):
+        room.prepare(source, (4., 6., 1.))
+    with pytest.raises(ValueError, match="coincides"):
+        room.prepare(source, source)
+    short = room.prepare(source, (3., 7.6, .2), lmax=1.)
+    assert not short.transfer(500.).any()
+    assert short.path_transfers(500.) == []
+
+
+def test_four_corner_first_arrival():
+    grid = np.ones((28, 46), dtype=np.uint8)
+    grid[1:27, 1:44] = 0
+    grid[1:16, 11:19] = grid[12:16, 19:35] = 1
+    grid[1:4, 34] = grid[9:12, 34] = 1
+    source, mic = (1.31, 1.31, 1.41), (4.275, 1.875, .21)
+    for close in (False, True):
+        room = Room(grid, device="cpu", use_numba=False, close_triples=close)
+        arrival = room.first_arrival(source, mic)
+        assert arrival["corners"] == 4
+        assert bool(arrival["modelled"]) == close
+
+
+def test_direct_path_height_images():
+    room = Room(np.zeros((10, 10)), cell=1., height=2.5, floor_ceiling_order=0, use_numba=False,
+                backend="numpy", double_diffraction="utd")
+    source, mics = (5., 5., 1.1), [(6., 5., .7)]
+    f = np.array([250., 500.])
+    path, = room.path_transfers(source, mics, f, lmax=4.)
+    assert path["events"] == ()
+    lengths = np.hypot(1., [.4, 1.8, 3.2])  # direct, floor, ceiling
+    expected = sum(np.exp(-2j * np.pi * f * d / C_SOUND) / d for d in lengths)
+    np.testing.assert_allclose(path["transfer"][0], expected, atol=1e-13)
+    assert room.path_transfers(source, mics, f, lmax=1.) == []
+    path, = room.path_transfers(source, mics, .5, lmax=4.)
+    np.testing.assert_array_equal(path["transfer"], [[0j]])
+    with pytest.raises(ValueError, match="freqs"):
+        room.path_transfers(source, mics, [])
+    with pytest.raises(ValueError, match="limit"):
+        room.path_transfers(source, mics, f, limit=0)
+
+
+def test_array_paths_across_shadow_boundary():
+    room = Room(door_grid(), use_numba=False)
+    source = (4.5, 4.5, 1.4)
+    array = MicArray.square((6.775, 7.6, .2))
+    paths = room.array_paths(source, array, lmax=8.)
+    assert len({p["events"] for p in paths}) == len(paths)
+    direct, = (p for p in paths if not p["events"])
+    assert direct["present"].tolist() == [False, True, False, True]
+    assert direct["points"].shape == (4, 2, 3)
+    assert np.isnan(direct["points"][[0, 2]]).all()
+    assert np.isnan(direct["length"][[0, 2]]).all()
+    assert np.isnan(direct["delay"][[0, 2]]).all()
+    for i, mic in enumerate(array.positions):
+        expected = room.path_geometry(source, mic, lmax=8.)
+        present = {p["events"]: p for p in paths if p["present"][i]}
+        assert len(expected) == len(present)
+        for path in expected:
+            match = present[path["events"]]
+            assert match["kind"] == path["kind"]
+            assert match["delay"][i] == pytest.approx(path["length"] / C_SOUND)
+            np.testing.assert_allclose(match["points"][i], path["points"])
+    reversed_paths = room.array_paths(source, array.positions[::-1], limit=2, lmax=8.)
+    for p, q in zip(paths[:2], reversed_paths, strict=True):
+        assert p["events"] == q["events"]
+        np.testing.assert_allclose(p["points"], q["points"][::-1])
+
+
+def test_equal_length_paths_at_limit():
+    grid = np.ones((10, 10), dtype=np.uint8)
+    grid[1:-1, 1:-1] = 0
+    grid[3:7, 4:6] = 1
+    room = Room(grid, cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    source, mic = (2., 5., 1.), (8., 5., 1.)
+    paths = room.path_geometry(source, mic, lmax=10.)
+    assert paths[3]["length"] == paths[4]["length"]
+    expected = sorted(paths, key=lambda p: (p["length"], p["events"]))[:4]
+    single = room.path_geometry(source, mic, lmax=10., limit=4)
+    array = room.array_paths(source, [mic], lmax=10., limit=4)
+    responses = room.path_transfers(source, [mic], [500.], lmax=10., limit=4)
+    for path, p, a, r in zip(expected, single, array, responses, strict=True):
+        assert path["events"] == p["events"] == a["events"] == r["events"]
+        np.testing.assert_allclose(p["points"], r["points"][0])
+
+
+def test_array_paths_length_cut_and_limit():
+    room = Room(np.zeros((10, 10)), cell=1., origin=(1., -2.), use_numba=False)
+    src = (2., 0., 1.)
+    mics = [(6., 0., 1.), (3., 0., 1.), (3., 0., 1.)]
+    path, = room.array_paths(src, mics, lmax=2., limit=1)
+    assert path["events"] == ()
+    assert path["present"].tolist() == [False, True, True]
+    np.testing.assert_allclose(path["length"], [np.nan, 1., 1.])
+    assert room.array_paths(src, mics, lmax=.5) == []
+    with pytest.raises(ValueError, match="limit"):
+        room.array_paths(src, mics, limit=0)
+    with pytest.raises(ValueError, match="coincides"):
+        room.array_paths(src, [mics[0], src])
+
+
+def test_transfer_grid_matches_individual_microphones():
+    room = Room(door_grid(), device="cpu", use_numba=False)
+    src = (4.5, 4.5, 1.4)
+    x, y, z = [6.8, 3., 6.], [7.6, 6.1], .2
+    f = [250., 700.]
+    grid = room.transfer_grid(src, x, y, z, f, lmax=8.)
+    parts = room.transfer_grid(src, x, y, z, f, lmax=8., components=True)
+    assert set(parts) == {"spec", "d1", "d2", "d3", "d4"}
+    assert grid.shape == (2, 3, 2)
+    np.testing.assert_allclose(sum(parts.values()), grid)
+    assert np.isnan(grid[1, :2]).all()
+    for j, yy in enumerate(y):
+        for i, xx in enumerate(x):
+            p = (xx, yy, z)
+            if room.is_free(p):
+                expected = room.transfer(src, p, f, lmax=8., components=True)
+                for k in parts:
+                    np.testing.assert_allclose(parts[k][j, i], expected[k][0], atol=1e-10)
+            else:
+                assert all(np.isnan(g[j, i]).all() for g in parts.values())
+
+
+def test_transfer_grid_masks_and_zero():
+    room = Room(np.zeros((4, 4)), cell=1., origin=(-3., 5.), use_numba=False)
+    src = (-2., 6., 1.)
+    grid = room.transfer_grid(src, [-3., -2., 0.], [5., 6.], 1., 500., lmax=1.)
+    assert grid.shape == (2, 3, 1)
+    assert np.isnan(grid[0]).all() and np.isnan(grid[1, :2]).all()
+    assert grid[1, 2, 0] == 0.
+    for x, y, z, f in [([], [6.], 1., 500.), ([0.], [np.nan], 1., 500.), ([0.], [6.], 0., 500.),
+                       ([0.], [6.], room.height, 500.), ([-3.], [5.], 1., []), ([-3.], [5.], 1., [np.nan])]:
+        with pytest.raises(ValueError):
+            room.transfer_grid(src, x, y, z, f)
