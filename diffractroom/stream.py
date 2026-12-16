@@ -1,12 +1,4 @@
-"""Signals at a moving microphone array, block by block (for robot simulators: one block per simulation step).
-
-Each source plays a signal recorded 1 m from it, as for Room.rir. The impulse responses come from Room.rir and are
-reused while neither the array nor the source has moved more than `tol`; when they are replaced, that block is
-computed with the old and the new responses and cross-faded, so the output has no clicks. Responses of positions met
-before are kept (`cache`). With background=True the new responses are computed in a worker thread and the old ones
-are used until they are ready: the caller never waits, and the sound follows the motion with the delay of the
-computation (silence until the first responses of a source are ready).
-"""
+"""Render microphone signals in blocks as sources and receivers move."""
 import queue
 import threading
 import weakref
@@ -20,12 +12,11 @@ from .room import MicArray
 
 
 class _Worker:
-    """One daemon thread that runs the calls submitted to it in order; the interpreter does not wait for it at exit,
-    as it would for a ThreadPoolExecutor in the middle of a long computation."""
+    """Run submitted calls in order on a daemon thread."""
 
     def __init__(self):
         self._q = queue.SimpleQueue()
-        self._guard = threading.Lock()            # orders submit, shutdown and the start of each call
+        self._guard = threading.Lock()            # Submission and shutdown lock
         self._closed = False
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -64,7 +55,7 @@ class _Worker:
             fut, fn, args = item
             with self._guard:
                 closed = self._closed
-                start = not closed and fut.set_running_or_notify_cancel()   # False also if its caller cancelled it
+                start = not closed and fut.set_running_or_notify_cancel()
             if closed:
                 _drop(fut)
             elif start:
@@ -77,8 +68,7 @@ class _Worker:
 
 
 def _drop(fut):
-    """Cancel a call that has not started and wake those waiting on it (concurrent.futures.wait); outside the lock,
-    since its done callbacks run here and may submit."""
+    """Cancel outside the lock so completion callbacks can submit new work."""
     fut.cancel()
     fut.set_running_or_notify_cancel()
 
@@ -91,7 +81,7 @@ def _position(p):
 
 
 class Auralizer:
-    """Multichannel signals at a microphone array that moves in a Room, from sources playing signals.
+    """Render signals for a moving microphone array.
 
     Parameters
     ----------
@@ -123,16 +113,9 @@ class Auralizer:
 
     Notes
     -----
-    A response set costs what `Room.rir` costs for the array; fmax below fs / 2 keeps it down.
-
-    Examples
-    --------
-    >>> aur = Auralizer(room, fs=16000, fmax=4000)
-    >>> aur.set_array(mic_positions)                 # (M, 3), world frame
-    >>> aur.add_source("speech", (2.0, 3.0, 1.4), signal)
-    >>> for step in range(n_steps):
-    ...     aur.set_array(positions_now)
-    ...     block = aur.step(320)                    # (M, 320): 20 ms
+    Responses are cross-faded when a source or microphone moves beyond tol.
+    In background mode, playback uses the current responses until replacements are ready.
+    A source is silent until its first responses arrive.
     """
 
     def __init__(self, room, fs=16000, duration=0.25, tol=0.1, cache=128, background=False, **rir_kw):
@@ -146,11 +129,11 @@ class Auralizer:
         self.n_rir = max(1, int(round(self.duration * self.fs)))
         self.rir_kw = rir_kw
         self.cache_size = int(cache)
-        self.computed = 0                         # response sets computed so far (cache misses)
+        self.computed = 0
         self._cache = OrderedDict()
-        self._lock = threading.Lock()             # one response computation at a time (the room is not thread-safe)
+        self._lock = threading.Lock()             # Room response calculations share state
         self._pool = _Worker() if background else None
-        if background:                            # the thread ends when an Auralizer that was not closed is collected
+        if background:
             weakref.finalize(self, self._pool.shutdown)
         self._mics = None
         self._src = {}
@@ -261,7 +244,7 @@ class Auralizer:
             s["hist"] = buf[len(buf) - (self.n_rir - 1):]
             new = self._update(s)
             if s["h"] is None:
-                if new is None:                                  # background: not ready yet
+                if new is None:
                     continue
                 s["h"], new = new, None
             y = self._conv(buf, s["h"])
@@ -273,9 +256,10 @@ class Auralizer:
         return out
 
     def close(self):
-        """Stop the worker thread (background=True) without waiting: responses not yet started are dropped and one in
-        progress finishes in the background; later steps compute their responses in the calling thread, after that
-        one. The Auralizer is also a context manager that closes on exit."""
+        """Stop the worker without waiting for the active call and cancel queued calls.
+
+        Later steps run synchronously once the active call finishes. Context exit calls close().
+        """
         pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown()
@@ -309,13 +293,13 @@ class Auralizer:
 
     def _update(self, s):
         """New responses for source s, or None to keep the current ones."""
-        pool = self._pool                                   # read once: close() may run in another thread
+        pool = self._pool
         if pool is None:
             if not self._moved(s):
                 return None
             pos, mics = s["pos"].copy(), self._mics.copy()
             h = self._get(pos, mics)
-            s["pos_h"], s["mics_h"] = pos, mics            # only once the responses exist: a failed position is retried
+            s["pos_h"], s["mics_h"] = pos, mics
             return h
         pending = s["pending"]
         if pending is not None:
