@@ -4,6 +4,18 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
+## Unreleased
+
+## 0.3.0 - unreleased
+
+### Added
+
+- `Room.prepare` reuses paths for frequency sweeps and reports timings and kernel usage.
+- `Room.path_geometry` returns path coordinates, reflection and diffraction points, lengths and delays.
+- `Room.array_paths` matches paths across microphones and marks missing channels.
+- `Room.path_transfers` returns a complex response per path, microphone and frequency.
+- `Room.transfer_grid` samples transfer functions on a horizontal grid.
+
 ## 0.2.0 - 2026-12-16
 
 ### Added
