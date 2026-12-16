@@ -1,31 +1,7 @@
-"""Evaluate a room acoustics model on the FDTD floor-plan benchmark.
+"""Compare model responses with the FDTD floor-plan benchmark.
 
-The benchmark holds 3D FDTD simulations of random floor plans (12 m x 12 m windows of `floorplan.random_floorplan`,
-0.2 m cells, 2.5 m high, rigid and xi = 18): per plan one source 1.4 m high and nine square arrays of four
-microphones 0.2 m high, most of them out of sight of the source (see benchmark/README.md for the files).
-
-A model is compared through its transfer functions G(f) from the source to the microphones, referenced to the free
-field at 1 m (a direct path of length L gives exp(-jkL) / L, time convention exp(jwt)), on the frequencies it is
-given. Its signal is the inverse FFT of Q G, Q being the spectrum of the FDTD source (source.npz), band-limited to
-100-1700 Hz with tapered edges; the FDTD signals are filtered with the same taper, so that both are band-limited
-alike before the windows. Model and FDTD signals are windowed from 1.5 ms before the first arrival (manifest column
-t_first_s) to 3 ms ("early") and 10 ms after it. Per array:
-- level: model - FDTD (dB) of the 10 ms window, 200-1500 Hz, summed over the four microphones (and in five bands);
-- direction: SRP-PHAT azimuth (200-1500 Hz) of model and FDTD in the early window;
-- phase: magnitude-weighted median error of the inter-microphone phase differences (10 ms window);
-- silent: the model signal is zero in the 10 ms window, that is, the model has no path up to lmax (the band-limited
-  signal of any path reaches into the window, even of one that arrives after it).
-The FDTD source has to be included this way: the FDTD signals themselves are not impulse responses.
-
-usage:
-  python evaluate.py bench_dir [--preset fast] [--set name=value ...] [--kinds spec,d1] [--splits val,test]
-                     [--walls rigid,xi18] [--plans 1001,1002] [--device cuda] [--out result.json]
-      evaluates this package (--set: a parameter of the preset, e.g. fourth_order=true; --kinds: only these path
-      kinds, e.g. "spec" for image sources alone, default all);
-  from evaluate import evaluate; evaluate(bench_dir, transfer)
-      evaluates any model: transfer(plan, walls, array, freqs, lmax) -> G [4, F] complex, where plan is the dict of
-      the plan file (plus "seed"), walls "rigid" or "xi18", array 0-8, lmax the path length (3D, m) the reference
-      evaluation keeps (first arrival + 4.5 m; a model may ignore it).
+The metrics cover level, SRP-PHAT azimuth, intermicrophone phase and silent arrays.
+For other models, pass a transfer function to evaluate. See benchmark/README.md for the metric definitions.
 """
 import argparse
 import csv
@@ -112,10 +88,9 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     bench_dir : str
         Folder of the benchmark files (manifest.csv, source.npz, plans/).
     transfer : callable
-        transfer(plan, walls, array, freqs, lmax) -> complex G of shape (4, F): the transfer functions of the model
-        from the source to the four microphones of the array, relative to the free field 1 m from the source (module
-        docstring). plan is the dict of the plan file plus "seed", walls "rigid" or "xi18", array 0-8, freqs in Hz,
-        lmax the path length (3D, m) the reference evaluation keeps.
+        transfer(plan, walls, array, freqs, lmax) returns complex responses of shape (4, F) relative
+        to the free field at 1 m, with time dependence exp(j omega t). The plan dict includes the seed.
+        walls is "rigid" or "xi18", array is 0 to 8, freqs is in Hz and lmax is the 3D path limit in metres.
     splits : sequence of str, optional
         Splits to evaluate (dev, val, test, deep-dev, deep-test, final).
     walls : sequence of str, optional
@@ -161,7 +136,6 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
         for w in walls:
             trace = plan["pressure_" + w].astype(float)
             n = trace.shape[0]
-            # the same band taper as the model, applied before the windows
             trace = np.fft.irfft(np.fft.rfft(trace, NFFT, axis=0) * taper[:, None], NFFT, axis=0)[:n]
             for r in (r for r in man if r["plan"] == seed):
                 a = r["array"]
