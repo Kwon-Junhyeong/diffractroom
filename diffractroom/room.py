@@ -1,11 +1,7 @@
-"""High-level interface: a room from a floor plan, microphone arrays, transfer functions and impulse responses.
+"""Rooms, microphone arrays, transfer functions and impulse responses.
 
-Frames and units. Positions are (x, y, z) in metres in the world frame of the floor plan: x and y in the plan, z up
-from the floor (z = 0) to the ceiling (z = height). The occupancy grid's corner (0, 0) sits at ``origin`` (for a ROS
-map, the YAML origin). Frequencies are in Hz, times in seconds. Transfer functions use the time convention
-e^{j w t} and are referenced to the free field at 1 m: a direct path of length L gives e^{-j k L} / L. Impulse
-responses are the inverse FFT of the same functions: the direct sound of a source at L metres is a band-limited
-pulse of peak 1 / L, so convolving a signal recorded 1 m from the source gives the signal at the microphone.
+World coordinates are in metres. The grid starts at origin, with z measured upwards from the floor.
+For time dependence exp(j omega t), a direct path of length L gives exp(-j k L) / L relative to the field at 1 m.
 """
 import math
 import threading
@@ -21,7 +17,7 @@ from .maps import coarsen, load_ros_map, rasterize_segments
 from .model import Model
 from .tail import tail_ir
 
-ON_WALL = 1e-6          # a position closer than this to a solid cell (m) lies on a wall face or corner
+ON_WALL = 1e-6          # Wall contact tolerance (m)
 
 
 class MicArray:
@@ -212,7 +208,7 @@ class Room:
         if origin.shape != (2,) or not np.all(np.isfinite(origin)):
             raise ValueError("origin must be two finite numbers (x, y)")
         if not (occ[0].all() and occ[-1].all() and occ[:, 0].all() and occ[:, -1].all()):
-            occ = np.pad(occ, 1, constant_values=1)       # walls need a solid cell on both sides of the edge
+            occ = np.pad(occ, 1, constant_values=1)
             origin = origin - cell
         if not np.any(occ == 0):
             raise ValueError("the occupancy grid has no free cell")
@@ -229,7 +225,7 @@ class Room:
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        del state["_lock"]                         # a lock does not pickle: each copy gets its own
+        del state["_lock"]
         return state
 
     def __setstate__(self, state):
@@ -258,8 +254,7 @@ class Room:
 
         Notes
         -----
-        Every convex grid vertex is a diffracting corner, so noisy scans should be cleaned or coarsened
-        (0.1-0.2 m) first.
+        Each convex grid vertex adds a diffraction edge. Coarser cells reduce spurious edges in noisy maps.
         """
         occ, res, origin = load_ros_map(yaml_path, unknown=unknown)
         if cell is not None:
@@ -387,10 +382,6 @@ class Room:
         ------
         ValueError
             If no free cell is clearance from the walls or z is not between floor and ceiling.
-
-        Notes
-        -----
-        The defaults are those of the sources of the validation (docs/validation.md).
         """
         rng = np.random.default_rng(rng)
         pts = self._clear_cells(clearance)
@@ -433,10 +424,6 @@ class Room:
         ------
         ValueError
             If n is not a whole number or z is not between floor and ceiling.
-
-        Notes
-        -----
-        The defaults are those of the arrays of the validation (docs/validation.md).
         """
         rng = np.random.default_rng(rng)
         if not 0.0 < z < self.height:
@@ -520,12 +507,113 @@ class Room:
         with self._lock:
             return self.model.paths(s[:2], m[:2], near=nr, slack=slack)
 
-    def first_arrival(self, source, point, check_model=True):
-        """The first sound to arrive from the source at a point, from the geometry alone.
+    def path_geometry(self, source, mic, *, lmax=None, limit=None):
+        """Trace the shortest 3D polyline for each plan path between two positions.
 
-        The first sound takes the shortest free path in the plan around the walls (`Geometry.shortest_path`); with
-        walls from floor to ceiling it is also the shortest path in 3D. It is found whatever the engine computes, so
-        windows and direction labels for source search can be based on it.
+        Parameters
+        ----------
+        source, mic : array_like, shape (3,)
+            Source and microphone positions in world coordinates, m.
+        lmax : float, optional
+            Maximum 3D path length in metres. Defaults to the room's max_length.
+            Infinity removes the 3D cut but retains the room's plan search radius.
+        limit : int, optional
+            Return at most this many paths, shortest first. The search still considers all candidates.
+
+        Returns
+        -------
+        list of dict
+            Paths ordered by length, then by events. An empty list means no path met the search criteria.
+            Each dict has a kind ("spec" for direct and reflected paths or "d1" through "d4" for diffraction),
+            length in metres, delay in seconds and a points array of shape (N, 3) in world coordinates, m.
+            The events tuple describes points[1:-1] in order. Each pair is ("wall", i) for a reflection on
+            room.walls[i] or ("corner", i) for diffraction at room.corners[i].
+
+        Raises
+        ------
+        ValueError
+            If either position is outside free space, the positions coincide, lmax is not positive or limit
+            is not a positive integer.
+
+        Notes
+        -----
+        The polyline omits floor and ceiling images. Diffraction also contributes at other heights
+        along each edge, so path length alone does not determine amplitude.
+        """
+        lm = self._path_limits(lmax, limit)
+        s, m = self._check(source, "source"), self._check(mic, "microphone")
+        if math.dist(s, m) == 0.0:
+            raise ValueError("the microphone coincides with the source")
+        paths = self._search(s, m, lm)
+        candidates = [(length, self._path_events(corners, legs), kind, corners, legs)
+                      for length, kind, corners, legs, _ in self._routes(paths, m[2] - s[2], lm)]
+        candidates.sort(key=lambda item: item[:2])
+        result = []
+        for length, events, kind, corners, legs in candidates[:limit]:
+            points = self._path_points(s, m, corners, legs)
+            result.append(dict(kind=kind, length=length, delay=length / C_SOUND, points=points, events=events))
+        return result
+
+    def _path_limits(self, lmax, limit):
+        self._check_limit(limit)
+        return self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
+
+    @staticmethod
+    def _check_limit(limit):
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, (int, np.integer)) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+
+    def _search(self, s, m, lm, near=None, slack=.1):
+        cut = lm if math.isfinite(lm) else None
+        with self._lock:
+            return self.model.paths(s[:2], m[:2], near=near, slack=slack, lmax=cut, max_len=cut)
+
+    @staticmethod
+    def _routes(paths, dz, lm):
+        for kind, rows in paths.items():
+            for row in rows:
+                if kind == "spec":
+                    corners, legs = (), (row,)
+                elif kind in ("d1", "d2"):
+                    n = int(kind[1])
+                    corners, legs = row[:n], row[n:]
+                else:
+                    _, corners, legs = row
+                length = float(np.hypot(sum(leg.length for leg in legs), dz))
+                if length <= lm:
+                    yield length, kind, corners, legs, row
+
+    @staticmethod
+    def _path_events(corners, legs):
+        events = []
+        for i, leg in enumerate(legs):
+            events.extend(("wall", int(k)) for k in leg.walls)
+            if i < len(corners):
+                events.append(("corner", int(corners[i])))
+        return tuple(events)
+
+    def _path_points(self, s, m, corners, legs):
+        """Recover reflection points in the grid frame and return world coordinates."""
+        nodes = [s[:2], *(self.geometry.corners[i].pos for i in corners), m[:2]]
+        points = [nodes[0]]
+        for i, leg in enumerate(legs):
+            if leg.walls:
+                ok, hits, _ = self.model.pf._trace(nodes[i], nodes[i + 1], leg.walls, leg.virt_a)
+                if not ok or len(hits) != len(leg.walls) + 2:
+                    raise RuntimeError("could not reconstruct the reflection points")
+                points.extend(hits[1:-1])
+            points.append(nodes[i + 1])
+        xy = np.asarray(points)
+        # Height varies linearly with cumulative distance in the unfolded plan.
+        d = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+        z = s[2] + (m[2] - s[2]) * d / d[-1] if d[-1] else np.linspace(s[2], m[2], len(xy))
+        return np.column_stack((xy + self.origin, z))
+
+    def first_arrival(self, source, point, check_model=True):
+        """Find the first arrival from the shortest unobstructed path around walls.
+
+        The search is independent of the reflection and diffraction orders used for synthesis.
 
         Parameters
         ----------
@@ -572,16 +660,20 @@ class Room:
             out["modelled"] = bool(Lm <= L3 + 1e-6)
         return out
 
-    def _array_transfer(self, s, arr, freqs, lmax, dtype):
+    def _array_frame(self, s, arr):
+        """Validate the microphones and find the centre and radius for pruning image trees."""
         mics = [self._check(p, "microphone") for p in arr.positions]
         if any(math.dist(m, s) == 0.0 for m in mics):
             raise ValueError("a microphone coincides with the source")
         centre = self.to_grid(arr.centre)
         radius = max(math.dist(m[:2], centre) for m in mics)
-        slack = max(0.1, radius + 1e-9)            # the image trees of the array are pruned around its centre
-        cut = lmax if math.isfinite(lmax) else None   # the plan search stops at lmax (no path is shorter in 3D),
-        out = []                                       # at max_length for inf
-        with self._lock:                           # the path caches of the model are shared
+        return mics, centre, max(0.1, radius + 1e-9)
+
+    def _array_transfer(self, s, arr, freqs, lmax, dtype):
+        mics, centre, slack = self._array_frame(s, arr)
+        cut = lmax if math.isfinite(lmax) else None
+        out = []
+        with self._lock:
             for m in mics:
                 pth = self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut)
                 out.append(self.model.transfer(freqs, s, m, pth, lmax=lmax, dtype=dtype))
@@ -625,16 +717,21 @@ class Room:
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
-        f = np.asarray(freqs, float)
-        if f.ndim > 1 or not f.size or not np.all(np.isfinite(f)):
-            raise ValueError("freqs must be a 1D array of finite frequencies, Hz")
-        f = np.atleast_1d(f)
-        lm = self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
+        f, lm = self._transfer_params(freqs, lmax)
         res = []
         for arr in arrs:
             parts = self._array_transfer(s, arr, f, lm, dtype)
             res.append(parts if components else sum(parts.values()))
         return res[0] if single else res
+
+    def _transfer_params(self, freqs, lmax):
+        """Check the frequencies and resolve the path length cut."""
+        f = np.asarray(freqs, float)
+        if f.ndim > 1 or not f.size or not np.all(np.isfinite(f)):
+            raise ValueError("freqs must be a 1D array of finite frequencies, Hz")
+        f = np.atleast_1d(f)
+        lm = self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
+        return f, lm
 
     def rir(self, source, arrays, fs=16000, duration=0.1, fmax=None, fmin=100.0, tail=False, t_join=None,
             fade=0.01, seed=None, lmax=None, components=False, dtype=None):
@@ -658,7 +755,7 @@ class Room:
             Length of the responses, s.
         fmax : float, optional
             Highest frequency computed, Hz; default fs / 2, and a higher value (inf included) is taken as fs / 2. Left
-            to a default above 4 kHz while the BTM terms run on the CPU, it gives a warning (Notes).
+            to a default above 4 kHz while the BTM terms run on the CPU, it gives a warning.
         fmin : float, optional
             Corner of the high-pass, Hz, below fmax; 0 turns it off.
         tail : bool, optional
@@ -694,13 +791,11 @@ class Room:
 
         Notes
         -----
-        The BTM terms cost time with the square of fmax (edge grid of btm_ppw points per wavelength) and grow
-        steeply with lmax (more corner pairs and floor/ceiling images); on a CPU an lmax of 8-10 m keeps them
-        affordable. The engine was validated from 200 Hz up (docs/validation.md).
+        The BTM grid spacing depends on fmax. Increasing lmax can add corner pairs and height images.
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
-        _positive("fs", fs), _positive("duration", duration)    # checks; the arguments are used as given, as in rirs
+        _positive("fs", fs), _positive("duration", duration)
         n = int(round(duration * fs))
         if n < 2:
             raise ValueError("duration * fs must be at least 2 samples")
@@ -783,7 +878,7 @@ class Room:
         src = np.atleast_2d(np.asarray(sources, float))
         if src.ndim != 2 or src.shape[1] != 3 or not len(src):
             raise ValueError("source positions must be an [S, 3] array of (x, y, z) in metres, S >= 1")
-        for s in src:                                 # all before the first response is computed
+        for s in src:
             self._check(s, "source")
         arr = MicArray(receivers)
         _positive("fs", fs), _positive("duration", duration)
