@@ -794,6 +794,62 @@ class Room:
         lm = self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
         return f, lm
 
+    def transfer_grid(self, source, x, y, z, freqs, *, lmax=None, components=False, dtype=None):
+        """Sample the complex transfer function on a horizontal grid.
+
+        Parameters
+        ----------
+        source : array_like, shape (3,)
+            Source position in world coordinates, m.
+        x, y : array_like, shape (W,), (H,)
+            Column and row coordinates in the world frame, m. Both retain their input order.
+        z : float
+            Receiver height above the floor, m.
+        freqs : array_like, shape (F,)
+            Frequencies in Hz, evaluated together as in `transfer`.
+        lmax : float, optional
+            Maximum path length, m. Defaults to the room's max_length.
+        components : bool, optional
+            Return a separate grid for each path kind.
+        dtype : torch.dtype, optional
+            Precision of the torch backend, as in `transfer`.
+
+        Returns
+        -------
+        ndarray of shape (H, W, F) or dict
+            Complex pressure relative to free field at 1 m. Entry [j, i] corresponds to (x[i], y[j], z).
+            With components, the keys are "spec", "d1", "d2", "d3" and "d4". Samples outside free space
+            and at the source are NaN. A valid sample with no paths has zero pressure.
+
+        Raises
+        ------
+        ValueError
+            If the source is outside free space, either axis or the frequency vector is empty, nonfinite or
+            not one-dimensional, the height is outside the room or lmax is not positive.
+        """
+        s = self._check(source, "source")
+        f, lm = self._transfer_params(freqs, lmax)
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        if any(a.ndim != 1 or not a.size or not np.all(np.isfinite(a)) for a in (x, y)):
+            raise ValueError("x and y must be nonempty 1D arrays of finite coordinates")
+        if np.ndim(z) or _positive("z", z) >= self.height:
+            raise ValueError("z must lie between the floor and the ceiling")
+        shape = (len(y), len(x), len(f))
+        keys = ("spec", "d1", "d2", "d3", "d4") if components else ("total",)
+        grids = {k: np.full(shape, complex(np.nan, np.nan)) for k in keys}
+        for j, row in enumerate(y):
+            pts = np.column_stack((x, np.full(len(x), row), np.full(len(x), float(z))))
+            valid = np.array([self.is_free(p) and not np.array_equal(self.to_grid(p), s) for p in pts])
+            if not valid.any():
+                continue
+            parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype)
+            if components:
+                for k in keys:
+                    grids[k][j, valid] = parts[k]
+            else:
+                grids["total"][j, valid] = sum(parts.values())
+        return grids if components else grids["total"]
+
     def rir(self, source, arrays, fs=16000, duration=0.1, fmax=None, fmin=100.0, tail=False, t_join=None,
             fade=0.01, seed=None, lmax=None, components=False, dtype=None):
         """Impulse responses from the source to the microphones of one or more arrays.
