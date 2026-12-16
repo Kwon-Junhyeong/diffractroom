@@ -1,21 +1,7 @@
-"""Correction of the UTD coefficient for absorbing faces of a 1.5 pi wedge (exterior angle n pi, n = 1.5).
+"""Malyuzhinets correction to the UTD coefficient for absorbing wedge faces.
 
-Luebbers' heuristic (the reflection terms times the plane-wave reflection coefficient of the face) overestimates the
-field diffracted into the shadow of a 1.5 pi wedge with absorbing faces, by up to a few dB near the shadow-side face
-or for grazing incidence. The correction adds to the uniform Luebbers bracket
-
-    delta(phi, phi') = [T1 (c(pi - b-) + c(pi - b+)) + T2 (c(pi + b-) + c(pi + b+))]          exact (Malyuzhinets)
-                     - [c(pi - b-) + c(pi + b-) + R0 c(pi - b+) + Rn c(pi + b+)]                Luebbers, non-uniform
-
-with c(x) = cot(x / 2n), b-+ = phi -+ phi', R0 = R(|sin phi'|), Rn = R(|sin(n pi - phi)|), angles from face 0
-(0 .. 1.5 pi), T1 = W(a1) / W(a0), T2 = W(a2) / W(a0), a0 = phi' - Phi, a1 = phi - Phi - pi, a2 = phi - Phi + pi,
-Phi = 3 pi / 4, W(a) = q(a + Phi; t_n) q(a - Phi; t_0), q(x; t) = Q(x; t) / Q(x; 0),
-Q(x; t) = psi(x + pi/2 - t) psi(x - pi/2 + t) (psi: Malyuzhinets function of half-angle Phi), t = arcsin(eta') with
-eta' = 1 / (xi sin beta) for each face (0 = rigid). This is the Tiberio-Pelosi-Manara form of the exact far-field
-coefficient with the rigid Malyuzhinets factors divided out. Both brackets have the same residues on the shadow and
-reflection boundaries, so delta is finite and frequency independent. It is tabulated on a 1-degree grid (offset from
-the boundaries) for eta' in [0, 0.95] and three face combinations (both faces, face 0 only, face n only) and
-interpolated; the table ships with the package (``data/utd_imp_table.npz``, rebuilt by ``build_table``).
+Angles run from face 0 to face n over 3 pi / 2 radians. The lookup table stores the difference between
+the impedance and Luebbers brackets. See docs/method.md, "Absorbing faces".
 """
 import math
 import os
@@ -23,8 +9,8 @@ import warnings
 
 import numpy as np
 
-PHI = 3 * math.pi / 4                     # half fluid angle; exterior angle 2 PHI = 1.5 pi
-N_W = 2 * PHI / math.pi                   # 1.5
+PHI = 3 * math.pi / 4                     # Half the exterior angle (rad)
+N_W = 2 * PHI / math.pi
 TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "utd_imp_table.npz")
 ETAS = np.concatenate([np.linspace(0, 0.1, 11)[1:], np.linspace(0.12, 0.3, 10), np.linspace(0.35, 0.95, 13)])
 
@@ -117,8 +103,7 @@ def _cot(x):
 
 
 def delta_exact(phi, phip, eta0, etan):
-    """delta for scalar angles (radians, from face 0) and face admittances eta0, etan (eta' = 1 / (xi sin beta)),
-    from the Malyuzhinets function directly (slow; the table reproduces it)."""
+    """Compute the impedance correction for scalar angles (rad from face 0) and face admittances eta0 and etan."""
     t0, tn = math.asin(min(eta0, 0.999)), math.asin(min(etan, 0.999))
     W = lambda a: _q(a + PHI, tn) * _q(a - PHI, t0)
     w0 = W(phip - PHI)
@@ -176,7 +161,7 @@ def delta(phi, phip, eta0, etan):
     return _lookup("delta", phi, phip, eta0, etan)
 
 
-RB_WINDOW = math.radians(60.0)   # width of the window around the reflection boundary of face 0 (tpm_T)
+RB_WINDOW = math.radians(60.0)   # Face 0 reflection window (rad)
 
 
 def _rb_window(bp):
@@ -186,18 +171,13 @@ def _rb_window(bp):
 
 
 def tpm_T(phi, phip, eta0, etan):
-    """(T1, T2): the factors of the terms pi - beta (T1) and pi + beta (T2) of the exact coefficient, for the BTM
-    terms (theta_R sign -1 -> T1, +1 -> T2). Tabulated as products with the cot sums (finite where T has a pole and
-    the sum vanishes) and divided here; T = 1 where a sum is below 1e-12.
+    """Return the BTM factors T1 and T2 for negative and positive receiver-angle terms.
 
-    Near the reflection boundary of face 0 (phi + phi' = pi) the product (T1 - 1) S1 is itself singular, like
-    (R0 - 1) c(pi - b+), and the interpolated table cannot follow it. The lookup therefore interpolates the regular
-    part g = (T1 - 1) S1 - (R0 - 1) c(pi - b+) w (window w = _rb_window; derived from the stored product in _table)
-    and the singular term is added back exactly:
-    P1 = S1 + g + (R0 - 1) c(pi - b+) w, P2 = c(pi + b-) + Rn c(pi + b+) + delta - g + (R0 - 1) c(pi - b+) (1 - w)."""
+    Interpolate the regular part of (T1 - 1) S1 and restore the pole at phi + phip = pi.
+    Use unit factors where the corresponding cotangent sum has magnitude at most 1e-12.
+    """
     phi, phip, eta0, etan = np.broadcast_arrays(*(np.asarray(v, float) for v in (phi, phip, eta0, etan)))
-    # exactly on a shadow or reflection boundary the cot sums are infinite; T is continuous there (-> 1 or the
-    # face reflection coefficient from both sides), so it is evaluated 1e-7 rad away
+    # Offset by 1e-7 rad to avoid cotangent poles at shadow and reflection boundaries.
     on = np.zeros(phi.shape, bool)
     for b in (phi - phip, phi + phip):
         for sg in (1, -1):
@@ -222,8 +202,7 @@ def _table():
     if _TAB is None:
         z = np.load(TABLE)
         etas, ph, pp = z["etas"], z["phi"], z["phip"]
-        # regular part of (T1 - 1) S1 for tpm_T: the reflection-boundary term of face 0 removed (face 0 absorbing:
-        # combinations 0 and 1)
+        # Remove the pole at the face 0 reflection boundary for combinations 0 and 1.
         g1 = z["dp1"].astype(np.float64)
         bp = ph[:, None] + pp[None, :]
         crb = _cot(math.pi - bp) * _rb_window(bp)
