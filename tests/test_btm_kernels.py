@@ -62,6 +62,17 @@ def test_door(integral):
 
     ref = field("torch", dt)
     assert np.any(ref)
-    assert np.max(abs(field(name, dt) - ref)) <= tol * np.max(abs(ref))
+    actual = field(name, dt)
+    assert np.max(abs(actual - ref)) <= tol * np.max(abs(ref))
+    room = Room(occ, device=device, xi=18., btm_kernel=name)
+    paths = room.path_transfers(args[0], [args[1]], args[2], dtype=dt, lmax=8.)
+    total = sum(p["transfer"] for p in paths if p["kind"] == "d2")
+    assert np.max(abs(total - actual)) <= 1e-5 * np.max(abs(actual))
     other = torch.float32 if dt == torch.float64 else torch.float64
     np.testing.assert_allclose(field(name, other), field("torch", other), rtol=1e-5, atol=1e-10)
+    paths = room.prepare(args[0], args[1], lmax=8.)
+    for precision, selected in ((dt, name), (other, "torch")):
+        parts, stats = paths.transfer(args[2], components=True, dtype=precision, profile=True)
+        assert stats["btm_blocks"][selected] > 0
+        assert stats["fallback"] == (None if precision == dt else "precision")
+        np.testing.assert_allclose(parts["d2"], field(name, precision), rtol=1e-5, atol=1e-10)
