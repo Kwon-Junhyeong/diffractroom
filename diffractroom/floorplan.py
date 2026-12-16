@@ -1,10 +1,4 @@
-"""Procedural floor plans: corridors with rooms behind 0.2 m walls, connected through doors.
-
-The generator draws on a grid of 0.2 m cells (``occ == 1`` solid): a main corridor, two to four branches, an optional
-loop, and rooms attached to the corridor sides through doors 0.8-1.2 m wide (four to six cells). ``random_floorplan``
-cuts a window out of such a plan, keeps its largest connected free region and closes it with a solid ring; these are
-the plans the engine was validated on.
-"""
+"""Generate occupancy grids with corridors, rooms and doorways on a 0.2 m grid."""
 import numpy as np
 from scipy import ndimage
 
@@ -57,7 +51,6 @@ def generate(rng, n=128, wmax=None):
             rects.append((yt, yb, x, x + w, "v"))
             ends.append((yt, yb, x, w))
 
-        # optional secondary corridor joining two branches (makes a loop)
         if len(ends) >= 2 and rng.random() < 0.5:
             i, j = sorted(rng.choice(len(ends), 2, replace=False))
             a, b = ends[i], ends[j]
@@ -72,7 +65,6 @@ def generate(rng, n=128, wmax=None):
                 occ[yy:yy + w, a[2]:b[2] + b[3]] = 0
                 rects.append((yy, yy + w, a[2], b[2] + b[3], "h"))
 
-        # rooms attached to corridor sides through a door
         for _ in range(60):
             y0r, y1r, x0r, x1r, orient = rects[int(rng.integers(len(rects)))]
             rw, rd = int(rng.integers(14, 30)), int(rng.integers(14, 28))  # along, depth
@@ -103,7 +95,6 @@ def generate(rng, n=128, wmax=None):
             if rng.random() < 0.85:
                 occ[door[0]:door[1], door[2]:door[3]] = 0
 
-        # keep the largest connected free region
         lab, k = ndimage.label(occ == 0)
         if k == 0:
             continue
@@ -153,7 +144,7 @@ def random_floorplan(seed, size=60, n=128, wmax=None):
         Seed or generator.
     size : int or None, optional
         Side of the window cut out of the plan, in cells; the window is closed by a solid ring, so the grid has
-        size + 2 cells per side (60: the 12 m plans of the validation). None returns the whole plan.
+        size + 2 cells per side. None returns the whole plan.
     n : int, optional
         Side of the whole plan, in cells.
     wmax : int, optional
