@@ -554,6 +554,67 @@ class Room:
             result.append(dict(kind=kind, length=length, delay=length / C_SOUND, points=points, events=events))
         return result
 
+    def array_paths(self, source, array, *, lmax=None, limit=None):
+        """Match plan paths across microphones by their ordered wall and corner indices.
+
+        Parameters
+        ----------
+        source : array_like, shape (3,)
+            Source in world coordinates, m.
+        array : MicArray or array_like, shape (M, 3)
+            Microphone positions in world coordinates, m.
+        lmax : float, optional
+            Maximum 3D path length per microphone, m. Defaults to the room's max_length.
+        limit : int, optional
+            Return at most this many paths after matching all channels.
+
+        Returns
+        -------
+        list of dict
+            Paths ordered by the shortest length across the array, then by events. Each dict has kind and
+            events as in `path_geometry`, a boolean present mask of shape (M,), length (m) and delay (s)
+            vectors of shape (M,), and points of shape (M, N, 3) in world coordinates, m. Channel order
+            follows the input. Missing channels have NaN coordinates, lengths and delays.
+
+        Raises
+        ------
+        ValueError
+            If the array is empty or malformed, a position is outside free space, a microphone coincides
+            with the source, lmax is not positive or limit is not a positive integer.
+
+        Notes
+        -----
+        The mask records which paths the search found. Walls, length limits and search settings
+        can exclude a path.
+        """
+        lm = self._path_limits(lmax, limit)
+        s = self._check(source, "source")
+        arr = array if isinstance(array, MicArray) else MicArray(array)
+        mics, centre, slack = self._array_frame(s, arr)
+        groups = {}
+        for i, m in enumerate(mics):
+            paths = self._search(s, m, lm, centre, slack)
+            for length, kind, corners, legs, _ in self._routes(paths, m[2] - s[2], lm):
+                events = self._path_events(corners, legs)
+                group = groups.setdefault((kind, events), {})
+                if i in group:
+                    raise RuntimeError("duplicate event sequence at one microphone")
+                group[i] = (length, corners, legs)
+
+        def rank(key):
+            return min(row[0] for row in groups[key].values()), key[1]
+
+        result = []
+        for kind, events in sorted(groups, key=rank)[:limit]:
+            length = np.full(len(arr), np.nan)
+            points = np.full((len(arr), len(events) + 2, 3), np.nan)
+            for i, (distance, corners, legs) in groups[kind, events].items():
+                length[i] = distance
+                points[i] = self._path_points(s, mics[i], corners, legs)
+            result.append(dict(kind=kind, events=events, present=np.isfinite(length), length=length,
+                               delay=length / C_SOUND, points=points))
+        return result
+
     def _path_limits(self, lmax, limit):
         self._check_limit(limit)
         return self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
