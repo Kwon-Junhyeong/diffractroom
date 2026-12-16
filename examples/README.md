@@ -1,6 +1,48 @@
 # Examples
 
-Run the scripts from this folder. They write to `output/`. The figures and results in `results/` refer to version 0.1.0.
+Run the scripts from this directory with diffractroom installed. Generated files go to `output/`.
+The saved results in `results/` are from version 0.1.0.
+
+## Rooms and signals
+
+| Script | Description |
+| --- | --- |
+| [`corner.py`](corner.py) | Compare arrival times and peak responses at three positions across the shadow boundary of a corner. |
+| [`door.py`](door.py) | Compare early specular and diffracted energy at three arrays across a 1 m doorway. |
+| [`moving_array.py`](moving_array.py) | Compare geometric first-arrival directions with SRP-PHAT estimates as an array moves past a doorway. See [recorded results](results/moving_array.json). |
+| [`ablation.py`](ablation.py) | Compare early sound levels and silent array counts with different diffraction orders. |
+| [`ssl_data.py`](ssl_data.py) | Generate four-channel signals and labels for source direction, first arrival and visibility. |
+
+## Paths and fields
+
+![Paths around a door jamb and the sound field at microphone height](../docs/fig/doorway-field.png)
+
+The solid dot marks the source and the ring marks the microphone. The dark line follows the shortest path.
+On the right, darker blue indicates higher sound pressure at 500 Hz.
+
+The plots use Matplotlib 3.6 or later.
+
+- [path_geometry.py](path_geometry.py) traces paths in plan view and plots their height profiles.
+- [array_field.py](array_field.py) compares the sound field with and without diffraction across a microphone array.
+- [path_transfers.py](path_transfers.py) isolates the contribution of one door jamb at each microphone.
+
+## Isaac Sim and ROS 2
+
+| Script | Description |
+| --- | --- |
+| [`isaac_door.py`](isaac_door.py) | Check the grid, microphone poses and audio blocks in Isaac Sim 6.0. Use `--experience isaac_headless.kit` to run without a renderer. See [recorded results](results/isaac_door.json). |
+| [`isaac_ros2.py`](isaac_ros2.py) | Check ROS 2 audio samples and channel layout between two nodes. Requires ROS 2 Humble. |
+
+Use the Python interpreter supplied with Isaac Sim. For its bundled ROS 2 Humble libraries,
+add `isaacsim/exts/isaacsim.ros2.core/humble/lib` under `site-packages` to `LD_LIBRARY_PATH`
+and the adjacent `rclpy` directory to `PYTHONPATH`. Set `ROS_DISTRO=humble`,
+`RMW_IMPLEMENTATION=rmw_fastrtps_cpp` and `ROS_LOCALHOST_ONLY=1` for local communication.
+
+## Timing
+
+| Script | Description |
+| --- | --- |
+| [`benchmark.py`](benchmark.py) | Time path search and transfer functions separately for four microphones per array. Use `--python` to disable compiled path search. |
 
 To time the second-order integral as part of the full transfer calculation, run
 
@@ -11,14 +53,3 @@ python benchmark.py --device cpu --presets fast --btm-kernel numba --repeat 3 --
 Use `--btm-kernel torch` for the default, or `--device cuda --btm-kernel triton` on CUDA.
 With `--repeat`, the script builds the paths once per array, discards one warm-up transfer and records the median
 and all timed samples in seconds.
-
-| script | what it shows |
-|---|---|
-| `corner.py` | One convex corner of a 12 m room: arrays in view, at the shadow boundary and deep in the shadow; for each, the arrival of the first sound and of the first image source and the peak of the impulse response with all paths and with image sources alone. In the shadow the first sound arrives 22 ms before the first image source. |
-| `door.py` | Two absorbing rooms joined by a 1.0 m door in a 0.2 m wall: arrays in view through the door, behind a jamb and far to the side; for each, the early energy of the diffracted paths and of the image sources relative to all paths (impulse responses with the diffuse tail). |
-| `ablation.py [n_plans]` | Path sets that differ only in diffraction (image sources, + single, + double by UTD, the engine) from one computation per array, with the window and the direction label of `Room.first_arrival`; per set, the level around the first arrival relative to the engine and the number of out-of-sight arrays where the set is silent. |
-| `ssl_data.py [n] [--fs] [--fmax] [--device]` | Training examples for source localization in the layout of gpuRIR pipelines (`Room.rirs`): a dry signal convolved with the responses of a 4-microphone array, noise, and two labels: the direction of the first arrival and the straight line to the source. |
-| `moving_array.py [device]` | `Auralizer`: an array on a robot driving past a door while a source plays noise in the next room, made in 20 ms blocks with the responses recomputed every 0.1 m; per 0.2 s the direction of the first sound (`labels()`) against an SRP-PHAT estimate from the signals, and the level. The 20 s of signal needed 95 response sets up to 4 kHz; the estimate was within 10° of the label in 70 of 100 windows, 56 of the 86 out of sight. |
-| `isaac_door.py [--experience] [--device] [--distance]` | Isaac Sim (6.0, its Python): the door scene of `moving_array.py` as a USD stage of collision boxes; an array driven 2 m past the door on a rigid body moved by the physics engine, then on a prim moved by the script. Checks that the map from the occupancy-map generator (`room_from_stage`) equals the plan, that the microphones are where the prim was at the start of each physics step (rigid body: its PhysX pose at the end of the step before), and that the blocks of `IsaacAudio` equal those of `Auralizer` alone. All held in the default app (RTX renderer, `--device cuda`: within 2·10⁻⁸ over 64 000 samples per drive, about 2.1 GB of GPU memory beyond the app's) and without a renderer on the CPU (`--experience isaac_headless.kit`: no difference). `results/isaac_door.json` is the run in the default app. |
-| `isaac_ros2.py` | `ros2_publisher` with the ROS 2 Humble libraries shipped with Isaac Sim (no Kit, no GPU): blocks sent by one node arrive at another unchanged. The environment variables are in the docstring. |
-| `benchmark.py` | Time path search and transfer functions separately for four microphones per array. Use `--python` to disable compiled path search. |
