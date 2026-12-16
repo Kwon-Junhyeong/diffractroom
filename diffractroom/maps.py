@@ -1,8 +1,4 @@
-"""Floor plans from files and drawings: ROS occupancy-grid maps and lists of wall segments.
-
-Both return an occupancy grid (``occ == 1`` solid, rows along y) and the world position (x, y) of its grid corner
-(0, 0); see ``geometry`` for the grid frame.
-"""
+"""Read ROS maps and rasterize wall segments into occupancy grids."""
 import math
 import os
 import re
@@ -38,7 +34,7 @@ def _parse_map_yaml(path):
                 if not val.endswith("]") or "[" in val[1:-1] or "]" in val[1:-1]:
                     raise ValueError("%s: '%s' must be one flat list [a, b, ...]" % (path, key))
                 items = val[1:-1].split(",")
-                if not items[-1].strip():                      # "[]" or a comma after the last item
+                if not items[-1].strip():
                     items = items[:-1]
                 out[key] = [_number(path, key, v) for v in items]
             elif key in ("image", "mode") or val.startswith("["):
@@ -70,7 +66,7 @@ def _read_pgm(path):
     with open(path, "rb") as fh:
         data = fh.read()
     tokens, pos = [], 0
-    while len(tokens) < 4:                                   # magic, width, height, maxval; '#' starts a comment
+    while len(tokens) < 4:                                   # PGM header fields
         while data[pos:pos + 1].isspace():
             pos += 1
         if data[pos:pos + 1] == b"#":
@@ -83,7 +79,7 @@ def _read_pgm(path):
         pos = end
     magic, w, h, maxval = tokens[0], int(tokens[1]), int(tokens[2]), int(tokens[3])
     if magic == b"P5":
-        pos += 1                                             # a single whitespace byte ends the header
+        pos += 1
         dtype = np.dtype(">u2") if maxval > 255 else np.uint8
         img = np.frombuffer(data, dtype=dtype, count=w * h, offset=pos).reshape(h, w)
     elif magic == b"P2":
@@ -262,7 +258,7 @@ def rasterize_segments(segments, cell=0.2, thickness=0.2, margin=0.4, fill_outsi
         L = math.hypot(x1 - x0, y1 - y0)
         if L < 1e-12:
             continue
-        dx = x1 - x0                                   # exactly -dx for the other order
+        dx = x1 - x0
         if dx < -1e-12 or (abs(dx) <= 1e-12 and y1 > y0):
             x0, y0, x1, y1 = x1, y1, x0, y0
         ux, uy = (x1 - x0) / L, (y1 - y0) / L
