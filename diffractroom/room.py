@@ -6,11 +6,13 @@ For time dependence exp(j omega t), a direct path of length L gives exp(-j k L) 
 import math
 import threading
 import warnings
+from time import perf_counter
 
 import numpy as np
 from scipy import ndimage
 
 from . import presets as _presets
+from .diffraction import _kernel_counts, torch
 from .floorplan import random_floorplan
 from .geometry import C_SOUND, Geometry
 from .maps import coarsen, load_ros_map, rasterize_segments
@@ -588,7 +590,7 @@ class Room:
         can exclude a path.
         """
         lm = self._path_limits(lmax, limit)
-        return self._array_paths(source, array, lm, limit)
+        return self.prepare(source, array, lmax=lm)._group(limit)
 
     def path_transfers(self, source, array, freqs, *, lmax=None, limit=None, dtype=None):
         """Resolve the complex transfer function of one array into individual paths.
@@ -628,16 +630,44 @@ class Room:
         """
         f, lm = self._transfer_params(freqs, lmax)
         self._check_limit(limit)
-        return self._array_paths(source, array, lm, limit, f, dtype)
+        return self.prepare(source, array, lmax=lm)._group(limit, f, dtype)
 
-    def _array_paths(self, source, array, lm, limit, f=None, dtype=None):
+    def prepare(self, source, array, *, lmax=None):
+        """Find paths once for repeated frequency sweeps.
+
+        Parameters
+        ----------
+        source : array_like, shape (3,)
+            Source position in world coordinates, m.
+        array : MicArray or array_like, shape (M, 3)
+            Microphone positions in world coordinates, m.
+        lmax : float, optional
+            Maximum path length in metres. Defaults to the room's max_length.
+
+        Returns
+        -------
+        PreparedPaths
+            Paths for a fixed room, source, array and length limit. Positions are copied.
+            Prepare again after changing the scene.
+
+        Raises
+        ------
+        ValueError
+            If a position is outside free space, a microphone coincides with the source
+            or lmax is not positive.
+        """
+        start = perf_counter()
+        lm = self._path_limits(lmax, None)
         s = self._check(source, "source")
         arr = array if isinstance(array, MicArray) else MicArray(array)
         mics, centre, slack = self._array_frame(s, arr)
+        paths = [self._search(s, m, lm, centre, slack) for m in mics]
+        return PreparedPaths(self, s, mics, paths, lm, perf_counter() - start)
+
+    def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype):
         groups = {}
         plans = []
-        for i, m in enumerate(mics):
-            paths = self._search(s, m, lm, centre, slack)
+        for i, (m, paths) in enumerate(zip(mics, paths_by_mic, strict=True)):
             if f is not None:
                 plans.append((m, paths, {}))
             for length, kind, corners, legs, row in self._routes(paths, m[2] - s[2], lm):
@@ -652,15 +682,14 @@ class Room:
 
         result = []
         for kind, events in sorted(groups, key=rank)[:limit]:
-            length = np.full(len(arr), np.nan)
-            points = np.full((len(arr), len(events) + 2, 3), np.nan)
+            length = np.full(len(mics), np.nan)
+            points = np.full((len(mics), len(events) + 2, 3), np.nan)
             if f is not None:
-                response = np.zeros((len(arr), len(f)), complex)
+                response = np.zeros((len(mics), len(f)), complex)
             for i, (distance, corners, legs, row) in groups[kind, events].items():
                 length[i] = distance
                 points[i] = self._path_points(s, mics[i], corners, legs)
                 if f is not None:
-                    # Each plan owns its rows until all height images have been accumulated.
                     plans[i][2][id(row)] = response[i]
             result.append(dict(kind=kind, events=events, present=np.isfinite(length), length=length,
                                delay=length / C_SOUND, points=points))
@@ -1081,3 +1110,121 @@ class Room:
                 out[i] += self._tails(self._check(s, "source"), [arr], fs, n, lm, t_join, fade, seeds[i],
                                       at_mics=True)[0]
         return out
+
+
+class PreparedPaths:
+    """Paths for a fixed source and array, returned by Room.prepare."""
+
+    def __init__(self, room, source, mics, paths, lmax, seconds):
+        self._room = room
+        self._source = source
+        self._mics = mics
+        self._paths = paths
+        self._lmax = lmax
+        self._seconds = seconds
+
+    def _group(self, limit, f=None, dtype=None):
+        return self._room._group_paths(self._source, self._mics, self._paths, self._lmax, limit, f, dtype)
+
+    def path_transfers(self, freqs, *, limit=None, dtype=None):
+        """Resolve a frequency sweep into paths as in Room.path_transfers.
+
+        Parameters
+        ----------
+        freqs : array_like, shape (F,)
+            Frequencies in Hz.
+        limit : int, optional
+            Maximum number of paths to return.
+        dtype : torch.dtype, optional
+            Computation precision as in Room.transfer.
+
+        Returns
+        -------
+        list of dict
+            Path geometry and complex responses of shape (M, F).
+        """
+        f, _ = self._room._transfer_params(freqs, self._lmax)
+        self._room._check_limit(limit)
+        return self._group(limit, f, dtype)
+
+    def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False):
+        """Evaluate the stored paths at new frequencies.
+
+        Parameters
+        ----------
+        freqs : array_like, shape (F,)
+            Frequencies in Hz. Values below 1 Hz give zero.
+        components : bool, optional
+            Return separate responses by path kind.
+        dtype : torch.dtype, optional
+            Computation precision as in Room.transfer.
+        block_size : int, optional
+            Number of output frequencies per block. The highest frequency of the full
+            sweep sets the edge grid for every block.
+        profile : bool, optional
+            Return the response and execution statistics as a pair.
+
+        Returns
+        -------
+        ndarray or dict, optionally paired with a dict
+            Complex pressure of shape (M, F) or one such array per path kind.
+            Statistics include preparation and evaluation times in seconds, output bytes,
+            device, precision and block counts for the second-order integral.
+
+        Raises
+        ------
+        ValueError
+            If freqs is empty, multidimensional or nonfinite, or block_size is not a positive integer.
+        """
+        f, _ = self._room._transfer_params(freqs, self._lmax)
+        if block_size is None:
+            block_size = len(f)
+        if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or block_size < 1:
+            raise ValueError("block_size must be a positive integer")
+        if profile:
+            counts = dict(torch=0, numba=0, triton=0)
+            token = _kernel_counts.set(counts)
+            start = perf_counter()
+        try:
+            result = self._evaluate(f, components, dtype, int(block_size))
+        finally:
+            if profile:
+                _kernel_counts.reset(token)
+        if not profile:
+            return result
+        elapsed = perf_counter() - start
+        model = self._room.model
+        precision = "float64"
+        if model.backend == "torch":
+            cpu = torch.device(model.device).type == "cpu"
+            precision = str(dtype or (torch.float64 if cpu else torch.float32)).split(".")[-1]
+        fallback = None
+        if counts["torch"] and model.btm_kernel != "torch":
+            native = "float64" if model.btm_kernel == "numba" else "float32"
+            fallback = "precision" if precision != native else "grid size"
+        size = sum(v.nbytes for v in result.values()) if components else result.nbytes
+        return result, dict(prepare_seconds=self._seconds, transfer_seconds=elapsed, output_bytes=size,
+                            backend=model.backend, device=str(model.device), precision=precision,
+                            search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
+                            btm_blocks=counts, fallback=fallback)
+
+    def _evaluate(self, f, components, dtype, block_size):
+        shape = (len(self._mics), len(f))
+        keys = ("spec", "d1", "d2", "d3", "d4")
+        result = {k: np.empty(shape, complex) for k in keys} if components else np.empty(shape, complex)
+        peak = f.max()
+        for start in range(0, len(f), block_size):
+            sl = slice(start, start + block_size)
+            block = f[sl]
+            n = len(block)
+            if self._room.model.btm and block.max() < peak:
+                block = np.append(block, peak)
+            for i, (mic, paths) in enumerate(zip(self._mics, self._paths, strict=True)):
+                with self._room._lock:
+                    parts = self._room.model.transfer(block, self._source, mic, paths, lmax=self._lmax, dtype=dtype)
+                if components:
+                    for k in keys:
+                        result[k][i, sl] = parts[k][:n]
+                else:
+                    result[i, sl] = sum(parts.values())[:n]
+        return result

@@ -3,6 +3,7 @@
 With time dependence exp(j omega t), a path of length L has phase factor exp(-j k L).
 """
 import math
+from contextvars import ContextVar
 
 import numpy as np
 from scipy.special import fresnel
@@ -15,6 +16,7 @@ except ImportError:
     torch = None
 
 NU_W = 2.0 / 3.0                          # pi divided by the exterior angle
+_kernel_counts = ContextVar("btm2_counts", default=None)
 _E_P4 = complex(math.cos(math.pi / 4), math.sin(math.pi / 4))
 _E_M4 = complex(math.cos(-math.pi / 4), math.sin(-math.pi / 4))
 
@@ -395,6 +397,9 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, a
         grid = v, da, db, w * _taper(v, span)
     ir = u.new_zeros((n, nloc))
     accumulate(p, u, tap, dz, dtb, lcut, ir, t0, grid, C_SOUND)
+    counts = _kernel_counts.get()
+    if counts is not None:
+        counts["triton" if u.is_cuda else "numba"] += 1
     return ir
 
 
@@ -402,6 +407,9 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
     """Binned second-order BTM impulse responses [n, nloc] of the items it (time from t0 [n]), or None when every
     point is cut. beta: num, den of edge A and of edge B (_beta_terms); steps, on, K: the refined grids of z2 around
     the lines x_A = 1 and x_B = 1 (_refinement)."""
+    counts = _kernel_counts.get()
+    if counts is not None:
+        counts["torch"] += 1
     dt, device = u.dtype, u.device
     n = len(it)
     itt = torch.tensor(it[:, :10], dtype=dt, device=device)
