@@ -162,6 +162,11 @@ receiver, divided by the free field over the same legs. In the ray limit this is
 more than one pattern describes is kept once, in the reading whose pair legs are shortest. The search is bounded by
 the shortest free paths from the source and to the receiver to every corner (`Geometry.corner_distances`).
 
+The shortest geometric path can fall outside these patterns. Check `Room.first_arrival` for
+`modelled=False`. With `close_triples=True`, a fourth-order path can also combine three close
+corners with a distant corner. Floor and ceiling images of that path can reinforce or cancel its
+first arrival, so recovering the arrival time alone does not guarantee an accurate early level.
+
 ## Three close corners: third-order BTM
 
 When three corners follow each other closer than `third_order_far` (down a one-cell slit and around the end of its
