@@ -4,8 +4,8 @@ Multichannel room impulse responses from 2D floor plans, with the edge diffracti
 and around corners to microphones out of sight of the source.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot_dark.png">
-  <img alt="A sound pulse in a corridor and three rooms: with image sources alone no path reaches the side room; with diffractroom the pulse bends around the door jambs and reaches a four-microphone array in the side room" src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.2.0/docs/fig/wave_snapshot_dark.png">
+  <img alt="A sound pulse in a corridor and three rooms: with image sources alone no path reaches the side room; with diffractroom the pulse bends around the door jambs and reaches a four-microphone array in the side room" src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.2.0/docs/fig/wave_snapshot.png">
 </picture>
 
 The two halves of this floor plan are mirror images. After 28 ms the pulse has reached the corridor on both sides.
@@ -146,7 +146,7 @@ comes from the door, not along the straight line to the source, and a steered-re
 the signals follows it within a median of 7° (shaded: out of sight of the source; orange: the estimate every 0.6 m of
 the drive; dashed: the straight line to the source):
 
-<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/moving_array.png" width="540" alt="Plan of two rooms joined by a door, a source in one and an array driving along the other: out of sight of the source the SRP-PHAT directions turn toward the door, away from the straight lines to the source">
+<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.2.0/docs/fig/moving_array.png" width="540" alt="Plan of two rooms joined by a door, a source in one and an array driving along the other: out of sight of the source the SRP-PHAT directions turn toward the door, away from the straight lines to the source">
 
 `diffractroom.isaac` connects the engine to Isaac Sim (checked with 6.0.1): `room_from_stage` makes the `Room` from
 the collision shapes of the stage, and `IsaacAudio` makes the signals of an array mounted on a prim at every physics
@@ -181,21 +181,21 @@ function instead.
 
 ## Documentation
 
-- [docs/method.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md): the models and
+- [docs/method.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.2.0/docs/method.md): the models and
   equations, with references.
-- [docs/validation.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md): the
+- [docs/validation.md](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.2.0/docs/validation.md): the
   comparisons with FDTD and with measurements, the choice of the presets, the larger errors and the speed.
-- [benchmark/](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md): the FDTD floor-plan
+- [benchmark/](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.2.0/benchmark/README.md): the FDTD floor-plan
   benchmark and its evaluation script.
-- [examples/](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md): corner, door,
+- [examples/](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.2.0/examples/README.md): corner, door,
   ablation, training data, moving array, Isaac Sim and ROS 2, speed.
 
 ## Citation
 
 Use the DOI for the version you ran. See the [software archive](https://doi.org/10.5281/zenodo.25261334) or
-[CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CITATION.cff).
+[CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.2.0/CITATION.cff).
 If you use the [FDTD benchmark data](https://doi.org/10.5281/zenodo.25121120), cite the data set separately.
 
 ## License
 
-MIT (see [LICENSE](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/LICENSE)).
+MIT (see [LICENSE](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.2.0/LICENSE)).
