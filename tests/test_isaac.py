@@ -1,8 +1,4 @@
-"""The part of the Isaac Sim bridge that runs without Isaac Sim.
-
-The grid from the free cells of the occupancy-map generator (diffractroom.isaac.grid_from_cells). The bridge itself is
-checked inside Isaac Sim by examples/isaac_door.py.
-"""
+"""Test occupancy grid reconstruction from free cell centres."""
 import os
 import sys
 
@@ -20,7 +16,6 @@ def centres_of(free, lo, cell):
 
 
 def test_door_grid_from_cells():
-    # the generator's view: door_grid inside a margin of two cells, free space outside the outer wall
     occ = door_grid()
     big = np.zeros((occ.shape[0] + 4, occ.shape[1] + 4), np.uint8)
     big[2:-2, 2:-2] = occ
@@ -33,10 +28,10 @@ def test_door_grid_from_cells():
 
 def test_corner_contact_is_closed():
     free = np.zeros((7, 7), bool)
-    free[1:3, 1:3] = True            # room A
-    free[3:6, 3:6] = True            # room B, touching A only at a corner
+    free[1:3, 1:3] = True
+    free[3:6, 3:6] = True            # Diagonal contact with room A
     got, origin = grid_from_cells(centres_of(free, (0.0, 0.0), 1.0), (0.0, 0.0), (7, 7), 1.0, seed=(1.5, 1.5))
-    assert (got == 0).sum() == 4     # room A alone
+    assert (got == 0).sum() == 4
     assert np.allclose(origin, (0.0, 0.0))
 
 

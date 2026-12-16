@@ -1,5 +1,4 @@
-"""benchmark/evaluate.py on a fake benchmark: one plan of an empty room whose "FDTD" signals are those of the free
-field, so that a free-field model scores no error."""
+"""Check the benchmark metrics against a free-field reference."""
 import importlib.util
 import json
 import os
@@ -26,7 +25,7 @@ def free_field(mics, f):
 
 def fake_bench(tmp_path):
     f = np.fft.rfftfreq(ev.NFFT, 1.0 / FS)
-    Q = np.exp(-(f / 1000.0) ** 2)                                    # a short pulse
+    Q = np.exp(-(f / 1000.0) ** 2)
     centres = np.array([[4.0, 4.5], [2.5, 4.8]])
     d = 0.0667 / 2
     mics = np.array([[cx + sx * d, cy + sy * d, 0.2] for cx, cy in centres

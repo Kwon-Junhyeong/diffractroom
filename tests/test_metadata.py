@@ -1,5 +1,4 @@
-"""The package, CITATION.cff and the changelog name one version and one release date, and the README links to the
-repository of pyproject.toml: to main before the release, to the tag of the version once it is dated."""
+"""Check version numbers, release dates and repository links."""
 import os
 import re
 
@@ -25,7 +24,7 @@ def test_one_version_and_date():
     cff, log, readme = text("CITATION.cff"), text("CHANGELOG.md"), text("README.md")
     cited = re.search(r"^version: [\"']?([^\"'\s]+)[\"']?\s*$", cff, re.M)
     assert cited and cited[1] == version
-    newest = re.search(r"^## (\d\S*) - (\S+)$", log, re.M)            # "unreleased" or the date of the release
+    newest = re.search(r"^## (\d\S*) - (\S+)$", log, re.M)
     assert newest[1] == version and re.fullmatch(r"\d{4}-\d{2}-\d{2}|unreleased", newest[2])
     released = re.search(r"^date-released: [\"']?([\d-]+)", cff, re.M)
     assert (released[1] if released else "unreleased") == newest[2]

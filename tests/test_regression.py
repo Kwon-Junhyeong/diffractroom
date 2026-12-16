@@ -1,8 +1,4 @@
-"""The package against stored outputs (tests/data/reference.npz).
-
-Transfer functions per path kind, path counts and a diffuse tail on a corner scene, a door scene and a random floor
-plan, computed in float64 on the CPU with the path set of ENGINE below.
-"""
+"""Compare path counts, transfer functions and diffuse tails with the stored float64 reference."""
 import json
 import os
 
@@ -16,7 +12,6 @@ REF = np.load(os.path.join(os.path.dirname(__file__), "data", "reference.npz"))
 META = json.loads(str(REF["meta"]))
 KINDS = ("spec", "d1", "d2", "d3")
 RTOL = 1e-9          # relative to the largest |G| of the case
-# the path set of the stored outputs: third order through pairs on one face and far corners from 3 m
 ENGINE = dict(fourth_order=False, third_order_far=3.0, third_order_pairs="face", close_triples=False)
 
 

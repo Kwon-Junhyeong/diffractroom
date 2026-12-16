@@ -15,7 +15,7 @@ FS = 8000
 def room():
     occ = np.ones((20, 30), np.uint8)
     occ[1:19, 1:29] = 0
-    occ[1:12, 14] = 1                                     # a wall stub: the source is out of sight of the array
+    occ[1:12, 14] = 1                                     # Occluded source
     return Room(occ, cell=0.2, preset="fast", double_diffraction="utd", backend="numpy")
 
 
@@ -42,13 +42,13 @@ def test_moves_recompute_and_cache():
     aur.set_array(MICS)
     aur.add_source("s", SRC, np.ones(400))
     aur.step(200)
-    aur.set_array(MICS + [0.05, 0, 0])                    # within tol: same responses
+    aur.set_array(MICS + [0.05, 0, 0])
     aur.step(200)
     assert aur.computed == 1
     aur.set_array(MICS + [0.3, 0, 0])
     y = aur.step(200)
     assert aur.computed == 2 and np.all(np.isfinite(y))
-    aur.set_array(MICS)                                   # back: from the cache
+    aur.set_array(MICS)
     aur.step(200)
     assert aur.computed == 2
     aur.move_source("s", (1.5, 2.0, 1.4))
@@ -76,12 +76,12 @@ def test_crossfade_block():
 
 def test_background_and_labels():
     r = room()
-    r.rir(SRC, MicArray(MICS + [0.3, 0, 0]), fs=FS, duration=0.05, fmax=2000)    # path search compiled before the clock
+    r.rir(SRC, MicArray(MICS + [0.3, 0, 0]), fs=FS, duration=0.05, fmax=2000)
     aur = Auralizer(r, fs=FS, duration=0.05, fmax=2000, background=True)
     aur.set_array(MICS)
     aur.add_source("s", SRC, np.ones(400))
     got = False
-    deadline = time.monotonic() + 60.0      # the worker thread can be slow on a loaded machine
+    deadline = time.monotonic() + 60.0
     while time.monotonic() < deadline:
         if np.abs(aur.step(80)).max() > 0:
             got = True
@@ -98,14 +98,14 @@ def test_closed_worker_drops_calls_not_started():
     gate, late = threading.Event(), []
     w = _Worker()
     first, second = w.submit(gate.wait, 30), w.submit(int)
-    second.add_done_callback(lambda f: late.append(w.submit(int)))          # a callback that submits must not block
+    second.add_done_callback(lambda f: late.append(w.submit(int)))
     while not first.running():
         time.sleep(0.01)
     w.shutdown()
-    assert second.cancelled() and late[0].cancelled() and first.running()    # at once, while the first still runs
+    assert second.cancelled() and late[0].cancelled() and first.running()
     gate.set()
-    done, not_done = wait([first, second], timeout=10)                       # the cancelled call wakes its waiters
-    assert not not_done and first.result() is True and w.submit(int).cancelled()   # none after shutdown
+    done, not_done = wait([first, second], timeout=10)
+    assert not not_done and first.result() is True and w.submit(int).cancelled()
 
 
 def test_unclosed_auralizer_ends_its_thread():
@@ -143,8 +143,8 @@ def test_empty_step_failed_position_and_context():
     assert aur._pool is None
     aur.add_source("s", SRC, np.ones(400))
     aur.step(100)
-    aur.set_array(MICS + [0, 3.0, 0])                     # out of the room: no responses there
-    for _ in range(2):                                    # the failed position is computed again, not skipped
+    aur.set_array(MICS + [0, 3.0, 0])
+    for _ in range(2):
         with pytest.raises(ValueError):
             aur.step(100)
     aur.set_array(MICS)
