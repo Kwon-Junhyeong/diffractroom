@@ -1,10 +1,7 @@
-"""Walls and convex corners of a 2D occupancy grid.
+"""Walls and convex corners of an occupancy grid.
 
-Grid frame: ``occ[i, j]`` is the cell with rows along y and columns along x, ``occ == 1`` solid, ``0`` free. Cell
-(i, j) covers ``j * cell <= x < (j + 1) * cell`` and ``i * cell <= y < (i + 1) * cell``; the grid corner (0, 0) is
-the origin. Walls are vertical and run from the floor (z = 0) to the ceiling (z = H). Two solid cells that touch only
-at a vertex (a pinch vertex, as along a rasterized oblique wall) close the free space there: no path passes through
-it.
+Cell (i, j) spans [j, j + 1) along x and [i, i + 1) along y in cell units. The origin is grid vertex (0, 0).
+Grid values are 1 for solid and 0 for free. Solid cells that meet at a single vertex block passage through it.
 """
 import heapq
 import math
@@ -32,7 +29,7 @@ class Corner:
     its four. The solid quadrant spans the angles a .. a + pi/2 around pos."""
     pos: np.ndarray
     a: float
-    faces: set = field(default_factory=set)   # indices of the walls ending at the corner
+    faces: set = field(default_factory=set)   # Incident wall indices
 
     def phi(self, x, y):
         """Angle of (x, y) from the face at a + pi/2, counter-clockwise through the free space, 0 .. 1.5 pi."""
@@ -82,8 +79,8 @@ class Geometry:
         self.walls = self._walls()
         self.corners = self._corners()
         self._cpos = np.array([cn.pos for cn in self.corners]).reshape(-1, 2)
-        self._vis = {}                    # corners in sight of each corner, filled by _visible
-        # lengths of face 0 (the face at a + pi/2) and face n (the face at a) of every corner
+        self._vis = {}                    # Visibility by corner index
+        # Face 0 starts at a + pi/2 and face n at a.
         self.face_len = np.zeros((len(self.corners), 2))
         for ci, cn in enumerate(self.corners):
             for k in cn.faces:
@@ -120,7 +117,7 @@ class Geometry:
         """Convex corners; fills concave [W, 2]: the wall met at a concave corner at each end of a wall (-1: none)."""
         occ, c = self.occ, self.cell
         quad = {(1, 1): 0.0, (1, 0): 0.5 * math.pi, (0, 0): math.pi, (0, 1): 1.5 * math.pi}   # (row, col) offsets
-        ends = {}                                               # grid vertex (column, row) -> walls ending there
+        ends = {}                                               # (column, row) to wall indices
         for k, w in enumerate(self.walls):
             for p in (w.p0, w.p1):
                 ends.setdefault((int(round(p[0] / c)), int(round(p[1] / c))), []).append(k)
@@ -201,11 +198,11 @@ class Geometry:
         return int(np.sum((off < GRAZE) & (s > 10 * GRAZE) & (s < L - 10 * GRAZE)))
 
     def clear(self, a, b):
-        """Is the open segment a-b inside the free space? Exact grid traversal: the segment is cut where it crosses
-        the grid lines and the midpoint of every piece (one point inside each cell it passes through) is tested with
-        free(). A segment that cuts a corner by less than GRAZE, measured at right angles to the segment, is clear.
-        A segment through a pinch vertex (within 1e-6 cell, and more than 1e-7 m from both ends) is blocked: it would
-        pass between two solid cells that touch there."""
+        """Test whether the open segment from a to b is clear.
+
+        Allow a perpendicular offset up to GRAZE at a corner. A pinch vertex blocks the segment
+        within 1e-6 cell if both endpoints are more than 1e-7 m away.
+        """
         c = self._open(a, b)
         if c != 1:
             return c == 2
@@ -220,7 +217,7 @@ class Geometry:
         L = math.dist(a, b)
         if L < 2 * GRAZE:
             return 2
-        t0, t1 = GRAZE / L, 1 - GRAZE / L                # the open segment
+        t0, t1 = GRAZE / L, 1 - GRAZE / L
         ts = [np.array([t0, t1])]
         for ax in (0, 1):
             d = b[ax] - a[ax]
@@ -230,9 +227,9 @@ class Geometry:
                 tt = (js * self.cell - a[ax]) / d
                 if self._pinched:
                     inner = (tt > t0) & (tt < t1)
-                    o = (a[1 - ax] + tt[inner] * (b[1 - ax] - a[1 - ax])) / self.cell     # the other coordinate
+                    o = (a[1 - ax] + tt[inner] * (b[1 - ax] - a[1 - ax])) / self.cell
                     k = np.round(o).astype(int)
-                    at = np.abs(o - k) < 1e-6                                         # crossings at a grid vertex
+                    at = np.abs(o - k) < 1e-6
                     i, j = (k[at], js[inner][at]) if ax == 0 else (js[inner][at], k[at])
                     ok = (i >= 0) & (i < self.pinch.shape[0]) & (j >= 0) & (j < self.pinch.shape[1])
                     if np.any(self.pinch[i[ok], j[ok]]):
@@ -284,10 +281,7 @@ class Geometry:
         return D
 
     def shortest_path(self, a, b):
-        """Shortest free path in the plan from a to b (m): (length, indices of the corners it bends at, in order), or
-        (inf, None) when b cannot be reached. It is the taut string around the walls and bends only at convex corners
-        (A* search over the corners, with the corner-to-corner visibility kept for later calls). With walls from the
-        floor to the ceiling it is also the shortest path in 3D once unfolded: the first sound to arrive."""
+        """Return the shortest plan distance (m) and ordered corner indices, or (inf, None) if unreachable."""
         a, b = np.asarray(a, float)[:2], np.asarray(b, float)[:2]
         clear = self._clear_fn()
         if clear(a, b):
@@ -310,7 +304,7 @@ class Geometry:
             if done[i] or f > g[i] + h[i] + 1e-12:
                 continue
             done[i] = True
-            if clear(P[i], b):            # f = g + the straight last leg: the heap order makes it the shortest
+            if clear(P[i], b):
                 chain = [int(i)]
                 while prev[chain[-1]] >= 0:
                     chain.append(int(prev[chain[-1]]))
