@@ -1,19 +1,6 @@
-"""Diffuse reverberation tail: a diffusion-equation energy envelope on the occupancy grid and multichannel noise with
-the coherence of a diffuse field.
+"""Generate a diffuse reverberation tail from a grid diffusion model and spatially correlated noise.
 
-Envelope: the acoustic energy density w(x, y, t) on the free cells, extruded over the height H, obeys
-
-    dw/dt = D lap(w) - (2 h / H) w,        D = lambda c / 3, lambda = 4 V / S (mean free path)
-
-with the Jing-Xiang exchange coefficient h = c alpha / (2 (2 - alpha)) for the walls (flux -D dw/dn = h w through a
-free/solid cell edge) and for the floor and ceiling (volume sink 2 h / H); alpha is the random-incidence absorption
-of xi. Explicit finite volumes; the source is a unit energy pulse in its cell at t = 0. The energy density of the
-impulse response is |h|^2 = 4 pi c w, with two corrections fitted to the FDTD of random floor plans
-(docs/validation.md): level -2.3 dB and time axis stretched by 1.1.
-
-Noise: K plane waves from directions uniform on the sphere, each an independent white noise; microphone m receives
-sum_k n_k(t - u_k . r_m / c) / sqrt(K), so that the pair coherence is sinc(k d) as in a diffuse field. The noise is
-scaled by the square root of the envelope and faded in over t_join .. t_join + fade.
+The envelope uses the Jing and Xiang boundary condition. See docs/method.md, "Diffuse tail".
 """
 import math
 
@@ -22,6 +9,7 @@ import numpy as np
 from .geometry import C_SOUND
 from .impedance import random_incidence_absorption
 
+# Envelope calibration from docs/method.md, "Diffuse tail".
 LEVEL_DB = -2.3
 STRETCH = 1.1
 
@@ -53,9 +41,8 @@ def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end):
         cnt[:-1, :] += ey
     nwall *= free
     sink = 2 * h / H
-    # explicit scheme: stable below 0.25 cell^2 / D, and every cell must keep a share of its energy over a step
-    # (with strong absorption, a low ceiling or large cells the losses alone would empty it)
-    top = float(np.max(D * nopen / cell ** 2 + h * nwall / cell + sink, where=free, initial=0.0))   # largest loss rate
+    # The explicit step must satisfy both the diffusion limit and the local energy loss bound.
+    top = float(np.max(D * nopen / cell ** 2 + h * nwall / cell + sink, where=free, initial=0.0))
     dt = 0.2 * cell ** 2 / D if top == 0 else min(0.2 * cell ** 2 / D, 1.0 / top)
     n = int(math.ceil(t_end / dt)) + 1
     w = np.zeros(free.shape)
@@ -73,7 +60,7 @@ def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end):
         flux[1:, :] -= gy
         w = w + dt * (D * flux / cell ** 2 - h * nwall * w / cell - sink * w)
         w *= free
-        np.maximum(w, 0.0, out=w)                      # at the step limit a cell may empty: rounding below 0
+        np.maximum(w, 0.0, out=w)                      # Roundoff at the stability limit
     return out, dt, dict(V=V, S=S, lam=lam, D=D, h=h)
 
 
@@ -95,12 +82,11 @@ def diffuse_noise(mics_xyz, fs, n, rng, K=256):
 
 
 def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed=None, at_mics=False):
-    """Late part of the impulse responses of every array: list of [M_a, n] arrays, referenced like the transfer
-    functions (source pulse of unit energy at 1 m). arrays_xyz: list of [M_a, 3] microphone positions (grid frame);
-    the envelope is taken at the plan centre of each array, or at each microphone with at_mics or when the centre
-    falls in a solid cell. All arrays hear one diffuse field, so microphones at the same point get the same noise.
-    The fade-in is a raised cosine over t_join .. t_join + fade (a step at t_join for fade 0).
-    seed: anything numpy.random.default_rng takes."""
+    """Return a diffuse tail [M_a, n] for each array of microphone positions [M_a, 3] in grid coordinates.
+
+    Arrays share the same noise field. The envelope is sampled at each array centre unless at_mics is set
+    or the centre is in a solid cell. The raised cosine fade starts at t_join and lasts fade seconds.
+    """
     if xi is None:
         raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
     if not (math.isfinite(t_join) and math.isfinite(fade) and fade >= 0):
@@ -108,7 +94,7 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     rng = np.random.default_rng(seed)
     alpha = random_incidence_absorption(xi)
     occ = np.asarray(occ)
-    where = []                                         # per array: its centre [1, 2] or its microphones [M_a, 2]
+    where = []                                         # [1, 2] or [M_a, 2]
     for m in arrays_xyz:
         xy = np.asarray(m, float)[:, :2]
         c = xy.mean(axis=0)
@@ -129,7 +115,7 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     for nz, w in zip(noise, where):
         env = np.stack([np.interp(t, te, e[:, col + k], right=0.0) for k in range(len(w))])  # |h|^2 per second
         col += len(w)
-        out.append(nz * np.sqrt(env / fs) * ramp)                                 # unit-variance noise -> energy
+        out.append(nz * np.sqrt(env / fs) * ramp)
     return out
 
 
