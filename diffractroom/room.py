@@ -588,18 +588,64 @@ class Room:
         can exclude a path.
         """
         lm = self._path_limits(lmax, limit)
+        return self._array_paths(source, array, lm, limit)
+
+    def path_transfers(self, source, array, freqs, *, lmax=None, limit=None, dtype=None):
+        """Resolve the complex transfer function of one array into individual paths.
+
+        Parameters
+        ----------
+        source : array_like, shape (3,)
+            Source in world coordinates, m.
+        array : MicArray or array_like, shape (M, 3)
+            Microphone positions in world coordinates, m.
+        freqs : array_like, shape (F,)
+            Frequencies in Hz. Values below 1 Hz give zero.
+        lmax : float, optional
+            Maximum 3D path length per microphone, m. Defaults to the room's max_length.
+        limit : int, optional
+            Keep at most this many paths in the order returned by `array_paths`.
+        dtype : torch.dtype, optional
+            Computation precision as in `transfer`.
+
+        Returns
+        -------
+        list of dict
+            Each entry from `array_paths` gains a complex transfer array of shape (M, F), relative to the
+            free field at 1 m. Missing channels have zero response. The present mask records visibility.
+
+        Raises
+        ------
+        ValueError
+            If a position is outside free space, a microphone coincides with the source, freqs is empty,
+            nonfinite or multidimensional, lmax is not positive or limit is not a positive integer.
+
+        Notes
+        -----
+        Each path includes floor and ceiling images within lmax. On the same frequency grid,
+        the sum over all paths matches transfer up to rounding. The highest frequency sets the
+        quadrature spacing. The limit reduces output storage only.
+        """
+        f, lm = self._transfer_params(freqs, lmax)
+        self._check_limit(limit)
+        return self._array_paths(source, array, lm, limit, f, dtype)
+
+    def _array_paths(self, source, array, lm, limit, f=None, dtype=None):
         s = self._check(source, "source")
         arr = array if isinstance(array, MicArray) else MicArray(array)
         mics, centre, slack = self._array_frame(s, arr)
         groups = {}
+        plans = []
         for i, m in enumerate(mics):
             paths = self._search(s, m, lm, centre, slack)
-            for length, kind, corners, legs, _ in self._routes(paths, m[2] - s[2], lm):
+            if f is not None:
+                plans.append((m, paths, {}))
+            for length, kind, corners, legs, row in self._routes(paths, m[2] - s[2], lm):
                 events = self._path_events(corners, legs)
                 group = groups.setdefault((kind, events), {})
                 if i in group:
                     raise RuntimeError("duplicate event sequence at one microphone")
-                group[i] = (length, corners, legs)
+                group[i] = (length, corners, legs, row)
 
         def rank(key):
             return min(row[0] for row in groups[key].values()), key[1]
@@ -608,11 +654,31 @@ class Room:
         for kind, events in sorted(groups, key=rank)[:limit]:
             length = np.full(len(arr), np.nan)
             points = np.full((len(arr), len(events) + 2, 3), np.nan)
-            for i, (distance, corners, legs) in groups[kind, events].items():
+            if f is not None:
+                response = np.zeros((len(arr), len(f)), complex)
+            for i, (distance, corners, legs, row) in groups[kind, events].items():
                 length[i] = distance
                 points[i] = self._path_points(s, mics[i], corners, legs)
+                if f is not None:
+                    # Each plan owns its rows until all height images have been accumulated.
+                    plans[i][2][id(row)] = response[i]
             result.append(dict(kind=kind, events=events, present=np.isfinite(length), length=length,
                                delay=length / C_SOUND, points=points))
+            if f is not None:
+                result[-1]["transfer"] = response
+        for m, paths, targets in plans:
+            if not targets:
+                continue
+
+            def collect(row, values):
+                dest = targets.get(id(row))
+                if dest is not None:
+                    dest += values
+
+            with self._lock:
+                self.model.transfer(f, s, m, paths, lmax=lm, dtype=dtype, collect=collect)
+            for dest in targets.values():
+                dest[f < 1] = 0
         return result
 
     def _path_limits(self, lmax, limit):

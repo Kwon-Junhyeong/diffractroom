@@ -1,9 +1,6 @@
-"""Edge diffraction by vertical 1.5 pi wedges: Kouyoumjian-Pathak UTD and the second-order Biot-Tolstoy-Medwin
-edge-source integral (Svensson's formulation).
+"""UTD coefficients and BTM edge integrals for vertical wedges with exterior angle 3 pi / 2.
 
-Time convention e^{j w t}: a path of length L contributes e^{-j k L}. The UTD functions are written for an array
-namespace ``xp`` (``torch`` or ``numpy``), so single and UTD double diffraction run without PyTorch; the BTM
-integrals need PyTorch (CPU or GPU).
+With time dependence exp(j omega t), a path of length L has phase factor exp(-j k L).
 """
 import math
 
@@ -14,10 +11,10 @@ from .geometry import C_SOUND, GRAZE
 
 try:
     import torch
-except ImportError:                       # BTM then raises a clear error; the UTD runs on numpy
+except ImportError:
     torch = None
 
-NU_W = 2.0 / 3.0                          # pi / exterior angle of the 1.5 pi wedges
+NU_W = 2.0 / 3.0                          # pi divided by the exterior angle
 _E_P4 = complex(math.cos(math.pi / 4), math.sin(math.pi / 4))
 _E_M4 = complex(math.cos(-math.pi / 4), math.sin(-math.pi / 4))
 
@@ -99,12 +96,10 @@ def a_pm(beta, n, sign):
 
 
 def _cot_F(xp, k, L, h, beta, n, sgn):
-    """cot((pi + sgn beta) / 2n) F(k L a(beta)): k [F], L, h and beta [P] (float64 arrays) -> [P, F]. When the cot
-    argument x is within 1e-6 of a multiple of pi (shadow or reflection boundary) the product takes its
-    Kouyoumjian-Pathak limit n [sgn(d) sqrt(2 pi k L) - 4 k L n d e^{j pi/4}] e^{j pi/4}, d = x - m pi. Where the
-    boundary passes within GRAZE of the edge (2n |d| h, h = s s' / (s + s') in the plan) sgn(d) = 0, the mean of the
-    lit and shadow limits, to go with the half weight the path search gives a reflection at the end of a wall or a
-    leg through a corner."""
+    """Evaluate the UTD cotangent and transition function product for k [F] and beta, L, h [P].
+
+    The result has shape [P, F]. Within GRAZE of a boundary, use the mean of the two one-sided limits.
+    """
     x = (math.pi + sgn * beta) / (2 * n)
     d = x - math.pi * np.round(x / math.pi)
     near = np.abs(d) < 1e-6
@@ -119,11 +114,11 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
 
 
 def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
-    """Kouyoumjian-Pathak UTD coefficient of a wedge of exterior angle n pi with hard faces: k [F] in the namespace
-    xp; phi (receiver), phip (source) angles from face 0, distance parameter L and sin of the cone angle sinb0
-    (float64 arrays [P]: the angles decide the side of a boundary also in single precision); R0, Rn [P] or [P, F]
-    factors of the reflection terms of face 0 and face n (1 = rigid) -> [P, F]. delta [P]: frequency-independent
-    term added to the bracket (impedance.delta: Luebbers -> exact impedance wedge)."""
+    """Return the Kouyoumjian-Pathak wedge coefficient [P, F] for wavenumbers k [F].
+
+    phi and phip are receiver and source angles from face 0 (rad). L and sinb0 have shape [P].
+    R0 and Rn are reflection factors [P] or [P, F]. delta is the impedance correction [P].
+    """
     phi, phip, L, sinb0 = (np.asarray(v, float) for v in (phi, phip, L, sinb0))
     terms = 0
     for idx, beta in enumerate((phi - phip, phi + phip)):
@@ -140,18 +135,15 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
     return -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sb[:, None]) * terms
 
 
-BTM_RATIO = 1.15                          # growth of the steps of the refined grids
-PHI_MIN = 1e-5                            # rad, smallest angular distance to a singular boundary in _beta_terms
+BTM_RATIO = 1.15                          # Refinement step ratio
+PHI_MIN = 1e-5                            # Minimum angular offset (rad)
 
 
 def _beta_terms(th_s, th_r, p, q, r0, rn):
-    """The four terms of beta of one edge for the items (float64 arrays [n]), with p, q the plan lengths of its two
-    legs: numerators [n, 4] (sin(ph) times the factor of the term: r0 for -th_r, rn for +th_r), 2 sin^2(ph / 2)
-    [n, 4], and the width [n] (m) of the peak of beta along the edge.
+    """Return the four beta numerators [n, 4], denominator offsets [n, 4] and peak widths [n] in metres.
 
-    ph = nu (pi + a th_s + c th_r) is taken to (-pi, pi]; at ph = 0 the two legs lie on a shadow or reflection
-    boundary of the edge. Within GRAZE (m) of it, as for the paths, the term vanishes. The integral
-    over the peak of a term does not depend on its width, so |ph| below PHI_MIN is raised to it."""
+    Terms within GRAZE of a boundary vanish. PHI_MIN bounds the angular distance for the remaining terms.
+    """
     h = p * q / (p + q)
     num, den = [], []
     phi = np.full(len(th_s), np.pi)
@@ -185,11 +177,10 @@ def _refinement(widths, dz):
 
 
 def _line_grid(u, rows, lines, K, dz):
-    """Integration points along one edge for every point rows [n, R, 1] of its neighbour: the uniform grid u [N] and,
-    for each line (centre [n, R, 1], first step a [n], on [n]), 2 K points at +-a/2 around the centre and on with
-    steps that grow by BTM_RATIO up to dz. Returns the sorted offsets V [n, R, M], the distances of the points from
-    the centre of each line and the midpoint weights. An item whose line is off gets copies of the grid point at its
-    row instead, which leave the sum unchanged."""
+    """Merge uniform and refined edge grids for rows [n, R, 1].
+
+    Return sorted offsets [n, R, M], distances to each refinement line and midpoint weights.
+    """
     n, R = rows.shape[:2]
     V = [u.expand(n, R, len(u))]
     own = []
@@ -204,7 +195,7 @@ def _line_grid(u, rows, lines, K, dz):
         own.append((off, on))
     D = [[v - centre for v in V] for centre, _, _ in lines]
     for j, (off, on) in enumerate(own):
-        D[j][j + 1] = torch.where(on, off, D[j][j + 1])                 # exact, also in float32
+        D[j][j + 1] = torch.where(on, off, D[j][j + 1])
     D = [torch.cat(x, 2) for x in D]
     if not K:
         return V[0], D, torch.full_like(V[0], dz)
@@ -213,7 +204,7 @@ def _line_grid(u, rows, lines, K, dz):
     D = [torch.gather(x, 2, order) for x in D]
     ids = torch.gather(ids, 2, order)
     step = V[..., 1:] - V[..., :-1]
-    for j, x in enumerate(D):                                            # two neighbours around the same line
+    for j, x in enumerate(D):
         step = torch.where((ids[..., 1:] == j + 1) & (ids[..., :-1] == j + 1), x[..., 1:] - x[..., :-1], step)
     return V, D, torch.cat([step[..., :1], 0.5 * (step[..., 1:] + step[..., :-1]), step[..., -1:]], 2)
 
@@ -245,13 +236,13 @@ def _transform(ir, ft, tl, E, budget=2 ** 24):
 
 
 def _edge_grid(f, span, ppw, dt, device):
-    """Edge grid step dz (ppw points per wavelength at the highest frequency), time bin dtb, the offsets u of the
-    grid around the stationary points and its cosine taper over the outer 20 % of the span. When span is within 1e-6
-    of a whole number (one or more) of steps the grid is moved by half a step, so that no point falls on a stationary
-    point, where the integrand peaks on a shadow or reflection boundary."""
+    """Return edge spacing, time bin width, grid offsets and cosine taper.
+
+    A half-step shift avoids sampling the singular peak when the span is an integer multiple of the spacing.
+    """
     fmax = float(np.max(f))
     dz = C_SOUND / (ppw * fmax)
-    dtb = 1.0 / (32.0 * fmax)              # binning step; the linear-interpolation loss sinc^2(f dtb) is divided out
+    dtb = 1.0 / (32.0 * fmax)              # Bin width (s)
     r = span / dz
     u0 = -span + (0.5 * dz if round(r) >= 1 and abs(r - round(r)) < 1e-6 else 0.0)
     u = torch.arange(u0, span + 1e-9, dz, dtype=dt, device=device)
@@ -259,20 +250,13 @@ def _edge_grid(f, span, ppw, dt, device):
     return dz, dtb, u, tap
 
 
-def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
-    """Second-order BTM transfer function summed over items, at frequencies f (Hz) -> [F] complex (numpy).
+def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None, record=None):
+    """Sum second-order BTM transfer functions at frequencies f (Hz) into a complex array [F].
 
-    item = (rS, d0, rR, zs, zr, thS, thA, thB, thR, weight[, fA0, fAn, fB0, fBn]): plan distances source -> A,
-    A -> B, B -> receiver (unfolded), heights of the source image and of the receiver, wedge angles (source and B
-    seen from A, A and receiver seen from B), weight (1/2 for a middle leg along a shared face, times the reflection
-    coefficients) and optionally the factors of the T1 and T2 terms of both edges (absorbing faces).
-    lcut: integration points whose path m + d + l is longer than lcut (m) are skipped.
-
-        G2 = nu^2 / (16 pi^2) * weight * int int beta1 beta2 / (m d l) exp(-jk (m + d + l)) dz1 dz2
-
-    The double integral over the two edges is summed on a grid of step dz (span m on both sides of the stationary
-    points), refined near a shadow or reflection boundary (_btm2_items), binned in time with linear interpolation and
-    Fourier transformed."""
+    Each item contains (rS, d0, rR, zs, zr, thS, thA, thB, thR, weight[, fA0, fAn, fB0, fBn]).
+    Distances and heights are in metres, wedge angles in radians. lcut limits the integration path length (m).
+    record(slice, G) receives each block before summation.
+    """
     require_torch()
     dt = dtype or torch.float64
     it = np.asarray(items, float)
@@ -281,22 +265,29 @@ def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=Non
         return total
     if it.shape[1] < 14:
         it = np.concatenate([it[:, :10], np.ones((len(it), 4))], 1)
-    for _, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel):
+    for sl, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel):
+        if record is not None:
+            record(sl, G)
         total += G.sum(0).cpu().numpy().astype(complex)
     return total
 
 
-def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
-    """sum_i factor_i(f) G2_i(f): the second-order BTM transfer function of every item (as btm2_batch, with the
-    14 columns) times a frequency-dependent factor (a callable: slice of items -> [n, F] complex tensor). Each item
-    is binned on its own time axis (from its shortest path) and transformed separately. Returns a [F] complex
-    tensor."""
+def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None, record=None):
+    """Sum second-order BTM responses with frequency weights into a complex tensor [F].
+
+    Each item has the 14 columns of btm2_batch. factor(slice) returns weights [n, F].
+    record(slice, values) receives each weighted block before summation.
+    """
     require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     total = torch.zeros(len(f), dtype=ct, device=device)
     for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
-        total += (factor(sl) * G).sum(0)
+        values = factor(sl) * G
+        if record is not None:
+            record(sl, values)
+        total += values.sum(0)
+        del values
     return total
 
 
@@ -312,11 +303,7 @@ def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None
 
 
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
-    """(slice, G [n, F]) per chunk of items: their second-order BTM transfer functions (see btm2_weighted).
-
-    z1 runs over the uniform edge grid. For each z1, z2 runs over the same grid and, when the source or the receiver is
-    close to a singular boundary of edge A or B, also over a refined grid around the line on which the integrand
-    peaks (x_A = 1 or x_B = 1, docs/method.md), with midpoint weights over the merged points."""
+    """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
         return
@@ -327,7 +314,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
     dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device)
     N = len(u)
     H = it[:, 0] + it[:, 1] + it[:, 2]
-    t0 = np.hypot(H, it[:, 4] - it[:, 3]) / C_SOUND                                 # per item
+    t0 = np.hypot(H, it[:, 4] - it[:, 3]) / C_SOUND
     t1 = (H + np.abs(it[:, 4] - it[:, 3]) + 4 * span) / C_SOUND
     if lcut is not None:
         t1 = np.minimum(t1, lcut / C_SOUND)
@@ -335,7 +322,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
     nA, cA, wA = _beta_terms(it[:, 5], it[:, 6], it[:, 0], it[:, 1], it[:, 10], it[:, 11])
     nB, cB, wB = _beta_terms(it[:, 7], it[:, 8], it[:, 1], it[:, 2], it[:, 12], it[:, 13])
     wA = wA * (it[:, 0] + it[:, 1]) / it[:, 0]                   # for fixed z1, along z2
-    # A zero-weight path must not set the refinement depth of the other paths. Keep its row for factor(sl).
+    # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
     wA[~active] = wB[~active] = np.inf
     (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
     M = N + 4 * K
@@ -421,8 +408,8 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
     nA, cA, nB, cB = (torch.tensor(x, dtype=dt, device=device) for x in beta)
     rS, d0, rR, zs, zr = (itt[:, i, None, None] for i in range(5))
     H = rS + d0 + rR
-    U = u[None, :, None].expand(n, -1, 1)                                   # offsets of z1 and z2 from the
-    V, (DA, DB), w = _line_grid(u, U, [(U * (rS + d0) / rS, steps[0], on[0]),    # stationary points
+    U = u[None, :, None].expand(n, -1, 1)                                   # Offsets from the stationary heights
+    V, (DA, DB), w = _line_grid(u, U, [(U * (rS + d0) / rS, steps[0], on[0]),
                                        (U * rR / (rR + d0), steps[1], on[1])], K, dz)
     a = (zr - zs) * rS / H + U                                              # z1 - zs
     b = (zr - zs) * d0 / H + V - U                                          # z2 - z1
@@ -439,7 +426,7 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
     m, a = m.expand_as(V)[keep], a.expand_as(V)[keep]
     b, c, d, l, L = b[keep], c[keep], d[keep], l[keep], L[keep]
     rS, d0, rR = (itt[bi, i] for i in range(3))
-    # x - 1 without cancellation: (p b - a q)^2 / ((P Q + a b + p q) p q), P^2 = p^2 + a^2, Q^2 = q^2 + b^2
+    # Use the rationalized form of x - 1 to avoid cancellation near a boundary.
     eA = (rS * DA[keep]) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)
     eB = ((rR + d0) * DB[keep]) ** 2 / ((d * l + b * c + d0 * rR) * d0 * rR)
     amp = (NU_W ** 2 / (16 * math.pi ** 2) * itt[bi, 9] * _beta(nA[bi], cA[bi], eA) * _beta(nB[bi], cB[bi], eB)
@@ -454,26 +441,23 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
     return ir.view(n, nloc)
 
 
-def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5):
-    """sum_i factor_i(f) G3_i(f): the third-order BTM transfer function of every item times a frequency-dependent
-    factor (a callable: slice of items -> [n, F] complex tensor; None: 1). Returns a [F] complex tensor.
+def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5, record=None):
+    """Sum third-order BTM transfer functions with optional frequency weights [n, F] into a complex tensor [F].
 
-    item = (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight, fA0, fAn, fB0, fBn, fC0, fCn): plan
-    distances source -> A, A -> B, B -> C, C -> receiver (unfolded), heights of the source image and of the receiver,
-    wedge angles (source and B seen from A, A and C seen from B, B and receiver seen from C), weight (1/2 per middle
-    leg along a shared face, times the reflection coefficients) and the factors of the T1 and T2 terms of the three
-    edges (absorbing faces). lcut: integration points whose path is longer than lcut (m) are skipped.
-
-        G3 = -nu^3 / (64 pi^3) * weight * int int int beta1 beta2 beta3 / (m d e l) exp(-jk (m + d + e + l)) dz1 dz2 dz3
-
-    the edge-source chain of btm2_batch with one more edge; for every z2 the grids of z1 and z3 are refined near a
-    shadow or reflection boundary. Binned in time per item and Fourier transformed."""
+    Each item contains (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight, fA0, fAn, fB0, fBn, fC0, fCn).
+    Distances and heights are in metres, wedge angles in radians. lcut limits the integration path length (m).
+    factor(slice) supplies the weights. record(slice, values) receives each weighted block before summation.
+    """
     require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     total = torch.zeros(len(f), dtype=ct, device=device)
     for sl, G in _btm3_items(items, f, span, device, dt, lcut, ppw):
-        total += (G if factor is None else factor(sl) * G).sum(0)
+        values = G if factor is None else factor(sl) * G
+        if record is not None:
+            record(sl, values)
+        total += values.sum(0)
+        del values
     return total
 
 
@@ -523,7 +507,6 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64):
             g, c = slope * d1 + V3 - U, slope * rR - V3                                  # z3 - z2, zr - z3
             m, d = torch.sqrt(rS ** 2 + a ** 2), torch.sqrt(d0 ** 2 + b ** 2)
             e, l = torch.sqrt(d1 ** 2 + g ** 2), torch.sqrt(rR ** 2 + c ** 2)
-            # x - 1 of the three edges as in _btm2_block
             gA = (_beta(nA, cA, ((rS + d0) * D1) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)) / (m * d)
                   * w1 * _taper(V1, span) * tap[s:s + slab, None])
             gC = (_beta(nC, cC, ((rR + d1) * D3) ** 2 / ((e * l + g * c + d1 * rR) * d1 * rR)) / (e * l)
