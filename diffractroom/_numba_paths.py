@@ -1,13 +1,4 @@
-"""Compiled kernels of the path search (numba, optional).
-
-The image tree, the back-trace of every candidate image and the grid traversal of the line-of-sight test run
-compiled; Python only builds the Leg objects of the valid legs. Without numba the pure Python search of
-``paths.PathFinder`` gives the same legs in the same order. The rules are those of ``geometry.Geometry``: a point on
-a grid line (within GRAZE) is free when a cell on either side is; the line-of-sight test cuts the segment at the
-grid lines, tests the midpoint of every piece, lets a cut of a corner by less than GRAZE pass and blocks a segment
-through a pinch vertex (within 1e-6 cell, more than 1e-7 m from both ends); a reflection at the end of a wall and a
-leg through a corner (within GRAZE) count 1/2; of the two orders of the reflections in a concave corner one counts.
-"""
+"""Compiled image search, reflection tracing and grid traversal for PathFinder."""
 import math
 
 import numpy as np
@@ -19,9 +10,9 @@ except ImportError:                       # pragma: no cover
     nb = None
     AVAILABLE = False
 
-GRAZE = 1e-7                              # m: a line closer than this to a corner or wall end passes through it
-ON_LINE = 1e-9                            # m: a point closer than this to a grid line lies on it (rounding)
-AT_CORNER = 1e-11                         # m: a line closer than this to a concave corner runs into it (rounding)
+GRAZE = 1e-7                              # Corner and wall-end tolerance (m)
+ON_LINE = 1e-9                            # Grid alignment tolerance (m)
+AT_CORNER = 1e-11                         # Concave corner tolerance (m)
 
 if AVAILABLE:
     @nb.njit(cache=True)
@@ -43,7 +34,7 @@ if AVAILABLE:
         L = math.sqrt(dx * dx + dy * dy)
         if L < 2 * GRAZE:
             return 2
-        t0, t1 = GRAZE / L, 1.0 - GRAZE / L                  # the open segment
+        t0, t1 = GRAZE / L, 1.0 - GRAZE / L
         ts = np.empty(2 * int(L / cell) + 12)
         n = 2
         ts[0], ts[1] = t0, t1
@@ -54,7 +45,7 @@ if AVAILABLE:
                 lo, hi = min(a_, a_ + d_) / cell, max(a_, a_ + d_) / cell
                 for j in range(int(math.ceil(lo)), int(math.floor(hi)) + 1):
                     t = (j * cell - a_) / d_
-                    if pin.shape[0] > 0 and t0 < t < t1:     # a crossing at a pinch vertex blocks the segment
+                    if pin.shape[0] > 0 and t0 < t < t1:
                         o = (o_ + t * e_) / cell
                         k = int(math.floor(o + 0.5))
                         if abs(o - k) < 1e-6:
@@ -168,7 +159,7 @@ if AVAILABLE:
                             continue
                     else:
                         s0x, s0y, s1x, s1y = W0[k, 0], W0[k, 1], W1[k, 0], W1[k, 1]
-                    if n == cap:                                  # grow the buffers
+                    if n == cap:
                         cap *= 2
                         ws2 = np.full((cap, mo), -1, np.int32)
                         ws2[:n] = ws[:n]
@@ -243,8 +234,8 @@ if AVAILABLE:
                 u = (rx * dy - ry * dx) / den
                 end = 0 if abs(u) < abs(u - 1) else 1
                 out = (u - 1.0 if end else -u) * abs(den) / math.sqrt(dx * dx + dy * dy)
-                c = CV[k, end]                               # the other wall of a concave corner, unless the line
-                if c >= 0:                                   # runs along it
+                c = CV[k, end]                               # Adjacent wall at a concave corner
+                if c >= 0:
                     d0 = (cx - W0[c, 0]) * WN[c, 0] + (cy - W0[c, 1]) * WN[c, 1]
                     if abs(d0) <= GRAZE and abs(d0 + dx * WN[c, 0] + dy * WN[c, 1]) <= GRAZE:
                         c = -1
@@ -254,7 +245,7 @@ if AVAILABLE:
                     good = False
                     break
                 qx, qy = cx + t * dx, cy + t * dy
-                pair = end >= 0 and c >= 0                   # both walls of a concave corner, at the corner
+                pair = end >= 0 and c >= 0
                 if pair:
                     if j == 0 or ws[e, j - 1] != c:
                         good = False
