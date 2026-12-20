@@ -83,3 +83,33 @@ def test_command_line_on_the_package(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as stop:
         ev.main()
     assert stop.value.code == 0
+
+
+def test_frequency_sweep(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    pytest.importorskip("torch")
+    folder = Path(__file__).resolve().parents[1] / "examples"
+    if not (folder / "benchmark.py").exists():
+        pytest.skip("examples are unavailable")
+    monkeypatch.syspath_prepend(str(folder))
+    from examples import benchmark
+
+    monkeypatch.setattr(benchmark, "outdir", lambda: str(tmp_path))
+    args = ["benchmark.py", "--device", "cpu", "--arrays", "1", "--seeds", "202", "--presets", "fast",
+            "--sweep", "100", "200", "5", "--blocks", "3", "2", "--repeat", "2"]
+    monkeypatch.setattr(sys, "argv", args)
+    benchmark.main()
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert report["freqs"] == [100., 200., 5]
+    row, = report["runs"]
+    assert np.shape(row["microphones"]) == (4, 3)
+    assert [r["block_size"] for r in row["blocks"]] == [None, 3, 2]
+    for block in row["blocks"]:
+        times = [sample["seconds"] for sample in block["samples"]]
+        assert len(times) == 2 and 0 < block["transfer_s"] == np.median(times)
+        assert all(s["peak_cuda_bytes"] is None for s in block["samples"])
+    for options in (["--blocks", "2"], ["--sweep", "200", "100", "5"], ["--sweep", "100", "200", "5", "--blocks", "5"]):
+        monkeypatch.setattr(sys, "argv", ["benchmark.py", *options])
+        with pytest.raises(SystemExit, match="2"):
+            benchmark.main()
