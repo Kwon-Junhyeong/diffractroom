@@ -8,6 +8,10 @@ third digit does not.
 
 ## 0.4.0 - unreleased
 
+### Added
+
+- `examples/benchmark.py` compares frequency block sizes on the same prepared paths.
+
 ### Changed
 
 - `PreparedPaths.transfer` reuses second- and third-order edge integrals across frequency blocks.

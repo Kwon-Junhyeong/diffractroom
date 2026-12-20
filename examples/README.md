@@ -53,3 +53,15 @@ python benchmark.py --device cpu --presets fast --btm-kernel numba --repeat 3 --
 Use `--btm-kernel torch` for the default, or `--device cuda --btm-kernel triton` on CUDA.
 With `--repeat`, the script builds the paths once per array, discards one warm-up transfer and records the median
 and all timed samples in seconds.
+
+Use `--sweep LOW HIGH COUNT` to time prepared paths on a uniform frequency grid in Hz.
+The script warms up at the two highest frequencies and times the full sweep first.
+With `--blocks`, it rotates the order of the block sizes and the full sweep on each repeat.
+
+```bash
+python benchmark.py --presets fast --device cuda --btm-kernel triton --seeds 202,707,1001,1002 \
+    --sweep 100 1000 4096 --blocks 1024 256 --repeat 3
+```
+
+Each sample includes transfer time, integral counts, cache use and peak CUDA allocation in bytes.
+The JSON file also records the source, microphone positions and path length limit for each array.
