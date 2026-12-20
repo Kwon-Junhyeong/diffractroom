@@ -81,6 +81,9 @@ def test_prepared_sweeps(backend, monkeypatch):
     for size in (0, -1, 1.5, True):
         with pytest.raises(ValueError, match="block_size"):
             prepared.transfer(freqs, block_size=size)
+    for size in (-1, 1.5, True, None):
+        with pytest.raises(ValueError, match="cache_bytes"):
+            prepared.transfer(freqs, cache_bytes=size)
     with pytest.raises(ValueError, match="limit"):
         prepared.path_transfers(freqs, limit=0)
     actual, info = prepared.transfer(freqs, block_size=2, components=True, profile=True)
@@ -89,6 +92,15 @@ def test_prepared_sweeps(backend, monkeypatch):
     assert info["prepare_seconds"] >= 0 and info["transfer_seconds"] >= 0
     for k, expected in reference.items():
         np.testing.assert_allclose(actual[k], expected, atol=1e-12, rtol=1e-10)
+    if backend == "numpy":
+        assert info["cache_hits"] == info["peak_cache_bytes"] == 0
+    else:
+        assert info["cache_hits"] > 0
+        for size in (0, 1):
+            result, stats = prepared.transfer(freqs, block_size=2, profile=True, cache_bytes=size)
+            np.testing.assert_allclose(result, sum(reference.values()), atol=1e-12, rtol=1e-10)
+            assert stats["cache_hits"] == stats["peak_cache_bytes"] == 0
+            assert stats["btm_blocks"]["torch"] > info["btm_blocks"]["torch"]
     paths = prepared.path_transfers(freqs)
     np.testing.assert_allclose(sum(p["transfer"] for p in paths), sum(reference.values()), atol=1e-12)
     np.testing.assert_allclose(prepared.transfer(freqs), sum(reference.values()), atol=1e-12)

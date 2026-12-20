@@ -76,3 +76,31 @@ def test_door(integral):
         assert stats["btm_blocks"][selected] > 0
         assert stats["fallback"] == (None if precision == dt else "precision")
         np.testing.assert_allclose(parts["d2"], field(name, precision), rtol=1e-5, atol=1e-10)
+
+        split, info = paths.transfer(args[2], components=True, dtype=precision, block_size=1, profile=True)
+        assert info["btm_blocks"] == stats["btm_blocks"]
+        assert info["cache_hits"] >= 2 * stats["btm_blocks"][selected]
+        assert info["fallback"] == stats["fallback"]
+        assert 0 < info["peak_cache_bytes"] <= 32 << 20
+        assert stats["cache_hits"] == stats["peak_cache_bytes"] == 0
+        for key in parts:
+            error = np.max(abs(split[key] - parts[key]))
+            assert error <= max(tol, 1e-5) * np.max(abs(parts[key]))
+
+
+def test_triple_bins():
+    row = [3., .2, .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., 1.5 * math.pi, 0., 3.4, .25] + [1.] * 6
+    items = [row, [2.5] + row[1:], [2.] + row[1:]]
+    cache = diffraction._BinCache(1 << 20)
+
+    def evaluate(freqs, cache=None):
+        groups = diffraction._btm3_items(items, freqs, 1., "cpu", torch.float64, None, 8.5, group=2, cache=cache)
+        return torch.cat([g for _, g in groups])
+
+    ref = evaluate([100., 200., 300.])
+    assert torch.all(ref.abs().sum(dim=1) > 0)
+    torch.testing.assert_close(evaluate([100., 300.], cache), ref[:, [0, 2]])
+    torch.testing.assert_close(evaluate([200., 300.], cache), ref[:, 1:])
+    assert cache.hits == 2
+    torch.testing.assert_close(evaluate([200.], cache), evaluate([200.]))
+    assert cache.hits == 2
