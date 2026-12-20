@@ -4,15 +4,15 @@ We compared the engine with 3D finite-difference time-domain (FDTD) simulations 
 three doors in two buildings. The [floor-plan benchmark](../benchmark/README.md) is available on
 [Zenodo](https://doi.org/10.5281/zenodo.25121120).
 
-## Fast preset in 0.2.0
+## Fast preset
 
-Version 0.2.0 changes the edge grid and the set of reflected paths. We reran `fast` with the same scenes and
-windows. The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0.
+The floor-plan benchmark uses 0.4.0. The independent FDTD data and measurements below use 0.2.0.
+The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0.
 See [Speed](#speed) for kernel timings.
 
 ### Simulated responses
 
-Of the 3,555 arrays on the [random floor plans](../benchmark/README.md#fast-preset-in-020), 2,590 were out of
+Of the 3,555 arrays on the [random floor plans](../benchmark/README.md#fast-preset-in-040), 2,590 were out of
 sight. With rigid walls the median absolute level error there was 0.28 dB (90th percentile 1.73 dB). With ξ = 18 it
 was 0.36 dB (2.01 dB). The early direction was within 5° at 2,391 and 2,407 arrays, respectively.
 All arrays received sound. The largest errors occurred on `deep-dev`, up to 15.68 dB with rigid walls.

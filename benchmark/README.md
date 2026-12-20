@@ -91,9 +91,9 @@ then windowed from 1.5 ms before `t_first_s` to 3 ms ("early") and 10 ms after i
 
 `lmax` is the path length the reference evaluation keeps (first arrival + 4.5 m, enough for the 10 ms window).
 
-## Fast preset in 0.2.0
+## Fast preset in 0.4.0
 
-We reran all 395 plans with both wall conditions. The splits are the same as in 0.1.0, including `final`.
+We evaluated all 395 plans under both wall conditions. The splits are unchanged since 0.1.0.
 Each row covers the arrays out of sight. Level errors are in dB at 200-1500 Hz over the 10 ms window.
 The last column counts early directions within 5° of the FDTD result.
 
@@ -112,7 +112,10 @@ The last column counts early directions within 5° of the FDTD result.
 | final | rigid | 770 | 0 | 0.27 / 1.58 / 8.50 | +0.29 | 35 | 713 |
 | final | ξ = 18 | 770 | 0 | 0.35 / 1.96 / 7.15 | +0.51 | 36 | 716 |
 
-To repeat the comparison with the same kernel and precision (CUDA, float32), run the following command.
+Versions 0.4.0 and 0.2.0 produced sound in all 7,110 cases and gave the same early azimuths.
+The two versions differed by less than 2 × 10⁻⁶ dB in level error and 10⁻⁴° in phase-difference error.
+
+The following command uses CUDA and single precision.
 
 ```bash
 python evaluate.py bench_dir --device cuda --preset fast --set btm_kernel=triton \
