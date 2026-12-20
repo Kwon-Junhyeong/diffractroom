@@ -18,7 +18,7 @@ was 0.36 dB (2.01 dB). The early direction was within 5° at 2,391 and 2,407 arr
 All arrays received sound. The largest errors occurred on `deep-dev`, up to 15.68 dB with rigid walls.
 
 On the [independent FDTD data set](#an-independent-fdtd-data-set), the median absolute level error was 0.09 dB
-for 242 receivers in view and 1.06 dB for 1,868 out of sight. The mean error out of sight was +1.10 dB.
+for all 965 receivers in view and 1.06 dB for all 1,868 out of sight. The mean error out of sight was +1.10 dB.
 We used Numba in float64 and stored the complex responses as complex64. The random plans and the measured
 scenes used Triton in float32.
 
@@ -38,6 +38,8 @@ through the kitchen door share one calibration. The last row uses the calibrated
 
 The model produced sound at every pair in the table. In The Office, 802 of 834 pairs passed the repeatability
 check. The early azimuth was within 5° at 273 of the 667 pairs out of sight, with no additional yaw correction.
+Including the 32 excluded pairs raised the median absolute level error out of sight from 1.22 to 1.25 dB
+and the 90th percentile from 3.89 to 4.52 dB. The gain fitted in view was unchanged.
 
 Window placement affects the level error. At 59 pairs in The Office the measured onset preceded the alignment
 point by more than 1 ms. On the other 608 pairs out of sight, the median absolute error was 1.23 dB with detected
@@ -489,9 +491,10 @@ three loudspeakers in the office at the same height.
   3.28 m in the measured responses, is a sensitivity run.
 - **Array.** The direct sound at the 123 pairs in view with a clear direct sound (300-6000 Hz) turns the array 5.3°
   from the robot's recorded heading (4.6-5.9° on the four lines) and delays the outer channels by fixed amounts of
-  −7.6 to +19.3 µs; both are applied to every pair. Of the 834 pairs, the 32 whose repetitions correlate below 0.96
-  at 200-1500 Hz were left out before any model was run, which leaves 802 pairs, 667 of them out of sight in the
-  hallway.
+  −7.6 to +19.3 µs. We applied both corrections to every pair.
+- **Repeatability.** For each pair we took the lowest correlation between repeats across the seven channels
+  at 200-1500 Hz, from 1.5 ms before to 10 ms after the alignment point.
+  We excluded 32 of 834 pairs below 0.96 from scoring, leaving 135 in view and 667 out of sight in the hallway.
 - **Window.** On the seven channels at 200-1500 Hz: the energy and the SRP-PHAT azimuth from 1.5 ms before to 3 ms after
   the onset (the window of the first data set), and the energy and the phase differences of the 21 microphone pairs over
   10 ms (the window of the random plans). The measured onset is searched from 10 ms before the alignment point of the
