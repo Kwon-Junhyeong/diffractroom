@@ -10,22 +10,18 @@ third digit does not.
 
 ### Added
 
+- `Room.prepare` stores paths for repeated frequency sweeps. Its `transfer` method can report timings,
+  output size, peak cache size and kernel counts.
+- `Room.path_geometry` returns path coordinates, reflection and diffraction points, lengths and delays.
+- `Room.array_paths` matches paths across microphones and marks missing channels.
+- `Room.path_transfers` returns a complex response per path, microphone and frequency.
+- `Room.transfer_grid` samples transfer functions on a horizontal grid.
 - `examples/benchmark.py` compares frequency block sizes on the same prepared paths.
 
 ### Changed
 
 - `PreparedPaths.transfer` reuses second- and third-order edge integrals across frequency blocks.
-  `cache_bytes` limits storage to 32 MiB by default.
-
-## 0.3.0 - unreleased
-
-### Added
-
-- `Room.prepare` reuses paths for frequency sweeps and reports timings and kernel usage.
-- `Room.path_geometry` returns path coordinates, reflection and diffraction points, lengths and delays.
-- `Room.array_paths` matches paths across microphones and marks missing channels.
-- `Room.path_transfers` returns a complex response per path, microphone and frequency.
-- `Room.transfer_grid` samples transfer functions on a horizontal grid.
+  The default cache limit is 32 MiB per microphone. Set `cache_bytes=0` to disable reuse.
 
 ## 0.2.0 - 2026-12-16
 
