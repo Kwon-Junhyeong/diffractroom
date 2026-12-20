@@ -1,4 +1,4 @@
 include tests/data/*.npz
-include examples/scenes.py
+include examples/scenes.py examples/benchmark.py
 include benchmark/evaluate.py
 include CITATION.cff CHANGELOG.md
