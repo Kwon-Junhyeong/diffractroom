@@ -6,7 +6,7 @@ three doors in two buildings. The [floor-plan benchmark](../benchmark/README.md)
 
 ## Fast preset
 
-The floor-plan benchmark uses 0.4.0. The independent FDTD data and measurements below use 0.2.0.
+This section reports results for version 0.4.0.
 The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0.
 See [Speed](#speed) for kernel timings.
 
@@ -19,14 +19,15 @@ All arrays received sound. The largest errors occurred on `deep-dev`, up to 15.6
 
 On the [independent FDTD data set](#an-independent-fdtd-data-set), the median absolute level error was 0.09 dB
 for 242 receivers in view and 1.06 dB for 1,868 out of sight. The mean error out of sight was +1.10 dB.
-This run used Numba in float64. The random plans and the measured scenes used Triton in float32.
+We used Numba in float64 and stored the complex responses as complex64. The random plans and the measured
+scenes used Triton in float32.
 
 ### Measurements
 
 We used the [measured responses](#measured-responses) with rigid walls and fitted the gain on pairs in view.
 The first three rows use the 0.1 m wall and an orientation offset fitted in view for each scene. The two directions
 through the kitchen door share one calibration. The last row uses the calibrated seven-microphone array and a
-2.34 m ceiling. The table gives absolute errors out of sight in the window ending 3 ms after onset.
+2.34 m ceiling. The table gives absolute errors out of sight from 1.5 ms before to 3 ms after the detected onset.
 
 | Scene | Pairs | Level median / p90 (dB) | Azimuth median / p90 (°) |
 |---|---:|---:|---:|
@@ -37,6 +38,10 @@ through the kitchen door share one calibration. The last row uses the calibrated
 
 The model produced sound at every pair in the table. In The Office, 802 of 834 pairs passed the repeatability
 check. The early azimuth was within 5° at 273 of the 667 pairs out of sight, with no additional yaw correction.
+
+Window placement affects the level error. At 59 pairs in The Office the measured onset preceded the alignment
+point by more than 1 ms. On the other 608 pairs out of sight, the median absolute error was 1.23 dB with detected
+onsets and 1.48 dB with windows anchored to the measurement alignment point and the model's first arrival.
 
 ## Setup
 
