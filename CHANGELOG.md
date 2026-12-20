@@ -6,6 +6,11 @@ third digit does not.
 
 ## Unreleased
 
+### Changed
+
+- `PreparedPaths.transfer` reuses second- and third-order edge integrals across frequency blocks.
+  `cache_bytes` limits storage to 32 MiB by default.
+
 ## 0.3.0 - unreleased
 
 ### Added

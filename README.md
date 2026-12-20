@@ -90,8 +90,12 @@ response, stats = paths.transfer(np.arange(100, 2001), block_size=256, profile=T
 contributions = paths.path_transfers([250, 500, 1000, 2000])
 ```
 
-Each block uses the highest frequency of the full sweep to set the edge integration grid.
-`stats` reports preparation and transfer times, output size and the kernels used for the second-order integral.
+The highest frequency sets the edge grid for the entire sweep. Blocks share up to 32 MiB of binned
+edge responses and geometry keys per microphone. The cache is cleared between microphones and calls.
+Set `cache_bytes=0` to disable reuse. For sweeps that fit in memory, omit `block_size` to evaluate all
+frequencies together.
+
+`stats` includes timings, output size, second-order kernel counts, `cache_hits` and `peak_cache_bytes`.
 Prepare new paths after changing the room, source, array or length limit.
 
 ### Path inspection
