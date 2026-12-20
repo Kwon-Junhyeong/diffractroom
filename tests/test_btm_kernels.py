@@ -9,6 +9,27 @@ from diffractroom import Room, diffraction
 torch = pytest.importorskip("torch")
 
 
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int32, torch.float16, torch.bfloat16, torch.complex64])
+def test_transfer_precision(dtype):
+    room = Room(np.zeros((6, 6)), cell=1., device="cpu", use_numba=False)
+    source, mic = (1., 2., 1.), (4., 2., 1.)
+    paths = room.prepare(source, mic, lmax=1.)
+    with pytest.raises(ValueError, match="dtype"):
+        room.transfer(source, mic, [500.], dtype=dtype)
+    with pytest.raises(ValueError, match="dtype"):
+        room.transfer_grid(source, [1.], [2.], 1., [500.], dtype=dtype)
+    with pytest.raises(ValueError, match="dtype"):
+        room.path_transfers(source, mic, [500.], lmax=1., dtype=dtype)
+    with pytest.raises(ValueError, match="dtype"):
+        room.rir(source, mic, fs=4000, dtype=dtype)
+    with pytest.raises(ValueError, match="dtype"):
+        paths.transfer([500.], dtype=dtype)
+    with pytest.raises(ValueError, match="dtype"):
+        paths.path_transfers([500.], dtype=dtype)
+    with pytest.raises(ValueError, match="dtype"):
+        room.model.transfer([0.], source, mic, {}, dtype=dtype)
+
+
 def test_kernel_options():
     occ = np.zeros((4, 4))
     assert Room(occ).model.btm_kernel == "torch"

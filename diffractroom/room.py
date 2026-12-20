@@ -170,7 +170,7 @@ class Room:
         Compiled path search; default when numba is installed.
     btm_kernel : {"torch", "numba", "triton"}, optional
         Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
-        on CUDA in float32. Other precisions use the torch integral.
+        on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
     **params
         Parameters that override the preset (`PARAMETERS`).
 
@@ -620,7 +620,8 @@ class Room:
         ------
         ValueError
             If a position is outside free space, a microphone coincides with the source, freqs is empty,
-            nonfinite or multidimensional, lmax is not positive or limit is not a positive integer.
+            nonfinite or multidimensional, lmax is not positive, limit is not a positive integer or the torch
+            backend does not support dtype.
 
         Notes
         -----
@@ -628,7 +629,7 @@ class Room:
         the sum over all paths matches transfer up to rounding. The highest frequency sets the
         quadrature spacing. The limit reduces output storage only.
         """
-        f, lm = self._transfer_params(freqs, lmax)
+        f, lm = self._transfer_params(freqs, lmax, dtype)
         self._check_limit(limit)
         return self.prepare(source, array, lmax=lm)._group(limit, f, dtype)
 
@@ -854,8 +855,8 @@ class Room:
         components : bool, optional
             Return the parts by path kind instead of their sum.
         dtype : torch.dtype, optional
-            Precision of the torch backend; default float64 on the CPU, float32 on a GPU. The numpy backend computes
-            in float64.
+            torch.float32 or torch.float64. The default is float64 on the CPU and float32 on a GPU.
+            The numpy backend always computes in float64.
 
         Returns
         -------
@@ -869,19 +870,20 @@ class Room:
         ------
         ValueError
             If the source or a microphone is not in the free space (`is_free`) or a microphone coincides with the
-            source, if freqs is not a 1D array of finite numbers, or if lmax is not a positive number.
+            source, freqs is not a 1D array of finite numbers, lmax is not positive or the torch backend
+            does not support dtype.
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
-        f, lm = self._transfer_params(freqs, lmax)
+        f, lm = self._transfer_params(freqs, lmax, dtype)
         res = []
         for arr in arrs:
             parts = self._array_transfer(s, arr, f, lm, dtype)
             res.append(parts if components else sum(parts.values()))
         return res[0] if single else res
 
-    def _transfer_params(self, freqs, lmax):
-        """Check the frequencies and resolve the path length cut."""
+    def _transfer_params(self, freqs, lmax, dtype):
+        self.model._check_dtype(dtype)
         f = np.asarray(freqs, float)
         if f.ndim > 1 or not f.size or not np.all(np.isfinite(f)):
             raise ValueError("freqs must be a 1D array of finite frequencies, Hz")
@@ -920,10 +922,11 @@ class Room:
         ------
         ValueError
             If the source is outside free space, either axis or the frequency vector is empty, nonfinite or
-            not one-dimensional, the height is outside the room or lmax is not positive.
+            not one-dimensional, the height is outside the room, lmax is not positive or the torch backend
+            does not support dtype.
         """
         s = self._check(source, "source")
-        f, lm = self._transfer_params(freqs, lmax)
+        f, lm = self._transfer_params(freqs, lmax, dtype)
         x, y = np.asarray(x, float), np.asarray(y, float)
         if any(a.ndim != 1 or not a.size or not np.all(np.isfinite(a)) for a in (x, y)):
             raise ValueError("x and y must be nonempty 1D arrays of finite coordinates")
@@ -1000,6 +1003,7 @@ class Room:
             in [0, fmax), if round(duration * fs) is below 2, if the source or a microphone is not in the free space
             (`is_free`) or a microphone coincides with the source, or if tail is asked for without xi, with lmax inf
             and no t_join, or with a t_join that is not finite or a fade that is not a finite length of at least 0.
+            Also raised if the torch backend does not support dtype.
 
         Notes
         -----
@@ -1007,6 +1011,7 @@ class Room:
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
+        self.model._check_dtype(dtype)
         _positive("fs", fs), _positive("duration", duration)
         n = int(round(duration * fs))
         if n < 2:
@@ -1142,8 +1147,14 @@ class PreparedPaths:
         -------
         list of dict
             Path geometry and complex responses of shape (M, F).
+
+        Raises
+        ------
+        ValueError
+            If freqs is empty, multidimensional or nonfinite, limit is not a positive integer or the torch
+            backend does not support dtype.
         """
-        f, _ = self._room._transfer_params(freqs, self._lmax)
+        f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
         self._room._check_limit(limit)
         return self._group(limit, f, dtype)
 
@@ -1177,10 +1188,10 @@ class PreparedPaths:
         Raises
         ------
         ValueError
-            If freqs is empty, multidimensional or nonfinite, block_size is invalid or
-            cache_bytes is not a nonnegative integer.
+            If freqs is empty, multidimensional or nonfinite, block_size is invalid, cache_bytes is not a
+            nonnegative integer or the torch backend does not support dtype.
         """
-        f, _ = self._room._transfer_params(freqs, self._lmax)
+        f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
         if block_size is None:
             block_size = len(f)
         if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or block_size < 1:

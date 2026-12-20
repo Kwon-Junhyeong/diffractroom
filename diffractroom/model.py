@@ -95,7 +95,7 @@ class Model:
         Compiled path search; default when numba is installed.
     btm_kernel : {"torch", "numba", "triton"}, optional
         Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
-        on CUDA in float32. Other precisions use the torch integral.
+        on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
 
     Raises
     ------
@@ -592,13 +592,25 @@ class Model:
                           fA0, fAn, fB0, fBn, fC0, fCn], 1)
         return items, sinb, P_
 
+    def _check_dtype(self, dtype):
+        if self.backend != "torch" or dtype is None:
+            return
+        if dtype is not torch.float32 and dtype is not torch.float64:
+            raise ValueError("dtype must be torch.float32 or torch.float64")
+
     def transfer(self, f, src, rec, paths, lmax=np.inf, dtype=None, chunk_elems=1.5e6, collect=None,
                  cache=None):
         """Return complex transfer functions [F] by path kind for two 3D grid positions (m).
 
         lmax limits path length. The BTM integration extends to lmax + btm_margin.
         collect(path, values) receives each height image before summation and frequency masking.
+
+        Raises
+        ------
+        ValueError
+            If the torch backend receives a dtype other than torch.float32 or torch.float64.
         """
+        self._check_dtype(dtype)
         if self.backend == "torch":
             xp = torch
             dev = torch.device(self.device)

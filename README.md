@@ -169,7 +169,8 @@ The second-order edge integral uses PyTorch by default. Two optional kernels com
 | CPU with Numba | `btm_kernel="numba"` | float64 |
 | CUDA with Triton | `btm_kernel="triton"` | float32 |
 
-Other precisions use PyTorch. The kernel choice leaves the path search unchanged.
+The PyTorch backend accepts `torch.float32` and `torch.float64`. If the selected kernel does not support
+the requested precision, PyTorch evaluates the integral. The kernel choice leaves the path search unchanged.
 
 ## Citation and license
 

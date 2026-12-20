@@ -23,6 +23,10 @@ third digit does not.
 - `PreparedPaths.transfer` reuses second- and third-order edge integrals across frequency blocks.
   The default cache limit is 32 MiB per microphone. Set `cache_bytes=0` to disable reuse.
 
+### Fixed
+
+- Reject unsupported PyTorch dtypes before computing responses.
+
 ## 0.2.0 - 2026-12-16
 
 ### Added
