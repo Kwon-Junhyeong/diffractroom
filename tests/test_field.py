@@ -1,5 +1,7 @@
 """Array path correspondence and horizontal transfer functions."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -38,6 +40,18 @@ def test_path_transfers_at_door(backend, monkeypatch):
     for p, q in zip(first, paths[:3], strict=True):
         assert p["events"] == q["events"]
         np.testing.assert_allclose(p["transfer"], q["transfer"])
+
+
+def test_doorway_example(monkeypatch, capsys):
+    pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+    from examples import path_transfers
+
+    path_transfers.main()
+    rows = np.loadtxt(capsys.readouterr().out.splitlines()[2:])
+    np.testing.assert_array_equal(rows[:, 0], [250., 500., 750., 1000.])
+    assert rows.shape == (4, 5)
+    assert rows[-1, -1] == -5.06
 
 
 def test_doorway_response_after_frequency_changes():
