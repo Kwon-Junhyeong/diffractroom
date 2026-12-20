@@ -6,6 +6,8 @@ third digit does not.
 
 ## Unreleased
 
+## 0.4.0 - unreleased
+
 ### Changed
 
 - `PreparedPaths.transfer` reuses second- and third-order edge integrals across frequency blocks.
