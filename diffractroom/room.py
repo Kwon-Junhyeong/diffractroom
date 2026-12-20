@@ -12,7 +12,7 @@ import numpy as np
 from scipy import ndimage
 
 from . import presets as _presets
-from .diffraction import _kernel_counts, torch
+from .diffraction import _BinCache, _kernel_counts, torch
 from .floorplan import random_floorplan
 from .geometry import C_SOUND, Geometry
 from .maps import coarsen, load_ros_map, rasterize_segments
@@ -1147,7 +1147,7 @@ class PreparedPaths:
         self._room._check_limit(limit)
         return self._group(limit, f, dtype)
 
-    def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False):
+    def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20):
         """Evaluate the stored paths at new frequencies.
 
         Parameters
@@ -1163,30 +1163,39 @@ class PreparedPaths:
             sweep sets the edge grid for every block.
         profile : bool, optional
             Return the response and execution statistics as a pair.
+        cache_bytes : int, optional
+            Byte limit for binned edge responses and geometry keys shared across blocks
+            of one microphone. Defaults to 32 MiB. Zero disables reuse.
 
         Returns
         -------
         ndarray or dict, optionally paired with a dict
             Complex pressure of shape (M, F) or one such array per path kind.
             Statistics include preparation and evaluation times in seconds, output bytes,
-            device, precision and block counts for the second-order integral.
+            device, precision, second-order integral counts, cache hits and peak cache bytes.
 
         Raises
         ------
         ValueError
-            If freqs is empty, multidimensional or nonfinite, or block_size is not a positive integer.
+            If freqs is empty, multidimensional or nonfinite, block_size is invalid or
+            cache_bytes is not a nonnegative integer.
         """
         f, _ = self._room._transfer_params(freqs, self._lmax)
         if block_size is None:
             block_size = len(f)
         if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or block_size < 1:
             raise ValueError("block_size must be a positive integer")
+        if isinstance(cache_bytes, bool) or not isinstance(cache_bytes, (int, np.integer)) or cache_bytes < 0:
+            raise ValueError("cache_bytes must be a nonnegative integer")
+        cache = None
+        if block_size < len(f) and cache_bytes and self._room.model.btm:
+            cache = _BinCache(int(cache_bytes))
         if profile:
             counts = dict(torch=0, numba=0, triton=0)
             token = _kernel_counts.set(counts)
             start = perf_counter()
         try:
-            result = self._evaluate(f, components, dtype, int(block_size))
+            result = self._evaluate(f, components, dtype, int(block_size), cache)
         finally:
             if profile:
                 _kernel_counts.reset(token)
@@ -1206,22 +1215,26 @@ class PreparedPaths:
         return result, dict(prepare_seconds=self._seconds, transfer_seconds=elapsed, output_bytes=size,
                             backend=model.backend, device=str(model.device), precision=precision,
                             search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
-                            btm_blocks=counts, fallback=fallback)
+                            btm_blocks=counts, fallback=fallback, cache_hits=cache.hits if cache else 0,
+                            peak_cache_bytes=cache.peak if cache else 0)
 
-    def _evaluate(self, f, components, dtype, block_size):
+    def _evaluate(self, f, components, dtype, block_size, cache):
         shape = (len(self._mics), len(f))
         keys = ("spec", "d1", "d2", "d3", "d4")
         result = {k: np.empty(shape, complex) for k in keys} if components else np.empty(shape, complex)
         peak = f.max()
-        for start in range(0, len(f), block_size):
-            sl = slice(start, start + block_size)
-            block = f[sl]
-            n = len(block)
-            if self._room.model.btm and block.max() < peak:
-                block = np.append(block, peak)
-            for i, (mic, paths) in enumerate(zip(self._mics, self._paths, strict=True)):
+        for i, (mic, paths) in enumerate(zip(self._mics, self._paths, strict=True)):
+            if cache is not None:
+                cache.clear()
+            for start in range(0, len(f), block_size):
+                sl = slice(start, start + block_size)
+                block = f[sl]
+                n = len(block)
+                if self._room.model.btm and block.max() < peak:
+                    block = np.append(block, peak)
                 with self._room._lock:
-                    parts = self._room.model.transfer(block, self._source, mic, paths, lmax=self._lmax, dtype=dtype)
+                    parts = self._room.model.transfer(block, self._source, mic, paths, lmax=self._lmax,
+                                                      dtype=dtype, cache=cache)
                 if components:
                     for k in keys:
                         result[k][i, sl] = parts[k][:n]

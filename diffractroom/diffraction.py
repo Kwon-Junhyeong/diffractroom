@@ -21,6 +21,32 @@ _E_P4 = complex(math.cos(math.pi / 4), math.sin(math.pi / 4))
 _E_M4 = complex(math.cos(-math.pi / 4), math.sin(-math.pi / 4))
 
 
+class _BinCache:
+    """Binned impulse responses for one microphone and one frequency sweep."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.hits = self.peak = 0
+        self.clear()
+
+    def clear(self):
+        self.bins = {}
+        self.size = 0
+
+    def get(self, key):
+        ir = self.bins.get(key)
+        if ir is not None:
+            self.hits += 1
+        return ir
+
+    def put(self, key, ir):
+        size = len(key[0]) + ir.numel() * ir.element_size()
+        if self.size + size <= self.limit:
+            self.bins[key] = ir
+            self.size += size
+            self.peak = max(self.peak, self.size)
+
+
 def require_torch():
     if torch is None:
         raise ImportError("this configuration needs PyTorch (second-order BTM edge diffraction): pip install torch; "
@@ -252,7 +278,8 @@ def _edge_grid(f, span, ppw, dt, device):
     return dz, dtb, u, tap
 
 
-def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None, record=None):
+def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
+               record=None, cache=None):
     """Sum second-order BTM transfer functions at frequencies f (Hz) into a complex array [F].
 
     Each item contains (rS, d0, rR, zs, zr, thS, thA, thB, thR, weight[, fA0, fAn, fB0, fBn]).
@@ -267,14 +294,15 @@ def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=Non
         return total
     if it.shape[1] < 14:
         it = np.concatenate([it[:, :10], np.ones((len(it), 4))], 1)
-    for sl, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel):
+    for sl, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel, cache):
         if record is not None:
             record(sl, G)
         total += G.sum(0).cpu().numpy().astype(complex)
     return total
 
 
-def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None, record=None):
+def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
+                  record=None, cache=None):
     """Sum second-order BTM responses with frequency weights into a complex tensor [F].
 
     Each item has the 14 columns of btm2_batch. factor(slice) returns weights [n, F].
@@ -284,7 +312,7 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     total = torch.zeros(len(f), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache):
         values = factor(sl) * G
         if record is not None:
             record(sl, values)
@@ -293,18 +321,18 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     return total
 
 
-def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None):
+def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None, cache=None):
     """The second-order BTM transfer function of every item (as btm2_weighted): [n, F] complex tensor."""
     require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     out = torch.zeros((len(items), len(f)), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache):
         out[sl] = G
     return out
 
 
-def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
+def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None):
     """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
@@ -349,8 +377,17 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None):
             if not len(sel):
                 continue
             g = s0 + sel
-            ir = block(it[g], (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
-                       K if fine[g[0]] else 0, u, tap, dz, dtb, span, lc, nloc, t0t[g])
+            rows = it[g]
+            depth = K if fine[g[0]] else 0
+            ir = None
+            if cache is not None:
+                key = (rows.tobytes(), 2, depth, dz, dtb, span, lc, nloc, dt, device, kernel)
+                ir = cache.get(key)
+            if ir is None:
+                ir = block(rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
+                           depth, u, tap, dz, dtb, span, lc, nloc, t0t[g])
+                if cache is not None and ir is not None:
+                    cache.put(key, ir)
             if ir is not None:
                 G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
         yield slice(s0, s0 + n), G * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]) / sinc2
@@ -449,7 +486,7 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0):
     return ir.view(n, nloc)
 
 
-def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5, record=None):
+def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5, record=None, cache=None):
     """Sum third-order BTM transfer functions with optional frequency weights [n, F] into a complex tensor [F].
 
     Each item contains (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight, fA0, fAn, fB0, fBn, fC0, fCn).
@@ -460,7 +497,7 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     total = torch.zeros(len(f), dtype=ct, device=device)
-    for sl, G in _btm3_items(items, f, span, device, dt, lcut, ppw):
+    for sl, G in _btm3_items(items, f, span, device, dt, lcut, ppw, cache=cache):
         values = G if factor is None else factor(sl) * G
         if record is not None:
             record(sl, values)
@@ -469,13 +506,12 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
     return total
 
 
-def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64):
+def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None):
     """(slice, G [n, F]) per group of items: their third-order BTM transfer functions (see btm3_weighted)."""
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
         return
     dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device)
-    N = len(u)
     it = np.asarray(items, float)
     H = it[:, 0] + it[:, 1] + it[:, 2] + it[:, 3]
     t0 = np.hypot(H, it[:, 5] - it[:, 4]) / C_SOUND
@@ -487,18 +523,33 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64):
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
     E = _phases(ft, tl)                                                              # [F, nloc] or None
     sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
-    C3 = -(NU_W ** 3 / (64 * math.pi ** 3)) * dz                # dz: step of z2
     cut = math.inf if lcut is None else float(lcut)
+    t0t = torch.tensor(t0, dtype=dt, device=device)
+    for start in range(0, len(it), group):
+        sl = slice(start, min(start + group, len(it)))
+        ir = None
+        if cache is not None:
+            key = (it[sl].tobytes(), 3, dz, dtb, span, cut, nloc, dt, device)
+            ir = cache.get(key)
+        if ir is None:
+            ir = _btm3_block(it[sl], u, tap, dz, dtb, span, cut, nloc, t0[sl])
+            if cache is not None:
+                cache.put(key, ir)
+        G = _transform(ir.to(ct), ft, tl, E) * torch.exp(-2j * math.pi * ft[None, :] * t0t[sl, None])
+        yield sl, G / sinc2
+
+
+def _btm3_block(it, u, tap, dz, dtb, span, cut, nloc, t0):
+    dt, device = u.dtype, u.device
+    N = len(u)
+    C3 = -(NU_W ** 3 / (64 * math.pi ** 3)) * dz
     rS, d0, d1, rR = it[:, :4].T
     nA, cA, wA = _beta_terms(it[:, 6], it[:, 7], rS, d0, it[:, 13], it[:, 14])
     nB, cB, _ = _beta_terms(it[:, 8], it[:, 9], d0, d1, it[:, 15], it[:, 16])
     nC, cC, wC = _beta_terms(it[:, 10], it[:, 11], d1, rR, it[:, 17], it[:, 18])
     beta = [torch.tensor(x, dtype=dt, device=device) for x in (nA, cA, nB, cB, nC, cC)]
-    t0t = torch.tensor(t0, dtype=dt, device=device)
-    IR = torch.zeros((group, nloc), dtype=dt, device=device)
+    IR = torch.zeros((len(it), nloc), dtype=dt, device=device)
     for i in range(len(it)):
-        if i % group == 0:
-            IR.zero_()
         rS, d0, d1, rR, zs, zr = (float(v) for v in it[i, :6])
         nA, cA, nB, cB, nC, cC = (x[i] for x in beta)
         slope = (zr - zs) / (rS + d0 + d1 + rR)
@@ -528,12 +579,8 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64):
             pos = (L / C_SOUND - t0[i]) / dtb
             i0 = torch.floor(pos)
             fr = (pos - i0).flatten()
-            idx = (i % group) * nloc + i0.long().clamp(0, nloc - 2).flatten()
+            idx = i * nloc + i0.long().clamp(0, nloc - 2).flatten()
             amp = amp.flatten()
             IR.view(-1).index_add_(0, idx, amp * (1 - fr))
             IR.view(-1).index_add_(0, idx + 1, amp * fr)
-        if i % group == group - 1 or i == len(it) - 1:
-            s0 = i - i % group
-            n = i - s0 + 1
-            G = _transform(IR[:n].to(ct), ft, tl, E) * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None])
-            yield slice(s0, s0 + n), G / sinc2
+    return IR

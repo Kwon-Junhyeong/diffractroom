@@ -592,7 +592,8 @@ class Model:
                           fA0, fAn, fB0, fBn, fC0, fCn], 1)
         return items, sinb, P_
 
-    def transfer(self, f, src, rec, paths, lmax=np.inf, dtype=None, chunk_elems=1.5e6, collect=None):
+    def transfer(self, f, src, rec, paths, lmax=np.inf, dtype=None, chunk_elems=1.5e6, collect=None,
+                 cache=None):
         """Return complex transfer functions [F] by path kind for two 3D grid positions (m).
 
         lmax limits path length. The BTM integration extends to lmax + btm_margin.
@@ -748,7 +749,7 @@ class Model:
                 if len(sub):
                     G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc,
                                    record=recorder(d2, mb, keep),
-                                   ppw=self.btm_ppw, kernel=self._accumulate)
+                                   ppw=self.btm_ppw, kernel=self._accumulate, cache=cache)
                     parts["d2"] += TC(G)
         d3 = [p for p in paths.get("d3", []) if p[0] in (1, 2)] if (self.order3 and self.btm) else []
         if d3 and np.any(np.hypot(np.array([sum(lg.length for lg in legs) for _, _, legs in d3])[:, None],
@@ -800,7 +801,7 @@ class Model:
                                               P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
             parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc, record=recorder(d3, m),
-                                        ppw=self.btm_ppw, kernel=self._accumulate).to(ct)
+                                        ppw=self.btm_ppw, kernel=self._accumulate, cache=cache).to(ct)
         d4 = paths.get("d4", []) if (self.order4 and self.btm) else []
         for group in (("PP",), ("PCC", "CPC", "CCP")):
             sel = [p for p in d4 if p[0] in group]
@@ -855,7 +856,7 @@ class Model:
                                 *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
                                                 P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
                 G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
-                               kernel=self._accumulate)
+                               kernel=self._accumulate, cache=cache)
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
                 Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
                 fac = lambda sl: Hrel[sl]
@@ -881,7 +882,7 @@ class Model:
                     return out_
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                                       record=recorder(sel, m), ppw=self.btm_ppw,
-                                                      kernel=self._accumulate).to(ct)
+                                                      kernel=self._accumulate, cache=cache).to(ct)
         for kind, sel, anchor in (("d3", [p for p in paths.get("d3", []) if p[0] == 3], 0),
                                   ("d4", [p for p in paths.get("d4", []) if p[0] in ("CT", "TC")], None)):
             if not (sel and self.triples and self.btm):
@@ -913,7 +914,8 @@ class Model:
                 def fac(sl, ph_=ph_, php_=php_, Lu=Lu, sb=sb, R0=R0, Rn=Rn, dl=dl, corr=corr):
                     return T(corr[sl])[:, None] * utd_t(ph_, php_, Lu, sb, sl, R0, Rn, dl)
             parts[kind] = parts[kind] + btm3_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                                      record=recorder(sel, m), ppw=self.btm_ppw).to(ct)
+                                                      record=recorder(sel, m), ppw=self.btm_ppw,
+                                                      cache=cache).to(ct)
         out = {}
         for key, v in parts.items():
             v = to_np(v)
