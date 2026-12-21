@@ -8,6 +8,8 @@ authors:
     affiliation: "Chung-Ang University"
     orcid: "https://orcid.org/0009-0007-2780-2440"
 version: 0.4.0
+date-released: 2026-12-21
+doi: "10.5281/zenodo.25467438"
 license: MIT
 repository-code: "https://github.com/Kwon-Junhyeong/diffractroom"
 keywords:

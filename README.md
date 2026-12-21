@@ -5,17 +5,17 @@ Multichannel room impulse responses and edge diffraction on 2D floor plans.
 <picture>
   <source media="(prefers-reduced-motion: no-preference)" srcset="./docs/fig/doorway.gif">
   <source media="(prefers-reduced-motion: reduce)" srcset="./docs/fig/doorway.png">
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot_dark.png">
-  <img alt="Image Source Method (ISM) on the left and diffractroom on the right. The pulse reaches the right microphone." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.4.0/docs/fig/wave_snapshot_dark.png">
+  <img alt="Image Source Method (ISM) on the left and diffractroom on the right. The pulse reaches the right microphone." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.4.0/docs/fig/wave_snapshot.png">
 </picture>
 
 In diffractroom, the pulse bends around the door frames and reaches the microphone on the right.
 
 [PyPI](https://pypi.org/project/diffractroom/) |
-[Examples](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md) |
-[Method](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md) |
-[Validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md) |
-[Benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md) |
+[Examples](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/examples/README.md) |
+[Method](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/docs/method.md) |
+[Validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/docs/validation.md) |
+[Benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/benchmark/README.md) |
 [Software DOI](https://doi.org/10.5281/zenodo.25261334)
 
 ## Quick start
@@ -117,16 +117,16 @@ It reuses impulse responses within a distance tolerance and cross-fades between 
 With `background=True`, playback uses the previous responses until the new ones are ready.
 A source is silent until its first responses arrive. Use a context manager or call `close()` to stop the worker.
 
-<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/moving_array.png" width="540" alt="An array moves past a doorway. In the acoustic shadow, estimated arrival directions point toward the door.">
+<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.4.0/docs/fig/moving_array.png" width="540" alt="An array moves past a doorway. In the acoustic shadow, estimated arrival directions point toward the door.">
 
-In [moving_array.py](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/moving_array.py), the array moves past a doorway.
+In [moving_array.py](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/examples/moving_array.py), the array moves past a doorway.
 The orange lines show directions estimated from the microphone signals with SRP-PHAT.
 Dashed lines point to the source. Shading marks positions without a direct path.
 
-- [Isaac Sim](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/isaac_door.py) builds a room from USD collision geometry and renders one block per physics step.
+- [Isaac Sim](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/examples/isaac_door.py) builds a room from USD collision geometry and renders one block per physics step.
   Use `z_range` to exclude low objects that would otherwise become full-height walls.
-- [ROS 2](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/isaac_ros2.py) publishes microphone blocks as `Float32MultiArray` messages.
-- [Source localization](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/ssl_data.py) generates training signals with source direction,
+- [ROS 2](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/examples/isaac_ros2.py) publishes microphone blocks as `Float32MultiArray` messages.
+- [Source localization](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/examples/ssl_data.py) generates training signals with source direction,
   first-arrival direction and visibility labels.
 
 ## Model and limits
@@ -142,9 +142,9 @@ The search covers selected chains of three or four corners. If `first_arrival` r
 the shortest path is missing from the response. For three nearby corners, `close_triples=True` adds a
 third-order edge integral.
 
-The [floor-plan benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md) covers 200 to 1500 Hz on axis-aligned grids.
+The [floor-plan benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/benchmark/README.md) covers 200 to 1500 Hz on axis-aligned grids.
 The model assumes flat floors and ceilings, full-height openings and one frequency-independent impedance.
-It omits furniture and duct resonances in narrow gaps. See [validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md)
+It omits furniture and duct resonances in narrow gaps. See [validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/docs/validation.md)
 for comparisons with simulations and measurements.
 
 ## Installation options
@@ -175,7 +175,7 @@ the requested precision, PyTorch evaluates the integral. The kernel choice leave
 ## Citation and license
 
 Cite the version you used from the [software archive](https://doi.org/10.5281/zenodo.25261334)
-or [CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CITATION.cff). The [FDTD benchmark data](https://doi.org/10.5281/zenodo.25121120)
+or [CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/CITATION.cff). The [FDTD benchmark data](https://doi.org/10.5281/zenodo.25121120)
 have a separate DOI.
 
-[MIT license](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/LICENSE)
+[MIT license](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.4.0/LICENSE)

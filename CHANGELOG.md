@@ -6,7 +6,7 @@ third digit does not.
 
 ## Unreleased
 
-## 0.4.0 - unreleased
+## 0.4.0 - 2026-12-21
 
 ### Added
 
