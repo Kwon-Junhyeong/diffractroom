@@ -1,14 +1,23 @@
 # Validation
 
-We compared the engine with 3D finite-difference time-domain (FDTD) simulations and responses measured through
-three doors in two buildings. The [floor-plan benchmark](../benchmark/README.md) is available on
-[Zenodo](https://doi.org/10.5281/zenodo.25121120).
+We compared diffractroom with 3D finite-difference time-domain (FDTD) simulations and
+responses measured through three doors in two buildings.
+
+| Comparison | Results |
+| --- | --- |
+| Sound level and arrival direction on random floor plans | [Fast preset](#simulated-responses) and [errors by split and wall condition](../benchmark/README.md#fast-preset-in-040) |
+| Sound through doors in two buildings | [Measured level and azimuth errors](#measurements) |
+| Effect of diffraction order and path length | [Single features](#scenes-with-one-feature) and [random floor plans](#random-floor-plans) |
+| CPU and GPU performance | [Speed](#speed) |
+
+To evaluate a model on the random plans, download the [benchmark data](https://doi.org/10.5281/zenodo.25121120)
+and follow the [evaluation instructions](../benchmark/README.md#evaluation).
+The [timing script](../examples/README.md#timing) generates its own scenes.
 
 ## Fast preset
 
 This section reports results for version 0.4.0.
 The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0.
-See [Speed](#speed) for kernel timings.
 
 ### Simulated responses
 
@@ -568,7 +577,7 @@ the 12 arrays. The last column uses the ratio of the two times on each array.
 
 For each microphone we divided the largest absolute difference in the complex transfer function by the largest
 magnitude of the PyTorch result. The maximum over the arrays and repeats was below 2 × 10⁻¹⁵ on the CPU and
-4 × 10⁻⁶ on the GPU. Timings exclude path search and compilation. See the [timing example](../examples/README.md).
+4 × 10⁻⁶ on the GPU. Timings exclude path search and compilation. See the [timing example](../examples/README.md#timing).
 
 ### Presets in 0.1.0
 
