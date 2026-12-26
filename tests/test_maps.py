@@ -931,6 +931,27 @@ def test_conservative_outlines_auto_yaw_at_distant_door(width, cells):
         assert room.route_clearance(path)[0] == pytest.approx(0. if width else .4)
 
 
+@pytest.mark.parametrize("half_width, cells, clearance", [(.4, 64, .4), (.39999, 72, .2)])
+def test_conservative_auto_yaw_with_subdivided_walls(half_width, cells, clearance):
+    angle = .47
+    anchor = np.array([500000., 9000000.])
+    rotation = np.array([[np.cos(angle), np.sin(angle)], [-np.sin(angle), np.cos(angle)]])
+    walls = []
+    for y in (0., 100.):
+        for left, right in ((-2., -half_width), (half_width, 2.)):
+            x = np.linspace(left, right, 33)
+            xy = np.array([(u, y - .2) for u in x] + [(u, y + .2) for u in x[::-1]]) @ rotation + anchor
+            edges = np.column_stack((xy, np.roll(xy, -1, axis=0)))
+            edges[::2] = edges[::2, [2, 3, 0, 1]]
+            walls.append(np.vstack((edges[1::2], edges[::2])))
+    path = np.array([[0., 99.5], [0., 100.5]]) @ rotation + anchor
+    for yaw in (angle, "auto"):
+        room = Room.from_wall_outlines(walls, cell=.2, margin=1., fill_outside=False, origin=anchor, yaw=yaw,
+                                       conservative=True, backend="numpy", double_diffraction="utd")
+        assert room.geometry.occ[1:-1, 1:-1].sum() == cells
+        assert room.route_clearance(path)[0] == pytest.approx(clearance)
+
+
 def test_conservative_outlines_exclude_edge_and_vertex_contact():
     xy = np.array([[0., 0.], [.6, .6], [0., .6]])
     triangle = np.column_stack((xy, np.roll(xy, -1, axis=0)))
@@ -944,6 +965,23 @@ def test_conservative_outlines_exclude_edge_and_vertex_contact():
     assert room.geometry.occ[1:-1, 1:-1].sum() == 1
     with pytest.raises(ValueError, match="conservative"):
         Room.from_wall_outlines([triangle], conservative="False", **opts)
+
+
+def test_conservative_doorway_with_rounded_wall_heights():
+    left = np.array([[.17, .23], [.47, .23], [.47, .63], [.17, .63]])
+    right = np.array([[1.25, .23], [1.63, .23], [1.63, .63], [1.25, .63]])
+
+    def doorway():
+        edges = [np.column_stack((p, np.roll(p, -1, axis=0))) for p in (left, right)]
+        return Room.from_wall_outlines([np.vstack(edges)], cell=.1, margin=.2, fill_outside=False,
+                                       conservative=True, backend="numpy", double_diffraction="utd")
+
+    original = doorway()
+    right[1, 1] += np.spacing(1.)
+    rounded = doorway()
+    np.testing.assert_array_equal(rounded.geometry.occ, original.geometry.occ)
+    assert rounded.line_of_sight([.8, .1], [.8, .7])
+    assert not rounded.line_of_sight([.3, .1], [.3, .7])
 
 
 def test_conservative_outlines_crossing_loops():

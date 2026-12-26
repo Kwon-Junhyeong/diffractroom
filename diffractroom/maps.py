@@ -936,6 +936,31 @@ def _grid_centres(seg, cell, ext, origin_scale):
     return lo, xc, yc, eps
 
 
+def _split_wall_angle(xy, uncertainty, noise):
+    """Estimate a common direction from segments consistent with one pair of axes."""
+    dx, dy = (xy[1::2] - xy[::2]).T
+    horizontal = np.abs(dx) >= np.abs(dy)
+    along = np.where(horizontal, dx, dy)
+    across = np.sign(along) * np.where(horizontal, dy, -dx)
+    along = np.abs(along)
+    use = (along > 0.) & (np.abs(across) <= noise + uncertainty * along)
+    if not use.any():
+        return 0.
+    # Orient pieces consistently so the shared vertices cancel in the sum.
+    # Keep genuinely different wall directions separate.
+    slope = across[use].sum() / along[use].sum()
+    if abs(slope) > uncertainty or np.any(np.abs(across[use] - slope * along[use]) > noise):
+        return 0.
+    seen = set()
+    for i in np.flatnonzero(use):
+        for x, y in xy[2 * i:2 * i + 2]:
+            key = horizontal[i], x, y
+            if key in seen:
+                return math.atan(slope)
+            seen.add(key)
+    return 0.  # No shared endpoint along the same axis.
+
+
 def _grid_angle_offset(xy, cell, origin_scale):
     """Refine an inferred grid angle within the uncertainty of the wall coordinates."""
     cell = _size("cell", cell)
@@ -948,10 +973,20 @@ def _grid_angle_offset(xy, cell, origin_scale):
     length = delta[parallel].max(initial=0.)
     if not length:
         return 0.
-    bound = min(2 * eps * origin_scale / length, ON_WALL / radius)
+    noise = 2 * eps * origin_scale
+    bound = min(noise / length, ON_WALL / radius)
     tol = 8 * eps * max(origin_scale, radius)
     if bound * radius <= tol:
         return 0.
+
+    # Subdivision can make a single edge too short to determine yaw. Refit
+    # the direction before applying the bounded correction to grid lines.
+    base = 0.
+    if noise / length > bound:
+        base = _split_wall_angle(xy, noise / length, noise)
+        if base:
+            c, s = math.cos(base), math.sin(base)
+            xy = xy @ [[c, -s], [s, c]]
 
     # For a small change of yaw, dx = y dtheta and dy = -x dtheta. Use one
     # correction for the whole plan to preserve the separation of close faces.
@@ -960,12 +995,12 @@ def _grid_angle_offset(xy, cell, origin_scale):
     reach = np.abs(derivative) * bound
     near = (reach > tol) & (np.abs(gap) <= reach)
     if not near.any():
-        return 0.
+        return base
     # The weighted median minimizes the sum of absolute distances to grid lines.
     offsets = gap[near] / derivative[near]
     order = np.argsort(offsets)
     weights = np.cumsum(np.abs(derivative[near][order]))
-    return float(offsets[order[np.searchsorted(weights, .5 * weights[-1])]])
+    return base + float(offsets[order[np.searchsorted(weights, .5 * weights[-1])]])
 
 
 def _odd_spans(lines, active, low, high, tol):
@@ -1024,7 +1059,8 @@ def _cover_outline(occ, edges, lo, cell, origin_scale):
     filled = False
     for low, high in zip(levels, levels[1:]):
         active.symmetric_difference_update(events[low])
-        if not active:
+        # Roundoff can split one horizontal boundary into several vertex heights.
+        if not active or high - low <= tol:
             continue
         first, stop = math.floor(low), math.ceil(high)
         if not any(lines[i][2] for i in active):
