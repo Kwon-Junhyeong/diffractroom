@@ -1713,9 +1713,16 @@ def test_play_measured_responses(layout, align):
         player.set_array(p)
         player.preload()
         first = player.step(37)
+        assert not player.response("a")["interpolated"]
+        np.testing.assert_array_equal(player.response("a")["recording_indices"], [0, 1])
         player.set_array(target)
         second = player.step(41)
+        assert player.response("a")["interpolated"]
+        np.testing.assert_array_equal(player.response("a")["recording_indices"], [-1, 0])
+        np.testing.assert_array_equal(player.response("a", previous=True)["recording_indices"], [0, 1])
+        player.response("a")["recording_indices"][0] = 10
         third = player.step(132)
+        np.testing.assert_array_equal(player.response("a")["recording_indices"], [-1, 0])
         assert player.computed == 0
         assert player.response("a")["position_error"] == 0
     y = np.array([np.convolve(signal, impulse) for impulse in h])
@@ -1726,6 +1733,23 @@ def test_play_measured_responses(layout, align):
     fade = (np.arange(41) + .5) / 41
     expected[:, 37:78] = y[:, 37:78] * (1 - fade) + z[:, 37:78] * fade
     np.testing.assert_allclose(np.hstack((first, second, third)), expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("method", ["linear", "cubic", "quintic", "lanczos"])
+def test_recording_indices_use_input_order(method):
+    p = np.array([[x, y, 1.] for x in range(8) for y in range(8)])
+    np.random.default_rng(22).shuffle(p)
+    h = np.eye(len(p))
+    grid = ResponseGrid(p, h)
+    queries = np.vstack([p[9], [3.5, 2., 1.], p[13], [.25, 4.2, 1.], p[0]])
+    queries = np.tile(queries, (20, 1))
+    for sample in (grid.sample, lambda q, **kw: grid.sample_aligned(q, [-.2, 1., 1.], FS, **kw)):
+        responses, indices = sample(queries, method=method, return_indices=True)
+        np.testing.assert_array_equal(indices, np.tile([9, -1, 13, -1, 0], 20))
+        exact = indices >= 0
+        np.testing.assert_array_equal(responses[exact], h[indices[exact]])
+        assert sample(queries[2], method=method, return_indices=True)[1] == 13
+        assert sample(queries[:0], method=method, return_indices=True)[1].shape == (0,)
 
 
 def test_measured_sources_have_separate_caches_and_retry_failed_blocks():

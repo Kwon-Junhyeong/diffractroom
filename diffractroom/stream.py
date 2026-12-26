@@ -15,8 +15,8 @@ from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _che
 from .floorplan import _whole
 from .room import MicArray, _batch_size, _measurement, _positive
 
-_Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token",
-                       defaults=(None, False, None, None))
+_Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token recording_indices",
+                       defaults=(None, False, None, None, None))
 _Active = namedtuple("_Active", "response requested applied")
 
 
@@ -432,9 +432,10 @@ class Auralizer:
             self.room._check(pos, "source")
         if align:
             sample = partial(grid.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
-                             sound_speed=sound_speed, time_offset=time_offset, half_width=half_width)
+                             sound_speed=sound_speed, time_offset=time_offset, half_width=half_width,
+                             return_indices=True)
         else:
-            sample = partial(grid.sample, method=method, room=self.room)
+            sample = partial(grid.sample, method=method, room=self.room, return_indices=True)
         sample(np.empty((0, 3)))
         self._add(name, pos, signal, loop, sample)
 
@@ -1091,6 +1092,8 @@ class Auralizer:
             Source and microphone positions in metres (source, microphones), the sample indices of the
             request and first block of use (requested, applied), and paths (PreparedPaths with track_paths,
             otherwise None). For an interpolated response, interpolated is True and paths is None.
+            For measured sources, recording_indices gives the original row at each microphone
+            or -1 for a blend. If any microphone uses a blend, interpolated is True.
             position_error is the largest Euclidean distance in metres between a source or microphone
             and its requested position in that block. Both sides of a fade use the same target.
             Returns None before the first response or when the requested side of a fade is absent.
@@ -1107,9 +1110,11 @@ class Auralizer:
         r = active.response
         pos, mics = s["target"]
         error = max(np.linalg.norm(pos - r.source), np.linalg.norm(mics - r.microphones, axis=1).max())
-        return dict(source=r.source.copy(), microphones=r.microphones.copy(), position_error=float(error),
-                    requested=active.requested,
-                    applied=active.applied, paths=r.paths, interpolated=r.interpolated)
+        result = dict(source=r.source.copy(), microphones=r.microphones.copy(), position_error=float(error),
+                      requested=active.requested, applied=active.applied, paths=r.paths, interpolated=r.interpolated)
+        if r.recording_indices is not None:
+            result["recording_indices"] = r.recording_indices.copy()
+        return result
 
     def labels(self, *, applied=False):
         """Geometric first arrivals at the array centre.
@@ -1472,8 +1477,9 @@ class Auralizer:
         if response is None:
             if self.room is not None:
                 self._check_pose(s["pos"])
-            h = sample(self._mics.astype(self._mic_dtype, copy=False))
-            response = _Response(h, s["pos"], self._mics, None, interpolated=True, token=key)
+            h, indices = sample(self._mics.astype(self._mic_dtype, copy=False))
+            response = _Response(h, s["pos"], self._mics, None, interpolated=bool(np.any(indices < 0)),
+                                 token=key, recording_indices=indices)
         return _Active(response, self._sample, self._sample)
 
     def _store_recordings(self, recordings):

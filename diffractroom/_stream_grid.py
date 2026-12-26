@@ -227,7 +227,7 @@ class ResponseGrid:
         self._axes = axes
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
-    def sample(self, positions, *, method="linear", room=None):
+    def sample(self, positions, *, method="linear", room=None, return_indices=False):
         """Return an impulse response at each requested position.
 
         Parameters
@@ -241,18 +241,23 @@ class ResponseGrid:
         room : Room, optional
             Require a clear path between each requested position and every
             contributing microphone.
+        return_indices : bool, optional
+            Also report which responses came from single recordings.
 
         Returns
         -------
         ndarray of shape (L,) or (M, L)
             Interpolated samples, in the order requested.
+        int or ndarray of shape (M,), optional
+            With return_indices=True, the original row for each recording
+            or -1 for each mixture of recordings.
         """
         if room is not None and not isinstance(room, Room):
             raise TypeError("room must be a Room")
-        return self._sample(positions, method, room=room)
+        return self._sample(positions, method, room=room, return_indices=return_indices)
 
     def sample_aligned(self, positions, source, fs, *, method="linear", sound_speed=None,
-                       time_offset=0., half_width=.002, room=None):
+                       time_offset=0., half_width=.002, room=None, return_indices=False):
         """Align the first arrivals before mixing neighbouring impulse responses.
 
         The recordings must share a time reference. Reflections inside the
@@ -282,12 +287,17 @@ class ResponseGrid:
             walls. Points unreachable from the source use ordinary interpolation
             and cannot be mixed with reachable points. Each query needs a
             clear path to every microphone used in the interpolation.
+        return_indices : bool, optional
+            Also report which responses came from single recordings.
 
         Returns
         -------
         ndarray of shape (L,) or (M, L)
             Interpolated responses. Samples outside the original and target
             windows match ordinary interpolation.
+        int or ndarray of shape (M,), optional
+            With return_indices=True, the original row for each recording
+            or -1 for each mixture of recordings.
         """
         source = _measurement(source, "source")
         if source.shape != (3,) or source.dtype.kind not in "fiu" or not np.isfinite(source).all():
@@ -304,9 +314,9 @@ class ResponseGrid:
         scale = fs / _positive("sound_speed", sound_speed)
         radius = fs * _positive("half_width", half_width)
         travel = _travel_samples(source.astype(float), scale, room)
-        return self._sample(positions, method, (travel, fs * time_offset, radius), room)
+        return self._sample(positions, method, (travel, fs * time_offset, radius), room, return_indices)
 
-    def _sample(self, positions, method, alignment=None, room=None):
+    def _sample(self, positions, method, alignment=None, room=None, return_indices=False):
         _check_method(method, measured=True)
         if self._scattered is not None and method != "linear":
             raise ValueError("scattered positions support only linear interpolation")
@@ -315,8 +325,11 @@ class ResponseGrid:
         if (points.ndim != 2 or points.shape[1] != 3
                 or p.dtype.kind not in "fiu" or not np.isfinite(p).all()):
             raise ValueError("positions must contain finite (x, y, z) coordinates")
+        if return_indices:
+            indices = np.full(len(points), -1, dtype=np.intp)
         if not len(points):
-            return np.empty((0, self._h.shape[-1]))
+            out = np.empty((0, self._h.shape[-1]))
+            return (out, indices) if return_indices else out
         precision = self._precision
         if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
             precision = p.dtype
@@ -361,11 +374,20 @@ class ResponseGrid:
                                 room._check(coordinates[invalid[0]], "microphone")
                     if not np.all(room.line_of_sight(a, b)):
                         raise ValueError("cannot interpolate through a wall. Use separate grids")
+            if return_indices:
+                if rows.shape[1] == 1:
+                    indices[sl] = rows[:, 0]
+                else:
+                    single = np.flatnonzero(np.count_nonzero(weights, axis=1) == 1)
+                    if len(single):
+                        indices[sl][single] = rows[single, weights[single].argmax(axis=1)]
             _mix_rows(self._h, rows, weights, out[sl])
             if alignment is not None and rows.shape[1] > 1:
                 self._align(out[sl], rows, weights, travel, times[sl], centres[sl], radius)
         if not _finite_rows(out).all():
             raise FloatingPointError("interpolation produced nonfinite samples")
+        if return_indices:
+            return (out[0], int(indices[0])) if p.ndim == 1 else (out, indices)
         return out[0] if p.ndim == 1 else out
 
     def _neighbours(self, points, method):
