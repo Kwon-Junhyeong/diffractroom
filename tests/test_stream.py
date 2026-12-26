@@ -1932,6 +1932,50 @@ def test_measured_array_rejects_invalid_parameters(value):
             grid.sample_aligned(centre, [0., 0., 1.], FS, **{option: value})
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+@pytest.mark.parametrize("parameter", ["centre", "height", "side"])
+def test_square_measurements_preserve_parameter_precision(parameter, layout):
+    centre = np.array([1.2, 2.3])
+    exact = dict(centre=centre, height=1.4, side=.2)
+    rounded = dict(exact)
+    rounded[parameter] = np.float32(rounded[parameter])
+    a, b = MicArray.square(**exact), MicArray.square(**rounded)
+    h = np.eye(4, 80, k=45)
+    for recording, target in [(a, b), (b, a)]:
+        grid = ResponseGrid(recording, h, layout=layout, max_distance=.05)
+        for sample in (grid.sample, lambda q: grid.sample_aligned(q, [.2, .2, 1.], FS)):
+            np.testing.assert_array_equal(sample(target), h)
+        with Auralizer(fs=FS, duration=.01) as player:
+            player.add_measured_source("a", [.2, .2, 1.], np.eye(1, 80)[0], grid)
+            player.set_array(target)
+            player.preload()
+            np.testing.assert_allclose(player.step(80), h, atol=1e-13)
+            np.testing.assert_array_equal(player.response("a")["recording_indices"], np.arange(4))
+    moved = MicArray.square(**rounded)
+    moved.positions[0, 0] += 1e-5
+    with pytest.raises(ValueError):
+        ResponseGrid(a, h, layout=layout, max_distance=.05).sample(moved)
+
+
+@pytest.mark.parametrize("parameter", ["centre", "height", "radius", "start_deg"])
+def test_circle_measurements_preserve_parameter_precision(parameter):
+    exact = dict(centre=np.array([1.2, 2.3]), height=1.4, radius=.1, start_deg=17.3, n=16)
+    rounded = dict(exact)
+    rounded[parameter] = np.float32(rounded[parameter])
+    a, b = MicArray.circle(**exact), MicArray.circle(**rounded)
+    h = np.eye(16, 80)
+    for recording, target in [(a, b), (b, a)]:
+        grid = ResponseGrid(recording, h, layout="scattered", max_distance=.01)
+        np.testing.assert_array_equal(grid.sample(target), h)
+
+
+def test_array_precision_does_not_hide_motion_on_other_axes():
+    a = MicArray.square([1.2, 2.3], height=1.4, side=.2)
+    b = MicArray.square([1.2 + 1e-9, 2.3], height=np.float32(1.4), side=.2)
+    with pytest.raises(ValueError):
+        ResponseGrid(a, np.eye(4), max_distance=.05).sample(b)
+
+
 def test_measured_source_configuration():
     p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
     grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")

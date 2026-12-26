@@ -348,18 +348,19 @@ class Auralizer:
             If the positions are not an (M, 3) array of finite numbers or a single (x, y, z), or if the number of
             microphones changes.
         """
-        raw, dtype = _mic_input(positions)
+        raw, dtype, error = _mic_input(positions)
         p = np.atleast_2d(np.asarray(raw, float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p) or not np.all(np.isfinite(p)):
             raise ValueError("microphone positions must be an [M, 3] array of finite numbers")
         if self._mics is not None and p.shape != self._mics.shape:
             raise ValueError("the number of microphones cannot change")
         self._mics = p.copy()
-        self._mic_dtype = dtype if dtype.kind == "f" and dtype.itemsize < 8 else self._mics.dtype
+        dtype = dtype if dtype.kind == "f" and dtype.itemsize < 8 else self._mics.dtype
+        self._mic_precision = dtype, error
         self._sample_positions = self._mics
-        if self._mic_dtype.itemsize < 8:
+        if error is not None or dtype.itemsize < 8:
             self._sample_positions = MicArray(self._mics)
-            self._sample_positions._set_precision(self._mic_dtype)
+            self._sample_positions._set_precision(dtype, error)
 
     def add_source(self, name, position, signal, loop=True):
         """Add a source playing a signal.
@@ -1483,7 +1484,7 @@ class Auralizer:
     def _recording(self, s):
         sample, token = s["measured"]
         active = s["active"]
-        key = token, self._mic_dtype, self._mics.tobytes()
+        key = token, self._mic_precision, self._mics.tobytes()
         if active is not None and active.response.token == key:
             return active
         with self._cache_lock:

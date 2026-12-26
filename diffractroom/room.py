@@ -61,15 +61,25 @@ def _array_scalar(value, name):
     return float(a)
 
 
+def _half_step(value):
+    a = np.asarray(value)
+    if a.dtype.kind == "f" and a.itemsize < 8:
+        info = np.finfo(a.dtype)
+        exponent = math.frexp(max(float(info.tiny), abs(float(a))))[1]
+        return math.ldexp(.5, exponent - info.nmant - 1)
+    return 0.
+
+
 def _array_centre(centre, height):
     raw = _measurement(centre, "centre")
     c = np.asarray(raw, float)
     if c.shape not in ((2,), (3,)):
         raise ValueError("centre must be (x, y) or (x, y, z)")
-    z = c[2] if len(c) == 3 else height
+    z = raw[2] if len(c) == 3 else height
     if z is None:
         raise ValueError("give the height as centre[2] or height=")
-    return c[0], c[1], _array_scalar(z, "height"), raw.dtype
+    error = np.array([_half_step(raw[0]), _half_step(raw[1]), _half_step(z)])
+    return c[0], c[1], _array_scalar(z, "height"), error
 
 
 class MicArray:
@@ -101,10 +111,11 @@ class MicArray:
         self.positions = p
         self._set_precision(raw.dtype)
 
-    def _set_precision(self, dtype):
-        if dtype.kind == "f" and dtype.itemsize < 8:
-            # Preserve the precision of a measured centre without rounding the array offsets.
-            self._original = dtype, self.positions.tobytes()
+    def _set_precision(self, dtype, error=None):
+        if error is not None and not any(error):
+            error = None
+        if error is not None or (dtype.kind == "f" and dtype.itemsize < 8):
+            self._original = self.positions.tobytes(), dtype, None if error is None else tuple(error)
 
     @classmethod
     def square(cls, centre, side=0.0667, height=None):
@@ -129,10 +140,11 @@ class MicArray:
         ValueError
             If the centre has the wrong shape, the height is missing or any coordinate is nonfinite.
         """
-        x, y, z, dtype = _array_centre(centre, height)
+        x, y, z, error = _array_centre(centre, height)
         h = _array_scalar(side, "side") / 2
+        error[:2] += _half_step(side) / 2
         array = cls([(x + dx, y + dy, z) for dx, dy in ((-h, -h), (h, -h), (-h, h), (h, h))])
-        array._set_precision(dtype)
+        array._set_precision(array.positions.dtype, error)
         return array
 
     @classmethod
@@ -163,14 +175,16 @@ class MicArray:
             If n is not a positive integer, the centre has the wrong shape, the height
             is missing or any coordinate is nonfinite.
         """
-        x, y, z, dtype = _array_centre(centre, height)
+        x, y, z, error = _array_centre(centre, height)
         if not _whole(n) or n < 1:
             raise ValueError("n must be a positive integer")
         n = int(n)
+        dr = _half_step(radius)
         radius = _array_scalar(radius, "radius")
         a = np.radians(_array_scalar(start_deg, "start_deg")) + 2 * np.pi * np.arange(n) / n
+        error[:2] += dr + abs(radius) * np.radians(_half_step(start_deg))
         array = cls(np.stack([x + radius * np.cos(a), y + radius * np.sin(a), np.full(n, z)], 1))
-        array._set_precision(dtype)
+        array._set_precision(array.positions.dtype, error)
         return array
 
     @property
@@ -191,11 +205,11 @@ def _mic_input(positions):
     if isinstance(positions, MicArray):
         raw = _measurement(positions.positions, "microphone positions")
         original = getattr(positions, "_original", None)
-        if original is not None and raw.dtype == float and raw.tobytes() == original[1]:
-            return raw, original[0]
+        if original is not None and raw.dtype == float and raw.tobytes() == original[0]:
+            return raw, original[1], original[2]
     else:
         raw = _measurement(positions, "microphone positions")
-    return raw, raw.dtype
+    return raw, raw.dtype, None
 
 
 def _batch_size(value):
