@@ -1566,6 +1566,61 @@ def test_response_grid_coordinate_precision(stored, requested):
         grid.sample([.35, .2, 1.40001])
 
 
+@pytest.mark.parametrize("dimension", [1, 2, 3])
+@pytest.mark.parametrize("dtype", [float, np.float32])
+def test_scattered_responses(dimension, dtype):
+    rng = np.random.default_rng(968)
+    basis = np.linalg.qr(rng.normal(size=(3, 3)))[0][:dimension]
+    p = (rng.normal(size=(18, dimension)) @ basis + [1., 2., 1.]).astype(dtype)
+    h = np.column_stack((p, p @ [2., -1., 3.], np.ones(len(p))))
+    grid = ResponseGrid(p, h, layout="scattered")
+    q = (p[1:5] + p[5:9]) / 2
+    np.testing.assert_array_equal(grid.sample(p.astype(float)), h)
+    np.testing.assert_allclose(grid.sample(q), (h[1:5] + h[5:9]) / 2, atol=2e-6)
+    np.testing.assert_array_equal(grid.sample(np.vstack([p[3], q, p[-1]]))[[0, -1]], h[[3, -1]])
+    with pytest.raises(ValueError, match="within|line or plane"):
+        grid.sample(q[0] + 20.)
+    with pytest.raises(ValueError, match="linear"):
+        grid.sample(p[0], method="cubic")
+
+
+def test_scattered_boundaries_and_missing_positions():
+    p = np.array([[0., 0., 1.], [0., 2., 1.], [3., 0., 1.]])
+    h = np.eye(3)
+    grid = ResponseGrid(p, h, layout="scattered", max_distance=1.)
+    np.testing.assert_allclose(grid.sample([0., 1., 1.]), [.5, .5, 0.])
+    np.testing.assert_array_equal(grid.sample(p), h)
+    with pytest.raises(ValueError, match="max_distance"):
+        grid.sample([1., .5, 1.])
+    with pytest.raises(ValueError, match="convex hull"):
+        grid.sample([2., 1., 1.])
+    with pytest.raises(ValueError, match="line or plane"):
+        grid.sample([0., 1., 1.001])
+    with pytest.raises(ValueError, match="distinct"):
+        ResponseGrid(p[[0, 1, 1]], h, layout="scattered")
+    with pytest.raises(ValueError, match="layout"):
+        ResponseGrid(p, h, layout="unknown")
+    with pytest.raises(ValueError, match="max_distance"):
+        ResponseGrid(p[:2], h[:2], max_distance=.8).sample([0., 1., 1.])
+
+
+def test_scattered_alignment_and_wall():
+    p = np.array([[.45, .55, 1.], [.85, .55, 1.], [.45, .85, 1.]])
+    source = [.25, .55, 1.]
+    h = np.zeros((3, 96))
+    h[0, 10] = h[1, 30] = 1.
+    grid = ResponseGrid(p, h, layout="scattered")
+    q = [.75, .55, 1.]
+    result = grid.sample_aligned(q, source, 17000, sound_speed=340.)
+    np.testing.assert_allclose(result, np.eye(1, 96, k=25)[0], atol=1e-14)
+    occ = np.zeros((12, 12), np.uint8)
+    occ[:7, 6] = 1
+    room = Room(occ, cell=.1, backend="numpy", double_diffraction="utd", use_numba=False)
+    with pytest.raises(ValueError, match="through a wall"):
+        grid.sample_aligned(q, source, 17000, room=room)
+    np.testing.assert_array_equal(grid.sample_aligned(p, source, 17000, room=room), h)
+
+
 def test_response_grid_aligned_impulse_and_late_reflection():
     p = [[1., 0., 0.], [1.04, 0., 0.]]
     h = np.zeros((2, 128))

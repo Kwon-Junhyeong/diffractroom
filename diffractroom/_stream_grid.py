@@ -1,4 +1,4 @@
-"""Sampling and interpolation of early impulse responses on rectilinear grids."""
+"""Interpolation of impulse responses at regular and scattered positions."""
 import threading
 from collections import namedtuple
 from itertools import product
@@ -61,18 +61,100 @@ def _snap_samples(axis, query, precision):
     query[match] = axis[i[match]]
 
 
+class _Scattered:
+    """Linear interpolation in the line, plane or volume spanned by the microphones."""
+
+    def __init__(self, positions, precision):
+        from scipy.spatial import Delaunay, QhullError, cKDTree
+
+        order = np.lexsort(positions.T[::-1])
+        p = positions[order]
+        if np.any(np.all(p[1:] == p[:-1], axis=1)):
+            raise ValueError("scattered positions must be distinct")
+        self.tree = cKDTree(positions)
+        self.origin = p[0]
+        delta = p - self.origin
+        self.scale = np.max(np.abs(delta)) or 1.
+        scaled = delta / self.scale
+        _, _, basis = np.linalg.svd(scaled, full_matrices=False)
+        self.tol = 64 * np.finfo(float).eps
+        if precision is not None:
+            self.tol = max(self.tol, 2 * np.finfo(precision).eps)
+        axes = np.max(np.abs(scaled @ basis.T), axis=0) > self.tol
+        self.basis = basis[axes].T
+        coords = scaled @ self.basis
+        self.order = order
+        if coords.shape[1] == 1:
+            rank = np.argsort(coords[:, 0])
+            self.order = order[rank]
+            self.line = coords[rank, 0]
+            if np.any(np.diff(self.line) <= 0):
+                raise ValueError("scattered positions coincide along the measurement line")
+        elif coords.shape[1] > 1:
+            try:
+                self.mesh = Delaunay(coords)
+            except QhullError:
+                raise ValueError("cannot triangulate the scattered positions") from None
+            if self.mesh.coplanar.size:
+                raise ValueError("some scattered positions are too close to distinguish")
+
+    def neighbours(self, points, precision):
+        distance, closest = self.tree.query(points)
+        snapped = distance == 0.
+        if precision is not None:
+            recorded = self.tree.data[closest]
+            match = np.all(recorded.astype(precision) == points.astype(precision), axis=1)
+            snapped |= match & (distance <= 2 * np.finfo(precision).eps * self.scale)
+            points[snapped] = recorded[snapped]
+        if snapped.all():
+            return closest[:, None], np.ones((len(points), 1))
+
+        delta = (points - self.origin) / self.scale
+        q = delta @ self.basis
+        tol = self.tol if precision is None else max(self.tol, 2 * np.finfo(precision).eps)
+        if q.shape[1] == 0 or np.any(np.abs(q @ self.basis.T - delta) > tol):
+            raise ValueError("positions must lie in the measured line or plane")
+        if q.shape[1] == 1:
+            x = q[:, 0]
+            if np.any((x < self.line[0] - tol) | (x > self.line[-1] + tol)):
+                raise ValueError("positions must lie within the measured interval")
+            ids, weights = _grid_weights(self.line, x.clip(self.line[0], self.line[-1]), False)
+        else:
+            idx = self.mesh.find_simplex(q, tol=tol)
+            if np.any(idx < 0):
+                raise ValueError("positions must lie within the convex hull of the measurements")
+            transform = self.mesh.transform[idx]
+            a = np.einsum("mij,mj->mi", transform[:, :-1], q - transform[:, -1])
+            weights = np.column_stack((a, 1 - a.sum(axis=1)))
+            weights[weights < self.tol] = 0.
+            weights /= weights.sum(axis=1, keepdims=True)
+            ids = self.mesh.simplices[idx]
+        rows = self.order[ids]
+        rows[snapped] = closest[snapped, None]
+        weights[snapped] = 0.
+        weights[snapped, 0] = 1.
+        return rows, weights
+
+
 class ResponseGrid:
     """Interpolate measured or simulated impulse responses for a fixed source.
 
     Parameters
     ----------
     positions : array_like of shape (N, 3)
-        Microphone coordinates in metres, in any order. Supply each combination
-        of x, y and z once. An axis with a single coordinate is allowed.
+        Microphone coordinates in metres, in any order.
     responses : array_like of shape (N, L)
         Real impulse responses in the same order, with a common sampling rate
         and time origin. The grid shares the samples with the input array.
         Keep the array unchanged while using the grid.
+    layout : {"grid", "scattered"}, optional
+        On a grid, supply each combination of x, y and z once. An axis may
+        have one coordinate. For scattered measurements, supply distinct
+        positions on a line, in a plane or in a volume. Interpolation is
+        linear on segments, Delaunay triangles or tetrahedra.
+    max_distance : float, optional
+        Reject a query if any contributing microphone is farther than this
+        distance in metres. By default there is no distance limit.
 
     Notes
     -----
@@ -81,7 +163,7 @@ class ResponseGrid:
     for paths around walls.
     """
 
-    def __init__(self, positions, responses):
+    def __init__(self, positions, responses, *, layout="grid", max_distance=None):
         points = _measurement(positions, "positions")
         h = _measurement(responses, "responses")
         if (points.ndim != 2 or not len(points) or points.shape[1] != 3
@@ -89,7 +171,18 @@ class ResponseGrid:
             raise ValueError("positions must contain finite (x, y, z) coordinates")
         if h.ndim != 2 or len(h) != len(points) or not h.shape[1] or h.dtype.kind not in "fiu":
             raise ValueError("responses must contain one real impulse response per position")
+        if not isinstance(layout, str) or layout not in ("grid", "scattered"):
+            raise ValueError("layout must be 'grid' or 'scattered'")
+        self._limit = None if max_distance is None else _positive("max_distance", max_distance)
+        if not _finite_rows(h).all():
+            raise ValueError("responses must contain only finite samples")
+        self._h = h
         self._positions = points.astype(float)
+        self._precision = points.dtype if points.dtype.kind == "f" and points.itemsize < 8 else None
+        self._scattered = None
+        if layout == "scattered":
+            self._scattered = _Scattered(self._positions, self._precision)
+            return
         axes, indices = zip(*(np.unique(v, return_inverse=True) for v in self._positions.T))
         nx, ny, nz = map(len, axes)
         if nx * ny * nz != len(points):
@@ -98,12 +191,8 @@ class ResponseGrid:
         rows[indices[::-1]] = np.arange(len(points))
         if np.any(rows < 0):
             raise ValueError("positions must form a complete grid with no duplicates")
-        if not _finite_rows(h).all():
-            raise ValueError("responses must contain only finite samples")
-        self._h = h
         self._rows = rows
         self._axes = axes
-        self._precision = points.dtype if points.dtype.kind == "f" and points.itemsize < 8 else None
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
     def sample(self, positions, *, method="linear"):
@@ -115,7 +204,7 @@ class ResponseGrid:
             Microphone positions inside the grid, in metres.
         method : {"linear", "cubic", "quintic"}, optional
             Use the same interpolation rules as Auralizer.preload_grid.
-            Higher orders require equally spaced neighbours.
+            Higher orders require equally spaced neighbours on a grid.
 
         Returns
         -------
@@ -153,7 +242,9 @@ class ResponseGrid:
             Use the shortest path around walls for each arrival. Without a
             room the sampler assumes clear paths. Keep separate grids across
             walls. Points unreachable from the source use ordinary interpolation
-            and cannot be mixed with reachable points.
+            and cannot be mixed with reachable points. For scattered positions,
+            the room must also give a clear path from each query to every
+            microphone used in the interpolation.
 
         Returns
         -------
@@ -176,10 +267,12 @@ class ResponseGrid:
         scale = fs / _positive("sound_speed", sound_speed)
         radius = fs * _positive("half_width", half_width)
         travel = _travel_samples(source.astype(float), scale, room)
-        return self._sample(positions, method, (travel, fs * time_offset, radius))
+        return self._sample(positions, method, (travel, fs * time_offset, radius), room)
 
-    def _sample(self, positions, method, alignment=None):
+    def _sample(self, positions, method, alignment=None, room=None):
         _check_method(method)
+        if self._scattered is not None and method != "linear":
+            raise ValueError("scattered positions support only linear interpolation")
         p = _measurement(positions, "positions")
         points = np.atleast_2d(p)
         if (points.ndim != 2 or points.shape[1] != 3
@@ -191,11 +284,16 @@ class ResponseGrid:
         if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
             precision = p.dtype
         points = points.astype(float)
-        if precision is not None:
-            for axis, query in zip(self._axes, points.T):
-                _snap_samples(axis, query, precision)
-        if not _within_axes(self._axes, points):
-            raise ValueError("positions must lie within the response grid")
+        if self._scattered is not None:
+            rows, weights = self._scattered.neighbours(points, precision)
+            batches = [(slice(None), rows, weights)]
+        else:
+            if precision is not None:
+                for axis, query in zip(self._axes, points.T):
+                    _snap_samples(axis, query, precision)
+            if not _within_axes(self._axes, points):
+                raise ValueError("positions must lie within the response grid")
+            batches = self._neighbours(points if self._limit is None else points.copy(), method)
         if alignment is not None:
             travel, offset, radius = alignment
             times = travel(points)
@@ -203,7 +301,15 @@ class ResponseGrid:
             if not (np.isfinite(centres[np.isfinite(times)]).all() and np.isfinite(radius) and radius > 0):
                 raise ValueError("arrival times and window size must be finite")
         out = np.empty((len(points), self._h.shape[1]))
-        for sl, rows, weights in self._neighbours(points, method):
+        for sl, rows, weights in batches:
+            check_walls = self._scattered is not None and room is not None
+            if self._limit is not None or check_walls:
+                i, j = np.nonzero(weights)
+                a, b = points[sl][i], self._positions[rows[i, j]]
+                if self._limit is not None and np.any(np.linalg.norm(a - b, axis=1) > self._limit):
+                    raise ValueError("a contributing microphone exceeds max_distance")
+                if check_walls and not np.all(room.line_of_sight(a, b)):
+                    raise ValueError("cannot interpolate through a wall. Use separate grids")
             _mix_rows(self._h, rows, weights, out[sl])
             if alignment is not None and rows.shape[1] > 1:
                 self._align(out[sl], rows, weights, travel, times[sl], centres[sl], radius)
