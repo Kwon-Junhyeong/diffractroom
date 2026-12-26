@@ -27,8 +27,14 @@ def _finite_rows(h):
     return valid
 
 
+def _has_mask(values):
+    if isinstance(values, (list, tuple)):
+        return any(_has_mask(row) for row in values)
+    return np.ma.is_masked(values)
+
+
 def _measurement(values, name):
-    if np.ma.is_masked(values):
+    if _has_mask(values):
         raise ValueError(f"{name} contains masked values")
     return np.asarray(values)
 

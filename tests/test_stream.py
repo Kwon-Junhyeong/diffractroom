@@ -1724,11 +1724,17 @@ def test_response_grid_rejects_masked_measurements():
     with pytest.raises(ValueError, match="masked"):
         ResponseGrid(p, np.ma.masked_equal(h, h[1, 52]))
     with pytest.raises(ValueError, match="masked"):
+        ResponseGrid(p, list(np.ma.masked_equal(h, h[1, 52])))
+    with pytest.raises(ValueError, match="masked"):
+        ResponseGrid(tuple(np.ma.masked_equal(p, 1.)), h)
+    with pytest.raises(ValueError, match="masked"):
         ResponseGrid(np.ma.masked_equal(p, 1.), h)
     grid = ResponseGrid(p, np.ma.array(np.zeros_like(h), mask=False))
     missing = np.ma.masked_equal(p[0], 1.)
     with pytest.raises(ValueError, match="masked"):
         grid.sample(missing)
+    with pytest.raises(ValueError, match="masked"):
+        grid.sample([p[1], missing])
     with pytest.raises(ValueError, match="masked"):
         grid.sample_aligned(p, missing, 16000)
 
