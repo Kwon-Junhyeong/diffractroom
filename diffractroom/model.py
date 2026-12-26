@@ -90,8 +90,8 @@ class Model:
     max_len : float, optional
         Longest plan path length searched, m.
     mz : int, optional
-        Order of the floor/ceiling images: up to 2 mz + 1 reflections in all (`z_images`), every
-        image up to 2 mz reflections and one with 2 mz + 1 (mz = 0: the direct path and the floor reflection).
+        Include up to `2 * mz + 1` reflections between the floor and ceiling.
+        At `mz=0`, include the source and its first floor and ceiling images.
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
     btm : bool, optional
