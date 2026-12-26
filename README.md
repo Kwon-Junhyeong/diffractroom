@@ -1,44 +1,55 @@
-# diffractroom
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffractroom_dark.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffractroom.png" width="438" alt="diffractroom">
+  </picture>
+</h1>
 
-diffractroom computes room impulse responses from a 2D floor plan and 3D source and microphone
-positions. Use it to simulate microphone arrays, render recordings or trace how sound reaches
-a receiver when a wall blocks the direct path.
+<p align="center">Compute room impulse responses in Python from a floor plan and 3D source and microphone positions.</p>
 
-<picture>
-  <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway.gif">
-  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway.png">
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot_dark.png">
-  <img alt="Image Source Method (ISM) on the left and diffractroom on the right. The pulse reaches the right microphone." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot.png">
-</picture>
+<p align="center">
+  <a href="#install">Install</a> &emsp;
+  <a href="#a-microphone-array-behind-a-wall">Quick start</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md">Examples</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md">Acoustic model</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md">Validation</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md">Benchmark</a>
+</p>
 
-The left panel shows the Image Source Method (ISM). On the right, diffractroom also models
-diffraction at the edges of the doorway. The pulse reaches the microphone in the next room.
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway.gif">
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway.png">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot_dark.png">
+    <img alt="Image Source Method (ISM) on the left and diffractroom on the right. The pulse reaches the right microphone." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot.png">
+  </picture>
+</p>
 
-[Examples](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md) &emsp;
-[Acoustic model](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md) &emsp;
-[Validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md) &emsp;
-[Benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md) &emsp;
-[PyPI](https://pypi.org/project/diffractroom/)
+Walls block the direct paths to both microphones. The Image Source Method (ISM) predicts
+no arrival on the left during the interval shown. On the right, diffractroom models
+diffraction at the doorway, and the pulse reaches the microphone.
 
 ## Install
 
-The examples use the 0.5.0 source tree. From the repository root, install with
-Python 3.10 or later. The extras enable PNG input and plotting.
+The examples on this branch use the 0.5.0 source tree. With Python 3.10 or later,
+run this command from the repository root to install diffractroom with image input and plotting.
 
 ```bash
 python -m pip install ".[maps,plot]"
 ```
 
-For the latest published version, see [PyPI](https://pypi.org/project/diffractroom/).
-See [installation options](#installation-options) for CPU and CUDA builds of PyTorch.
+For the latest release, see [PyPI](https://pypi.org/project/diffractroom/).
+For CPU and CUDA builds of PyTorch, see [installation options](#installation-options).
 
 | Task | Start here |
 | --- | --- |
-| Compute an impulse response in Python | [A microphone array behind a wall](#a-microphone-array-behind-a-wall) |
-| Work with your own image or robot map | [Floor plan inputs](#use-your-own-floor-plan) |
-| Listen to a recording in a room | [Render a WAV from the command line](#recordings-and-wav-files) |
-| Study which paths reach the microphones | [First arrivals and frequency responses](#analyse-the-response) |
-| Move sources or microphones during playback | [Streaming and interpolation](#moving-sources-and-microphones) |
+| Simulate a microphone array | [A microphone array behind a wall](#a-microphone-array-behind-a-wall) |
+| Import an image, robot map or mesh | [Floor plan inputs](#use-your-own-floor-plan) |
+| Check a route through a doorway | [Routes and line of sight](#routes-and-line-of-sight) |
+| Render a recording in a room | [WAV files and command line options](#recordings-and-wav-files) |
+| Identify the first arrival and its path | [Analyse the response](#analyse-the-response) |
+| Interpolate between measured positions | [Measured impulse responses](#measured-impulse-responses) |
+| Move a source or microphone during playback | [Streaming and interpolation](#moving-sources-and-microphones) |
 
 ## A microphone array behind a wall
 
@@ -89,12 +100,17 @@ The floor is at z = 0. Place sources and microphones in free space between the f
 | Triangle mesh | `slice_mesh(vertices, faces, z=z)` | Vertices in metres, z up. Faces use zero-based indices. |
 | Generated room | `Room.random(seed)` | Rooms and corridors on a 0.2 m grid. |
 
+### Images and robot maps
+
 Use a wall mask without text, dimensions or furniture. Include wall thickness and margins in
 `width`, or pass `cell` in metres per pixel if you know the resolution.
 For light walls on a dark background, pass `invert=True`.
 If the image uses building coordinates, set `origin=(x, y)` to the lower left corner in metres.
 Set `yaw` to the angle of the image's bottom edge, measured counterclockwise from the building's
 positive x axis in radians. Supply source and microphone positions in building coordinates.
+The command line accepts `--origin X Y` and `--yaw RAD` for images. ROS maps supply both in YAML.
+
+### Wall segments and meshes
 
 For wall segments, `Room.from_segments(segments, yaw="auto")` aligns the grid with the
 walls to reduce stair steps along straight surfaces. Check `room.yaw` for the chosen angle.
@@ -123,6 +139,8 @@ To check whether the direct path clears a partition, call
 the distance from the source and the face index for each microphone, or `(inf, -1)`
 for a clear path. This check works at different heights and leaves the room model unchanged.
 
+### Plot the shortest path
+
 Use `plot_floorplan(room)` to check the scale before placing microphones. To see how the shortest
 path reaches the centre of the array, pass the arrival from the doorway example.
 
@@ -141,8 +159,9 @@ An enlarged floor plan can contain many pixels per wall. Pass `max_cell` in metr
 Check `room.cell` for the resulting spacing. It stays at the input resolution if the wall
 coordinates do not fit a coarser grid.
 
-For a noisy map, `allow_shrink=True` lets walls expand. The fit keeps connected floor regions
-open, but a doorway can narrow and a microphone near a wall can end up inside it. Compare
+For images and ROS maps, `--max-cell` sets the same limit on the command line.
+On a noisy map, `allow_shrink=True` or `--allow-shrink` lets walls expand. The fit keeps
+connected floor regions open, but a doorway can narrow and a microphone can end up inside a wall. Compare
 arrivals and pressure against the original map before using this option for audio.
 
 Use `--grid-info` to inspect a plan before placing sources or microphones. It reports the
@@ -161,12 +180,15 @@ microphones in one connected region. The loader shifts the grid in whole input p
 keeps the world coordinates fixed. If no alignment works, use a finer grid. In Python, pass
 the required (x, y) positions to `Room.from_ros_map` as `keep_connected`. Other passages can
 still close. Use `--max-cell` to preserve connectivity across the map.
+For images and ROS maps, compare `room.input_floor_area` and `room.floor_area` in square metres.
 
 To limit detours, pass `--max-detour` in metres. This enables `--keep-connected` and
 limits the increase in horizontal shortest path length for every pair of listed
 positions, including microphone pairs. In Python, set `max_detour` alongside
 `keep_connected`. Check the bend counts with `--grid-info` too. Two paths of similar
 length can pass different corners.
+
+### Routes and line of sight
 
 For a moving source or array, pass all required positions together and reuse the same room
 throughout playback. A path between two positions may go around a wall. Use
@@ -194,13 +216,10 @@ To find when the direct path opens or closes between those positions, use
 `room.visibility_intervals(source_positions, mic_positions, times=seconds)`.
 The result contains one start and end time per clear interval.
 
-Images accept `--origin X Y` and `--yaw RAD`. ROS maps specify both in YAML. Both accept `--max-cell` and
-`--allow-shrink`. In Python, compare `room.input_floor_area` and `room.floor_area` in square metres.
-
-### Recordings and WAV files
+## Recordings and WAV files
 
 Set the shell variables `PLAN` and `SIGNAL` to the paths of a floor plan image and a mono WAV.
-The commands below use the dimensions of the room above, where 62 columns span 12.4 m.
+The commands use the [doorway example](#a-microphone-array-behind-a-wall), where 62 columns span 12.4 m.
 Adjust the width and positions for your room. For a ROS map, use the YAML file and omit `--width`.
 
 ```bash
@@ -284,8 +303,8 @@ row per direction and one column per frequency in Hz. The same function works wi
 
 ### Reuse the paths
 
-The `paths` returned by `rir` retain the search for the source and array above. Use them to evaluate
-another frequency band or isolate a path without repeating the search.
+The [doorway example](#a-microphone-array-behind-a-wall) saves the paths returned by `room.rir`.
+Use `paths` to evaluate another frequency band or isolate a path without repeating the search.
 
 ```python
 response, stats = paths.transfer(np.arange(100, 2001), block_size=256, profile=True)
