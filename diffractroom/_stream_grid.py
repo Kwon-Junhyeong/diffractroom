@@ -4,6 +4,7 @@ from collections import namedtuple
 from itertools import product
 
 import numpy as np
+from scipy.special import i0
 
 from .geometry import C_SOUND
 from .room import Room, _positive
@@ -432,7 +433,6 @@ def _travel_samples(source, scale, room):
 
 
 _TAPS = np.arange(-16, 17)
-_KAISER = np.kaiser(len(_TAPS), 8.6)
 
 
 def _shift_rows(h, ids, weights, shifts, starts, width):
@@ -442,7 +442,10 @@ def _shift_rows(h, ids, weights, shifts, starts, width):
     limit = h.shape[1] + len(_TAPS)
     shifts = np.clip(shifts, -limit, limit)
     whole = np.rint(shifts).astype(np.intp)
-    kernel = np.sinc(_TAPS - (shifts - whole)[:, None]) * _KAISER
+    distance = _TAPS - (shifts - whole)[:, None]
+    inside = 1 - (distance / _TAPS[-1]) ** 2
+    window = i0(8.6 * np.sqrt(np.maximum(0., inside)))
+    kernel = np.where(inside > 0, np.sinc(distance) * window, 0.)
     kernel *= (weights / kernel.sum(axis=1))[:, None]
     samples = (whole + starts)[:, None] + np.arange(_TAPS[0], width + _TAPS[-1])
     block = h[ids[:, None], samples.clip(0, h.shape[1] - 1)]

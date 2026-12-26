@@ -1656,6 +1656,18 @@ def test_response_grid_aligned_fractional_delay(method):
     np.testing.assert_array_equal(aligned[outside], ordinary[outside])
 
 
+def test_response_grid_fractional_delay_is_continuous():
+    h = np.zeros((2, 160))
+    h[0, 50] = h[1, 84] = 1.
+    grid = ResponseGrid([[1., 0., 0.], [1.68, 0., 0.]], h)
+    samples = 66.5 + np.array([-1e-8, 0., 1e-8])
+    q = np.column_stack((samples / 50., np.zeros((3, 2))))
+    result = grid.sample_aligned(q, [0., 0., 0.], 17000, sound_speed=340.)
+    np.testing.assert_allclose(result[0], result[-1], rtol=0., atol=3e-8)
+    np.testing.assert_allclose(result[1, 51:83], result[1, 82:50:-1], atol=1e-14)
+    np.testing.assert_allclose(result.sum(axis=1), 1., atol=1e-14)
+
+
 @pytest.mark.parametrize("offset", [-.003, 0., .007])
 def test_response_grid_aligned_batch(offset):
     p = np.indices((8, 8, 8)).reshape(3, -1).T * .04
