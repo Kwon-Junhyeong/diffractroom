@@ -6,8 +6,10 @@ the impedance and Luebbers brackets. See docs/method.md, "Absorbing faces".
 import math
 import os
 import warnings
+from functools import lru_cache
 
 import numpy as np
+from scipy.special import wofz
 
 PHI = 3 * math.pi / 4                     # Half the exterior angle (rad)
 N_W = 2 * PHI / math.pi
@@ -18,6 +20,51 @@ _ANGLES = np.linspace(0, math.pi / 2, 2001)[:-1]
 _COS = np.cos(_ANGLES)
 _WEIGHT = 4 * _COS * np.sin(2 * _ANGLES)
 _trapz = getattr(np, "trapezoid", None) or np.trapz
+
+
+def _boundary_loss(x):
+    """Weyl–van der Pol boundary loss for exp(-ikr), x = sqrt(kL) (cos(theta) + 1/xi)."""
+    w = (.5 + .5j) * x
+    return (1. + 1j * np.sqrt(np.pi) * w * wofz(w)).conj()
+
+
+@lru_cache(maxsize=1)
+def _loss_spline():
+    """Cubic coefficients on t = x / (1 + x) for devices without a complex error function."""
+    from scipy.interpolate import CubicSpline
+
+    t = np.linspace(0., 1., 2049)
+    y = np.r_[_boundary_loss(t[:-1] / (1. - t[:-1])), 0j]
+    return CubicSpline(np.arange(len(t)), y)
+
+
+def spherical_reflection(xp, k, xi):
+    """Return a reflection coefficient evaluator for one frequency grid."""
+    root = xp.sqrt(k)[None, :]
+    spline = _loss_spline()
+    intervals = len(spline.x) - 1
+    if xp is not np:
+        dtype = xp.complex128 if k.dtype == xp.float64 else xp.complex64
+        table = xp.as_tensor(spline.c.T, dtype=dtype, device=k.device)
+
+    def evaluate(cosine, length):
+        c = np.nan_to_num(cosine)
+        strength = np.where(np.isnan(cosine), 0., 2. / (1. + xi * c))
+        scale = np.sqrt(length) * (c + 1. / xi)
+        if xp is not np:
+            scale, strength = xp.as_tensor(np.stack((scale, strength)), dtype=k.dtype, device=k.device)
+        x = scale[:, None] * root
+        t = intervals * (1. - 1. / (1. + x))
+        if xp is np:
+            loss = spline(t)
+        else:
+            i = t.long().clamp_max(intervals - 1)
+            u = t - i
+            a, b, c, d = table[i].unbind(dim=2)
+            loss = ((a * u + b) * u + c) * u + d
+        return 1. + strength[:, None] * (loss - 1.)
+
+    return evaluate
 
 
 def _material_values(name, values):

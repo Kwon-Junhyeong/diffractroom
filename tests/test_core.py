@@ -792,6 +792,68 @@ def test_field_symmetric_in_height(xi):
     assert np.allclose(a, b, rtol=1e-9, atol=1e-12)
 
 
+def test_spherical_wall_reflection():
+    from scipy.special import erfc
+
+    r = Room(box(50, 50), backend="numpy", double_diffraction="utd", xi=12., wall_reflection="spherical")
+    src = np.array([.3, 3., 1.25])
+    mic = np.array([.32, 5., 1.25])
+    f = np.array([250., 500., 1000., 1600.])
+    k = 2 * np.pi * f / r.sound_speed
+    length = np.hypot(.22, 2.)
+    c = .22 / length
+    plane = (r.xi * c - 1) / (r.xi * c + 1)
+    w = np.sqrt(-.5j * k * length) * (c + 1 / r.xi)
+    loss = 1 - 1j * np.sqrt(np.pi) * w * np.exp(-w * w) * erfc(1j * w)
+    q = plane + (1 - plane) * loss
+    direct = np.linalg.norm(src - mic)
+    ref = np.exp(-1j * k * direct) / direct + q * np.exp(-1j * k * length) / length
+    np.testing.assert_allclose(r.transfer(src, mic, f, lmax=2.1)[0], ref, atol=1e-12, rtol=1e-12)
+    with pytest.raises(ValueError, match="wall_reflection"):
+        Room(box(10, 10), backend="numpy", double_diffraction="utd", wall_reflection="invalid")
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("shift", [0., 12.])
+def test_spherical_edge_continuity_and_reciprocity(transpose, shift):
+    occ = np.zeros((30, 30))
+    occ[15:, int(15 - shift):] = 1
+    if shift:
+        src, mic, limit = [2., 20., 4.], [2.8, 14.8, 10.], 11.
+    else:
+        src, mic, limit = [14., 17., 4.], [14.5, 14., 10.], 9.
+    f = np.arange(200., 1701., 25.)
+    pos = mic + np.array([[0., 0., 0.], [0., -1e-6, 0.], [0., 1e-6, 0.]])
+    if not shift:
+        pos = np.vstack((pos, [[15. - 1e-6, 14., 10.], [15. + 1e-6, 14., 10.]]))
+    if transpose:
+        src[0], src[1] = src[1], src[0]
+        occ, pos = occ.T, pos[:, [1, 0, 2]]
+    r = Room(occ, cell=1., height=24., xi=18., backend="numpy", double_diffraction="utd",
+             wall_reflection="spherical")
+    h = r.transfer(src, pos, f, lmax=limit, channel_batch=len(pos))
+    reverse = np.vstack([r.transfer(p, src, f, lmax=limit) for p in pos])
+    np.testing.assert_allclose(h, reverse, atol=1e-11, rtol=1e-10)
+    assert np.linalg.norm(h[1] - h[2]) < 4e-5 * np.linalg.norm(h[0])
+    if not shift:
+        assert np.linalg.norm(h[3] - h[4]) < 4e-5 * np.linalg.norm(h[3])
+
+
+def test_spherical_torch_and_numpy():
+    torch = pytest.importorskip("torch")
+    f = np.array([0., 1., 100., 500., 3000., 12000.])
+    kw = dict(xi=6., wall_reflection="spherical", double_diffraction="utd")
+    positions = np.array([[1.1, 1.1, 1.25], [3.1, 1.7, 1.25]])
+    src = [1.5, 2.8, .9]
+    r = Room(l_room(), backend="numpy", **kw)
+    ref = r.transfer(src, positions, f, lmax=8., components=True)
+    r = Room(l_room(), backend="torch", device="cpu", **kw)
+    for dtype, tol in [(torch.float64, 1e-10), (torch.float32, 2e-4)]:
+        h = r.transfer(src, positions, f, lmax=8., components=True, dtype=dtype, channel_batch=2)
+        for name in ref:
+            np.testing.assert_allclose(h[name], ref[name], atol=tol, rtol=tol)
+
+
 @pytest.mark.parametrize("xi", [None, 18.0])
 @pytest.mark.parametrize("src, mic", [((12.2, 4.2, 1.4), (4.2, 12.2, 1.2)), ((12.2, 4.2, 1.4), (12.2, 12.2, 1.2)),
                                       ((13.2, 12.2, 1.4), (3.2, 12.2, 1.2))],

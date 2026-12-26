@@ -227,6 +227,10 @@ class Room:
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling; None for rigid surfaces.
         `xi_from_absorption` converts a random-incidence absorption coefficient.
+    wall_reflection : {"plane", "spherical"}, optional
+        For vertical walls, use plane or spherical reflection coefficients on specular paths
+        and paths with one diffracting edge. The default is "plane". Floor and ceiling images
+        and higher diffraction orders retain their usual coefficients.
     origin : (float, float), optional
         World (x, y) of the grid corner (0, 0), m.
     yaw : float, optional
@@ -277,7 +281,8 @@ class Room:
     """
 
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
-                 backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0., **params):
+                 backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
+                 wall_reflection="plane", **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -307,7 +312,8 @@ class Room:
             warnings.warn(f"Path search may be slow with {len(self.geometry.corners)} diffraction edges. "
                           "Check narrow passages before reducing the grid resolution.", stacklevel=2)
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
-                           btm_kernel=btm_kernel, sound_speed=sound_speed, **_presets.model_kwargs(self.params))
+                           btm_kernel=btm_kernel, sound_speed=sound_speed, wall_reflection=wall_reflection,
+                           **_presets.model_kwargs(self.params))
         self._lock = threading.RLock()
 
     def __getstate__(self):

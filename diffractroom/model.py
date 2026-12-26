@@ -94,6 +94,8 @@ class Model:
         At `mz=0`, include the source and its first floor and ceiling images.
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
+    wall_reflection : {"plane", "spherical"}, optional
+        Vertical wall model for specular paths and paths with one diffracting edge.
     btm : bool, optional
         Second-order BTM for corner pairs whose middle leg runs without reflection along a face both share or is
         shorter than btm_near, UTD for the others; False: UTD for every pair and no third- or fourth-order paths.
@@ -145,7 +147,10 @@ class Model:
     def __init__(self, geo, H, max_order=6, max_order_diff=3, max_len=16.0, mz=4, xi=None, btm=True,
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
-                 btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False):
+                 btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane"):
+        if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
+            raise ValueError("wall_reflection must be 'plane' or 'spherical'")
+        self.wall_reflection = wall_reflection
         self.sound_speed = _sound_speed(sound_speed)
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
@@ -605,6 +610,30 @@ class Model:
               + (1 - W0) * Wn * impedance.delta(ph, php, z, eta))
         return R0, Rn, dl
 
+    def _spherical_faces(self, ph, php, sb, ci, s_in, s_out):
+        """Incidence cosines and reciprocal regular term for a single edge."""
+        length = s_in + s_out
+        faces = self.g.face_len[ci]
+
+        def face(projection, side):
+            a = np.abs(projection(php)) * sb
+            b = np.abs(projection(ph)) * sb
+            cosine = (s_in * a + s_out * b) / length
+            weight = np.minimum(self.face_W(a, np.minimum(faces[:, side], s_in)),
+                                self.face_W(b, np.minimum(faces[:, side], s_out)))
+            return cosine, weight
+
+        c0, w0 = face(np.sin, 0)
+        cn, wn = face(np.cos, 1)
+        eta = 1. / (self.xi * np.maximum(sb, 1e-3))
+        z = np.zeros_like(eta)
+
+        def regular(e0, en):
+            return .5 * (impedance.delta(ph, php, e0, en) + impedance.delta(php, ph, e0, en))
+
+        dl = w0 * wn * regular(eta, eta) + w0 * (1 - wn) * regular(eta, z) + (1 - w0) * wn * regular(z, eta)
+        return c0, cn, dl
+
     def _btm_out(self, php, ph):
         """Regularize outgoing angles near the extensions of absorbing faces.
 
@@ -849,6 +878,27 @@ class Model:
             return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
                          delta=T(dlp[sl]))
 
+        sphere = None
+        if self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
+            sphere = impedance.spherical_reflection(xp, k, self.xi)
+
+        def wall_factors(C, frac, length, mask, extra=None):
+            if sphere is None:
+                return self._refl_prod(C, frac), extra
+            if not C.shape[1]:
+                return 1., extra
+            ids = np.nonzero(mask)[0]
+            cosines = C[ids] * frac[mask][:, None]
+            distances = length[mask]
+
+            def factors(sl):
+                value = 1. if extra is None else extra(sl)
+                for c in cosines[sl].T:
+                    value = value * sphere(c, distances[sl])
+                return value
+
+            return 1., factors
+
         Pz = np.broadcast_to
         sp, ends = select("spec")
         if sp:
@@ -857,8 +907,9 @@ class Model:
             L = np.hypot(lp[:, None], dzv[None, :])
             frac = lp[:, None] / L
             m = L <= lmax
-            amp = w[:, None] * self._refl_prod(C, frac) * zfac(frac) / L
-            parts["spec"] += phase_sum(amp[m], L[m], **reduction(sp, ends, m))
+            gain, factors = wall_factors(C, frac, L, m)
+            amp = w[:, None] * gain * zfac(frac) / L
+            parts["spec"] += phase_sum(amp[m], L[m], factors, **reduction(sp, ends, m))
         d1, ends = select("d1")
         if d1:
             ds = np.array([l1.length for _, l1, _ in d1])
@@ -872,14 +923,26 @@ class Model:
             spv = np.hypot(ds[:, None], dzv[None, :] * ds[:, None] / dsr)
             sv = np.hypot(dr[:, None], dzv[None, :] * dr[:, None] / dsr)
             Lu = sv * spv * sinb0 ** 2 / (sv + spv)
-            amp = w[:, None] * self._refl_prod(C, sinb0) * zfac(sinb0) / np.sqrt(sv * spv * (sv + spv))
+            length = sv + spv
             phm, phpm = Pz(ph[:, None], m.shape)[m], Pz(php[:, None], m.shape)[m]
             sb, Lum = sinb0[m], Lu[m]
             cim = Pz(np.array([ci for ci, _, _ in d1])[:, None], m.shape)[m]
-            R0, Rn, dl = self.utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
-            parts["d1"] += phase_sum(amp[m], (sv + spv)[m],
-                                     lambda sl: utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl),
-                                     **reduction(d1, ends, m))
+            if sphere is None:
+                R0, Rn, dl = self.utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
+
+                def single(sl):
+                    return utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl)
+            else:
+                c0, cn, dl = self._spherical_faces(phm, phpm, sb, cim, spv[m], sv[m])
+                distances = length[m]
+
+                def single(sl):
+                    r0, rn = sphere(c0[sl], distances[sl]), sphere(cn[sl], distances[sl])
+                    return utd_D(xp, k, phm[sl], phpm[sl], Lum[sl], sb[sl], r0, rn, delta=T(dl[sl]))
+
+            gain, factors = wall_factors(C, sinb0, length, m, single)
+            amp = w[:, None] * gain * zfac(sinb0) / np.sqrt(sv * spv * length)
+            parts["d1"] += phase_sum(amp[m], length[m], factors, **reduction(d1, ends, m))
         d2, ends = select("d2")
         btm_rows = []
         if d2:
