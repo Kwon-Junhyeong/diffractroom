@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: python -m pip install -e . pytest numba pillow
+      - run: python -m pip install -e ".[all]" pytest
       - run: python -m pytest -q
 
   minimal:

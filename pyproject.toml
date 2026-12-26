@@ -29,8 +29,9 @@ dependencies = ["numpy>=1.22", "scipy>=1.8", "torch>=2.0",
 [project.optional-dependencies]
 fast = ["numba>=0.57"]                      # compiled path search, same results
 maps = ["pillow"]                           # PNG maps; PGM maps need nothing
-all = ["numba>=0.57", "pillow"]
-dev = ["pytest", "numba>=0.57", "pillow", "build", "twine"]
+plot = ["matplotlib>=3.6"]
+all = ["numba>=0.57", "pillow", "matplotlib>=3.6"]
+dev = ["pytest", "numba>=0.57", "pillow", "matplotlib>=3.6", "build", "twine"]
 
 [project.urls]
 Repository = "https://github.com/Kwon-Junhyeong/diffractroom"
@@ -48,4 +49,5 @@ version = { attr = "diffractroom.__version__" }
 "diffractroom.data" = ["*.npz"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
