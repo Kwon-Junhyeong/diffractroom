@@ -1888,6 +1888,50 @@ def test_measured_playback_rejects_invalid_coordinates():
                 player.add_measured_source("s", bad, [1.], grid)
 
 
+@pytest.mark.parametrize("shape", ["square", "circle"])
+def test_measured_array_centres(shape):
+    def make(centre, **kw):
+        if shape == "square":
+            return MicArray.square(centre, side=.2, **kw)
+        return MicArray.circle(centre, radius=.1, n=4, **kw)
+
+    centre = np.array([.5, .5, 1.4])
+    h = np.eye(4, 16)
+    measured = make(centre)
+    grid = ResponseGrid(measured, h, layout="scattered")
+    sample = make(centre.astype(np.float32))
+    np.testing.assert_array_equal(grid.sample(sample), h)
+    with Auralizer(fs=FS, duration=.002) as player:
+        player.add_measured_source("a", [.1, .2, 1.], np.eye(1, 16)[0], grid)
+        player.set_array(sample)
+        np.testing.assert_allclose(player.step(16), h, atol=1e-12)
+        measured.positions = measured.positions.astype(np.float32)
+        player.set_array(measured)
+        np.testing.assert_allclose(player.step(16), h, atol=1e-12)
+    for bad in (np.ma.masked_equal(centre, 1.4), centre + 1j):
+        with pytest.raises(ValueError, match="masked|real"):
+            make(bad)
+    with pytest.raises(ValueError, match="real"):
+        make(centre[:2], height=np.complex128(1.4 + 1j))
+
+
+@pytest.mark.parametrize("value", [np.ma.array(.1, mask=True), np.complex128(.1 + 1j)])
+def test_measured_array_rejects_invalid_parameters(value):
+    centre = [.5, .5, 1.]
+    with pytest.raises(ValueError):
+        MicArray.square(centre, side=value)
+    with pytest.raises(ValueError):
+        MicArray.circle(centre, radius=value, n=4)
+    with pytest.raises(ValueError):
+        MicArray.circle(centre, radius=.1, n=4, start_deg=value)
+    with pytest.raises(ValueError):
+        ResponseGrid([centre], np.eye(1, 16), max_distance=value)
+    grid = ResponseGrid([centre], np.eye(1, 16))
+    for option in ("sound_speed", "half_width"):
+        with pytest.raises(ValueError):
+            grid.sample_aligned(centre, [0., 0., 1.], FS, **{option: value})
+
+
 def test_measured_source_configuration():
     p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
     grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")

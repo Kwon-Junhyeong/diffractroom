@@ -13,7 +13,7 @@ from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _che
                            _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
                            _shared_indices)
 from .floorplan import _whole
-from .room import MicArray, _batch_size, _measurement, _positive
+from .room import MicArray, _batch_size, _measurement, _mic_input, _positive
 
 _Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token recording_indices",
                        defaults=(None, False, None, None, None))
@@ -348,13 +348,7 @@ class Auralizer:
             If the positions are not an (M, 3) array of finite numbers or a single (x, y, z), or if the number of
             microphones changes.
         """
-        array = isinstance(positions, MicArray)
-        raw = _measurement(positions.positions if array else positions, "microphone positions")
-        dtype = getattr(positions, "_input_dtype", raw.dtype) if array else raw.dtype
-        if array and dtype.kind == "f" and dtype.itemsize < 8:
-            with np.errstate(over="ignore"):
-                if not np.array_equal(raw, raw.astype(dtype)):
-                    dtype = raw.dtype
+        raw, dtype = _mic_input(positions)
         p = np.atleast_2d(np.asarray(raw, float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p) or not np.all(np.isfinite(p)):
             raise ValueError("microphone positions must be an [M, 3] array of finite numbers")
@@ -362,6 +356,10 @@ class Auralizer:
             raise ValueError("the number of microphones cannot change")
         self._mics = p.copy()
         self._mic_dtype = dtype if dtype.kind == "f" and dtype.itemsize < 8 else self._mics.dtype
+        self._sample_positions = self._mics
+        if self._mic_dtype.itemsize < 8:
+            self._sample_positions = MicArray(self._mics)
+            self._sample_positions._set_precision(self._mic_dtype)
 
     def add_source(self, name, position, signal, loop=True):
         """Add a source playing a signal.
@@ -1493,7 +1491,7 @@ class Auralizer:
         if response is None:
             if self.room is not None:
                 self._check_pose(s["pos"])
-            h, indices = sample(self._mics.astype(self._mic_dtype, copy=False))
+            h, indices = sample(self._sample_positions)
             response = _Response(h, s["pos"], self._mics, None, interpolated=bool(np.any(indices < 0)),
                                  token=key, recording_indices=indices)
         return _Active(response, self._sample, self._sample)

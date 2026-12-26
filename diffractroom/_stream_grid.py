@@ -7,7 +7,7 @@ import numpy as np
 from scipy.special import i0
 
 from .geometry import C_SOUND
-from .room import Room, _measurement, _positive
+from .room import Room, _measurement, _mic_input, _positive
 
 _Grid = namedtuple("_Grid", "x y z h token method kernel fixed moving_source progress seconds",
                    defaults=(None, 0.))
@@ -189,7 +189,7 @@ class ResponseGrid:
 
     Parameters
     ----------
-    positions : array_like of shape (N, 3)
+    positions : array_like of shape (N, 3) or MicArray
         Microphone coordinates in metres, in any order.
     responses : array_like of shape (N, L)
         Real impulse responses in the same order, with a common sampling rate
@@ -212,7 +212,7 @@ class ResponseGrid:
     """
 
     def __init__(self, positions, responses, *, layout="grid", max_distance=None):
-        points = _measurement(positions, "positions")
+        points, dtype = _mic_input(positions)
         h = _measurement(responses, "responses")
         if (points.ndim != 2 or not len(points) or points.shape[1] != 3
                 or points.dtype.kind not in "fiu" or not np.isfinite(points).all()):
@@ -226,7 +226,7 @@ class ResponseGrid:
             raise ValueError("responses must contain only finite samples")
         self._h = h
         self._positions = points.astype(float)
-        self._precision = points.dtype if points.dtype.kind == "f" and points.itemsize < 8 else None
+        self._precision = dtype if dtype.kind == "f" and dtype.itemsize < 8 else None
         self._scattered = None
         if layout == "scattered":
             self._scattered = _Scattered(self._positions, self._precision)
@@ -249,7 +249,7 @@ class ResponseGrid:
 
         Parameters
         ----------
-        positions : array_like of shape (3,) or (M, 3)
+        positions : array_like of shape (3,) or (M, 3), or MicArray
             Microphone positions inside the grid, in metres.
         method : {"linear", "cubic", "quintic", "lanczos"}, optional
             On a regular grid, Lanczos interpolation uses up to eight positions
@@ -282,7 +282,7 @@ class ResponseGrid:
 
         Parameters
         ----------
-        positions : array_like of shape (3,) or (M, 3)
+        positions : array_like of shape (3,) or (M, 3), or MicArray
             Microphone positions inside the grid, in metres.
         source : array_like of shape (3,)
             Fixed source position in the same coordinate frame, in metres.
@@ -337,7 +337,7 @@ class ResponseGrid:
         _check_method(method, measured=True)
         if self._scattered is not None and method != "linear":
             raise ValueError("scattered positions support only linear interpolation")
-        p = _measurement(positions, "positions")
+        p, dtype = _mic_input(positions)
         points = np.atleast_2d(p)
         if (points.ndim != 2 or points.shape[1] != 3
                 or p.dtype.kind not in "fiu" or not np.isfinite(p).all()):
@@ -348,8 +348,8 @@ class ResponseGrid:
             out = np.empty((0, self._h.shape[-1]))
             return (out, indices) if return_indices else out
         precision = self._precision
-        if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
-            precision = p.dtype
+        if dtype.kind == "f" and dtype.itemsize < (precision.itemsize if precision else 8):
+            precision = dtype
         points = points.astype(float)
         requested = points.copy() if self._limit is not None or room is not None else points
         if self._scattered is not None:
