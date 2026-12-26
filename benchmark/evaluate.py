@@ -42,7 +42,7 @@ def srp_az(X, f, mic_xy, centre, band=(200, 1500)):
             cross = X[i, sel] * np.conj(X[j, sel])
             cross = cross / np.maximum(np.abs(cross), 1e-30)
             out += np.real(cross[:, None] * np.exp(2j * np.pi * f[sel, None] * (tau[i] - tau[j])[None])).sum(0)
-    return float(np.degrees(th[int(np.argmax(out))]))
+    return int(np.argmax(out))
 
 
 def ipd_err(Xa, Xb, f, band=(200, 1500)):
@@ -76,8 +76,8 @@ def load_manifest(bench_dir):
 
 
 def load_plan(bench_dir, seed):
-    z = np.load(os.path.join(bench_dir, "plans", "plan_%d.npz" % seed))
-    return dict({k: z[k] for k in z.files}, seed=seed)
+    with np.load(os.path.join(bench_dir, "plans", "plan_%d.npz" % seed)) as z:
+        return dict({k: z[k] for k in z.files}, seed=seed)
 
 
 def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"), plans=None, log=print):
@@ -105,9 +105,16 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     list of dict
         One row per array and wall condition: "split", "plan", "walls", "array", "los", "first_kind",
         "az_fdtd_early", "az_model_early", "az_fdtd_win", "az_model_win" (SRP-PHAT azimuths, degrees; the model's
-        None when it is silent in that window), "silent" (silent in the 10 ms window), "db" (level model - FDTD in
-        the bands of BANDS, the last 200-1500 Hz; None when silent) and "ipd_deg" (error of the inter-microphone
+        None when it is silent in that window), "early_db" (model minus FDTD level at 200-1500 Hz in the
+        early window, None when silent), "silent" (silent in the 10 ms window), "db" (level errors in the
+        bands of BANDS, the last 200-1500 Hz; None when silent) and "ipd_deg" (error of the inter-microphone
         phase differences, degrees; None when silent).
+
+    Raises
+    ------
+    ValueError
+        If a split or wall condition is unknown, the transfer function has the wrong
+        shape, or the model or reference contains nonfinite values.
     """
     missing = [n for n in ("manifest.csv", "source.npz", "plans") if not os.path.exists(os.path.join(bench_dir, n))]
     if missing:
@@ -117,33 +124,45 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     bad = sorted(set(walls) - {"rigid", "xi18"})
     if bad:
         raise ValueError("unknown wall condition(s) %s: use rigid and xi18" % ", ".join(bad))
-    have = {r["split"] for r in load_manifest(bench_dir)}
+    manifest = load_manifest(bench_dir)
+    have = {r["split"] for r in manifest}
     bad = sorted(set(splits) - have)
     if bad:
         raise ValueError("unknown split(s) %s: the manifest has %s" % (", ".join(bad), ", ".join(sorted(have))))
-    src = np.load(os.path.join(bench_dir, "source.npz"))
-    f, Q = src["f"], src["Q"]
+    with np.load(os.path.join(bench_dir, "source.npz")) as src:
+        f, Q = src["f"], src["Q"]
+    if not (np.isfinite(f).all() and np.isfinite(Q).all()):
+        raise ValueError("source.npz contains nonfinite frequencies or amplitudes")
     band = np.where((f >= F_LO) & (f <= F_HI))[0]
     fb = f[band]
     ftap = 0.5 - 0.5 * np.cos(np.pi * np.clip((fb - F_LO) / 80.0, 0, 1) * np.clip((F_HI - fb) / 150.0, 0, 1))
     taper = np.zeros(len(f))
     taper[band] = ftap
-    man = [r for r in load_manifest(bench_dir) if r["split"] in splits and (plans is None or r["plan"] in plans)]
+    man = [r for r in manifest if r["split"] in splits and (plans is None or r["plan"] in plans)]
     rows = []
     for seed in sorted({r["plan"] for r in man}):
         plan = load_plan(bench_dir, seed)
         dt = 1.0 / float(plan["fs"])
         for w in walls:
             trace = plan["pressure_" + w].astype(float)
+            if not np.isfinite(trace).all():
+                raise ValueError(f"plan {seed} {w} contains nonfinite reference pressure")
             n = trace.shape[0]
             trace = np.fft.irfft(np.fft.rfft(trace, NFFT, axis=0) * taper[:, None], NFFT, axis=0)[:n]
             for r in (r for r in man if r["plan"] == seed):
                 a = r["array"]
                 mics, centre = plan["microphones"][4 * a:4 * a + 4], plan["centres"][a]
                 G = np.asarray(transfer(plan, w, a, fb, r["first_length_m"] + L_EXTRA))
+                context = f"plan {seed} {w} array {a}"
+                if G.shape != (4, len(fb)):
+                    raise ValueError(f"{context} expected transfer shape (4, {len(fb)}), got {G.shape}")
+                if not np.issubdtype(G.dtype, np.number) or not np.isfinite(G).all():
+                    raise ValueError(f"{context} requires finite numeric transfer values")
                 g = np.zeros((4, len(f)), complex)
                 g[:, band] = G * ftap
                 ym = np.fft.irfft(Q[None] * g, NFFT)[:, :n]
+                if not np.isfinite(ym).all():
+                    raise ValueError(f"{context} produced nonfinite pressure")
                 row = dict(split=r["split"], plan=seed, walls=w, array=a, los=r["los"], first_kind=r["first_kind"])
                 for name, after in (("early", W_EARLY), ("win", W_AFTER)):
                     win = window(n, int((r["t_first_s"] - W_BEFORE) / dt), int((r["t_first_s"] + after) / dt))
@@ -152,7 +171,9 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
                     silent = not np.any(np.abs(Xm) > 1e-30)
                     row["az_fdtd_" + name] = srp_az(Xf, f, mics[:, :2], centre)
                     row["az_model_" + name] = None if silent else srp_az(Xm, f, mics[:, :2], centre)
-                    if name == "win":
+                    if name == "early":
+                        row["early_db"] = None if silent else band_db(Xm, f, BANDS[-1]) - band_db(Xf, f, BANDS[-1])
+                    else:
                         row["silent"] = silent
                         row["db"] = None if silent else [band_db(Xm, f, b) - band_db(Xf, f, b) for b in BANDS]
                         row["ipd_deg"] = None if silent else ipd_err(Xf, Xm, f)
@@ -193,22 +214,29 @@ def summary(rows):
                 e = np.abs(d)
                 da = np.array([abs(wrap(r["az_model_early"] - r["az_fdtd_early"])) for r in sel
                                if r["az_model_early"] is not None])
+                # Stored angles can carry roundoff from the conversion to degrees.
+                within = np.count_nonzero(np.round(da, 12) <= 5)
                 out.append("%-4s %-5s %-4s %3d arrays: silent %d; level |err| median %.2f p90 %.2f max %.2f dB, mean "
                            "%+.2f dB, > 3 dB %d, > 6 dB %d; early direction within 5 deg %d" % (
                                sp, w, part, len(sel), len(sel) - len(d), np.median(e), np.percentile(e, 90), e.max(),
-                               d.mean(), np.sum(e > 3), np.sum(e > 6), np.sum(da <= 5)))
+                               d.mean(), np.sum(e > 3), np.sum(e > 6), within))
     return "\n".join(out)
 
 
 def package_transfer(preset="fast", kinds=None, device=None, **params):
-    """transfer function of this package for evaluate(): the sum of all path kinds, or only of the kinds given (if
-    they hold no double, third- or fourth-order diffraction, the BTM terms are not computed); params override
-    parameters of the preset (e.g. fourth_order=True)."""
+    """Build a transfer function for evaluate. Sum the selected path kinds or all by default.
+
+    Selecting d5 enables shortest_fifth. Other parameters override the preset.
+    """
     from diffractroom import MicArray, Room
     cache = {}
     extra = dict(params)
-    if kinds is not None and not {"d2", "d3", "d4"} & set(kinds):
-        extra.setdefault("double_diffraction", "utd")
+    if kinds is not None:
+        if "d5" in kinds:
+            if not extra.setdefault("shortest_fifth", True):
+                raise ValueError("d5 requires shortest_fifth=True")
+        elif not {"d2", "d3", "d4"} & set(kinds) and not extra.get("shortest_fifth"):
+            extra.setdefault("double_diffraction", "utd")
 
     def transfer(plan, walls, array, freqs, lmax):
         key = (plan["seed"], walls)
