@@ -84,6 +84,7 @@ class _Scattered:
         axes = np.max(np.abs(scaled @ basis.T), axis=0) > self.tol + np.abs(basis) @ error
         self.basis = basis[axes].T
         self.normals = basis[~axes].T
+        self.residual = np.max(np.abs(scaled @ self.normals), axis=0)
         coords = scaled @ self.basis
         self.order = order
         if coords.shape[1] == 1:
@@ -122,7 +123,7 @@ class _Scattered:
         q = delta @ self.basis
         magnitude = np.maximum(np.abs(points[~snapped]), np.abs(recorded[~snapped]))
         error = self._resolution(magnitude, second[~snapped, None], precision)
-        tol = self.tol + error @ np.abs(self.normals)
+        tol = self.tol + self.residual + error @ np.abs(self.normals)
         if q.shape[1] == 0 or np.any(np.abs(delta @ self.normals) > tol):
             raise ValueError("positions must lie in the measured line or plane")
         if q.shape[1] == 1:

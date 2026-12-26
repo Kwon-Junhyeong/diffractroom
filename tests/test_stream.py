@@ -1688,6 +1688,17 @@ def test_scattered_local_weights(distant):
         ResponseGrid(p, h, layout="scattered", max_distance=.01).sample(q)
 
 
+def test_scattered_rounded_line_through_origin():
+    t = .02 * (np.arange(18) - 8.5)
+    p = ([0., 0., 1.4] + t[:, None] * [.8, .6, 0.]).astype(np.float32)
+    h = np.eye(len(p))
+    grid = ResponseGrid(p, h, layout="scattered", max_distance=.011)
+    q = p[8:10].mean(axis=0)
+    np.testing.assert_allclose(grid.sample(q), h[8:10].mean(axis=0), atol=1e-6)
+    with pytest.raises(ValueError, match="line or plane"):
+        grid.sample(q + [0., .00001, 0.])
+
+
 def test_scattered_rounded_edge():
     p = np.array([[1., 1.2, 1.], [1.2, 1.2, 1.], [1., 2.2, 1.]])
     grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.101)
