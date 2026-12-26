@@ -242,7 +242,7 @@ class Auralizer:
         (distance). A wall between positions or a change in direct visibility
         triggers an update even for a smaller move.
     cache : int, optional
-        Number of response sets kept.
+        Number of response sets kept. Simulated responses take priority over recordings.
     background : bool, optional
         Compute new responses in a worker thread. Skip queued poses superseded by a move beyond tol.
     track_paths : bool, optional
@@ -321,6 +321,7 @@ class Auralizer:
         self.cache_size = int(cache)
         self.computed = 0
         self._cache = OrderedDict()
+        self._recordings = OrderedDict()
         self._cache_lock = threading.Lock()
         self._lock = threading.Lock()             # Room response calculations share state
         self._pool = _Worker() if background else None
@@ -501,6 +502,12 @@ class Auralizer:
             If the source is missing.
         """
         s = self._src.pop(name)
+        if "measured" in s:
+            token = s["measured"][1]
+            with self._cache_lock:
+                for key in list(self._recordings):
+                    if key[0] is token:
+                        del self._recordings[key]
         _cancel_grid(s)
         pending = s["pending"]
         if pending is not None:
@@ -525,13 +532,14 @@ class Auralizer:
             raise ValueError("set_array first")
         if not self.cache_size:
             raise ValueError("preload requires a positive cache size")
+        recordings = self._sample_recordings()
         for s in self._src.values():
             if "measured" in s:
-                self._recording(s)
                 continue
             pos = s["pos"]
             response = self._get(pos.copy(), self._mics.copy())
             self._check_reuse(pos, response.source, response.microphones)
+        self._store_recordings(recordings)
 
     def _regions(self, mics):
         # Crossing the extension of a wall can change the illuminated face of its edge.
@@ -1165,9 +1173,10 @@ class Auralizer:
         if n == 0:
             return out
         updates, requests = [], []
-        for s in self._src.values():
+        recordings = self._sample_recordings()
+        for name, s in self._src.items():
             if "measured" in s:
-                current = self._recording(s)
+                current = recordings[name]
                 running = pending = None
             else:
                 active, distance, running, pending = self._responses(s)
@@ -1192,6 +1201,7 @@ class Auralizer:
                 w = (np.arange(n) + 0.5) / n
                 y = self._conv(x, previous.response.h, nfft, n) * (1 - w) + y * w
             out += y
+        self._store_recordings(recordings)
         for s, cursor, hist, previous, current, running, pending in updates:
             s["i"], s["hist"], s["previous"], s["active"] = cursor, hist, previous, current
             s["target"] = s["pos"], self._mics
@@ -1441,20 +1451,38 @@ class Auralizer:
                 return _Response(h, pos.copy(), self._mics.copy(), None, interpolated=True)
         return None
 
+    def _sample_recordings(self):
+        # A rejected position must leave the prepared route and playback cursors intact.
+        return {name: self._recording(s) for name, s in self._src.items() if "measured" in s}
+
     def _recording(self, s):
         sample, token = s["measured"]
         active = s["active"]
-        if active is not None and np.array_equal(active.response.microphones, self._mics):
-            return active
         key = token, self._mic_dtype, self._mics.tobytes()
-        response = self._cached(key)
+        if active is not None and active.response.token == key:
+            return active
+        with self._cache_lock:
+            response = self._recordings.get(key)
         if response is None:
             if self.room is not None:
                 self._check_pose(s["pos"])
             h = sample(self._mics.astype(self._mic_dtype, copy=False))
-            response = _Response(h, s["pos"], self._mics, None, interpolated=True)
-            self._store(key, response)
+            response = _Response(h, s["pos"], self._mics, None, interpolated=True, token=key)
         return _Active(response, self._sample, self._sample)
+
+    def _store_recordings(self, recordings):
+        if not recordings or not self.cache_size:
+            return
+        with self._cache_lock:
+            available = self.cache_size - len(self._cache)
+            if not available:
+                return
+            for active in recordings.values():
+                r = active.response
+                self._recordings[r.token] = r
+                self._recordings.move_to_end(r.token)
+                if len(self._recordings) > available:
+                    self._recordings.popitem(last=False)
 
     def _responses(self, s):
         """Keep completed responses available until all sources have rendered the block."""
@@ -1614,3 +1642,5 @@ class Auralizer:
             self._cache[key] = response
             while len(self._cache) > self.cache_size:
                 self._cache.popitem(last=False)
+            while len(self._cache) + len(self._recordings) > self.cache_size:
+                self._recordings.popitem(last=False)

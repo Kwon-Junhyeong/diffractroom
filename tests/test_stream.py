@@ -1751,6 +1751,52 @@ def test_measured_sources_have_separate_caches_and_retry_failed_blocks():
         np.testing.assert_allclose(player.step(5)[0], signal[20:25] + signal[:5], atol=1e-12)
 
 
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("retry", ["step", "preload"])
+def test_measured_failure_preserves_simulation(background, retry):
+    r = Room(np.zeros((40, 40)), cell=.1, backend="numpy", use_numba=False, double_diffraction="utd",
+             max_reflections=0, diffraction_reflections=0)
+    mic = [1.48, 1., 1.]
+    src = [.2, 1., 1.]
+    signal = np.eye(1, 80)[0]
+    options = dict(fs=FS, duration=.01, fmax=3000)
+    expected = r.rir(src, mic, **options)
+    with Auralizer(r, cache=3, background=background, **options) as player:
+        player.add_source("sim", src, signal)
+        for end in (2., 1.5):
+            grid = ResponseGrid([[1., 1., 1.], [end, 1., 1.]], np.eye(2, 80))
+            player.add_measured_source(end, [.4, 1., 1.], .02 * signal, grid)
+            expected += .02 * grid.sample(mic)
+        if background:
+            player.set_array(mic)
+            player.preload()
+        player.set_array([1.8 if background else 1.524, 1., 1.])
+        with pytest.raises(ValueError, match="within"):
+            if retry == "step":
+                player.step(80)
+            else:
+                player.preload()
+        assert player.computed == int(background)
+        player.set_array(mic)
+        np.testing.assert_allclose(player.step(80), expected, atol=1e-12)
+        assert player.response("sim")["position_error"] == 0.
+
+
+def test_measured_playback_preserves_preloaded_route():
+    r = room()
+    poses = np.stack([MICS, MICS + [.04, 0., 0.]])
+    p = np.vstack(poses)
+    with Auralizer(r, fs=FS, duration=.01, fmax=2000, cache=2, interpolate=True, background=True) as player:
+        player.add_measured_source("rec", SRC, [1.], ResponseGrid(p, np.eye(4, 80)))
+        player.add_source("sim", SRC, [1.])
+        assert player.preload_route(poses) == 2
+        for pose in (poses[0], poses[1], poses[0]):
+            player.set_array(pose)
+            player.step(80)
+            assert player.response("sim")["position_error"] == 0.
+        assert player.computed == 2
+
+
 def test_measured_source_configuration():
     p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
     grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")
