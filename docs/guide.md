@@ -62,6 +62,11 @@ arrival times and phase without moving the walls or microphones.
 The tail uses the volume and surface area of the space connected to the source. Microphones in
 disconnected rooms remain silent.
 
+For a source close to a wall, `wall_reflection="spherical"` accounts for the distance
+and frequency dependence of the reflected wave. It applies to vertical walls along
+specular paths and paths with one diffracting edge. It costs more than the default
+`"plane"` model. See [spherical reflections](method.md#spherical-reflections) for the assumptions.
+
 In coupled rooms the decay rate can change over time. Use
 [`diffractroom.tail.decay_fit`](method.md#decay-time) to compare early and late slopes
 in a measured or simulated impulse response. For C50 or C80, pass the time of the first arrival

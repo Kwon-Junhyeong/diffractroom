@@ -373,6 +373,38 @@ lies, has W = 0. The reflection factors become R = 1 + W (R_plane − 1), the co
 four face states (W₀W_n Δ(both) + W₀(1 − W_n) Δ(face 0) + (1 − W₀)W_n Δ(face n)), and the BTM factors T are mixed
 the same way, so that single, double and third-order terms treat each face alike.
 
+### Spherical reflections
+
+With `wall_reflection="spherical"`, the Weyl–van der Pol approximation gives the
+reflection coefficient of a spherical wave at a locally reacting plane. For the
+$e^{-jkL}$ convention, the coefficient is
+
+$$
+Q = R + (1-R) F(w)^*, \qquad
+w = \sqrt{jkL/2}\,(\cos\theta+1/\xi).
+$$
+
+Here $R$ is the plane-wave coefficient, $L$ is the unfolded path length and the
+asterisk denotes complex conjugation. The model evaluates $Q$ at each frequency.
+For multiple wall reflections it uses the same total length for every factor.
+
+At one edge the two legs have lengths $s_1$ and $s_2$. For each face, let $c_1$
+and $c_2$ be the absolute direction cosines of the legs with respect to its normal.
+The reflection terms in the diffraction coefficient use
+
+$$
+\cos\theta = \frac{s_1 c_1 + s_2 c_2}{s_1+s_2}.
+$$
+
+At the reflection boundary both cosines equal the incidence cosine of the
+specular path. The two contributions then use the same $Q$. The regular
+correction averages $\Delta$ in both directions and uses the smaller face
+weight of the two legs, including along the extension of a wall.
+
+This extension to a wedge is an approximation. It applies to vertical walls on
+specular paths and paths with one diffracting edge. Floor and ceiling reflections,
+higher diffraction orders and the diffuse tail keep their default models.
+
 ## Diffuse tail
 
 Only cells connected to the source through open edges contribute to the volume V and surface
