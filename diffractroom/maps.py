@@ -935,7 +935,61 @@ def _grid_centres(seg, cell, ext, origin_scale):
     return lo, xc, yc, eps
 
 
-def _rasterize_outlines(seg, sizes, cell, margin, fill_outside, origin_scale):
+def _cover_outline(occ, edges, lo, cell, origin_scale):
+    """Fill the cells with a positive area inside one solid, including nested loops."""
+    # Work in cell units. Rotation or subtracting the world origin can move
+    # an edge on a grid line a few ulps into a neighbouring cell.
+    scale = max(origin_scale, *np.abs(lo), cell * max(occ.shape))
+    tol = 8 * np.finfo(float).eps * scale / cell
+
+    def snap(x):
+        nearest = round(x)
+        return nearest if abs(x - nearest) <= tol else x
+
+    points = (edges.reshape(-1, 2) - lo) / cell
+    lines = []
+    events = {}
+    for x0, y0, x1, y1 in points.reshape(-1, 4).tolist():
+        x0, y0, x1, y1 = snap(x0), snap(y0), snap(x1), snap(y1)
+        if y0 == y1:
+            continue
+        if y0 > y1:
+            x0, y0, x1, y1 = x1, y1, x0, y0
+        events.setdefault(y0, []).append(len(lines))
+        events.setdefault(y1, []).append(len(lines))
+        lines.append((x0, y0, (x1 - x0) / (y1 - y0)))
+
+    # The active edges change at vertex heights. Vertical edges alone give
+    # the same intervals in every row between two consecutive heights.
+    levels = sorted(events)
+    active = set()
+    filled = False
+    for low, high in zip(levels, levels[1:]):
+        active.symmetric_difference_update(events[low])
+        if not active:
+            continue
+        spans = [lines[index] for index in active]
+        first, stop = math.floor(low), math.ceil(high)
+        step = 1 if any(slope for _, _, slope in spans) else stop - first
+        for row in range(first, stop, step):
+            bottom, top = max(row, low), min(row + step, high)
+            crossings = set()
+            for x, y, slope in spans:
+                ends = (x + slope * (bottom - y), x + slope * (top - y))
+                crossings.symmetric_difference_update([ends])
+            # Pair crossings at mid-height for the interior. The projection
+            # of each edge also bounds solid area, even if edges cross in the row.
+            pairs = sorted(crossings, key=sum)
+            for (a, b), (c, d) in zip(pairs[::2], pairs[1::2], strict=True):
+                left = math.floor(snap(min(a, b, c, d)))
+                right = math.ceil(snap(max(a, b, c, d)))
+                if left < right:
+                    occ[row:row + step, left:right] = 1
+                    filled = True
+    return filled
+
+
+def _rasterize_outlines(seg, sizes, cell, margin, fill_outside, origin_scale, conservative=False):
     cell = _size("cell", cell)
     margin = _size("margin", margin, allow_zero=True)
     lo, xc, yc, eps = _grid_centres(seg, cell, margin, origin_scale)
@@ -950,6 +1004,10 @@ def _rasterize_outlines(seg, sizes, cell, margin, fill_outside, origin_scale):
         _, degrees = np.unique(points, axis=0, return_counts=True)
         if (degrees % 2).any():
             raise ValueError(f"wall outline {index} is open: segment endpoints must coincide")
+        if conservative:
+            if not _cover_outline(occ, edges, lo, cell, origin_scale):
+                raise ValueError(f"wall outline {index} has no interior area")
+            continue
         x, y = points.T
         i, j = np.searchsorted(xc, [x.min(), x.max()])
         k, stop = np.searchsorted(yc, [y.min(), y.max()])

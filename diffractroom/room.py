@@ -537,7 +537,7 @@ class Room:
 
     @classmethod
     def from_wall_outlines(cls, outlines, cell=0.2, margin=0.4, fill_outside=True, *,
-                           yaw=0., origin=(0., 0.), **kwargs):
+                           yaw=0., origin=(0., 0.), conservative=False, **kwargs):
         """Fill closed wall sections without adding thickness to their faces.
 
         Parameters
@@ -545,8 +545,9 @@ class Room:
         outlines : iterable of arrays of shape (N, 4)
             One array of segments (x0, y0, x1, y1) in metres per solid wall.
             Each array must form closed loops with matching endpoints. Segment
-            order and direction do not matter. Nested loops form holes within
-            a solid. Separate solids may overlap.
+            order and direction do not matter. A point inside an odd number of
+            loops in one array is solid, so nested loops form holes. Use
+            separate arrays for solids whose overlap should remain solid.
         cell : float, optional
             Grid spacing in metres.
         margin : float, optional
@@ -558,21 +559,28 @@ class Room:
             it from the wall edges as in `Room.from_segments`.
         origin : (float, float), optional
             World position of a grid vertex in metres.
+        conservative : bool, optional
+            By default a cell is solid if its centre is inside the wall. A thin
+            section can disappear between cell centres. With True, mark every
+            cell that overlaps the wall interior by a positive area. Contact
+            along a grid line or at a vertex alone does not count. This can
+            narrow or close a doorway. Check the resulting clearance.
         **kwargs
             Arguments of `Room`.
 
         Returns
         -------
         Room
-            Cells with centres inside a wall are solid from floor to ceiling.
-            A narrow part of a wall can disappear between cell centres.
+            Solid cells extend from floor to ceiling.
 
         Raises
         ------
         ValueError
-            If an outline is open, contains no cell centres or has invalid
+            If an outline is open, covers no cells under the chosen rule or has invalid
             coordinates, or if `fill_outside` leaves no enclosed space.
         """
+        if not isinstance(conservative, (bool, np.bool_)):
+            raise ValueError("conservative must be a boolean")
         groups = [np.asarray(w, float) for w in outlines]
         if not groups or any(w.ndim != 2 or not len(w) or w.shape[1] != 4 for w in groups):
             raise ValueError("supply a nonempty (N, 4) segment array for each wall outline")
@@ -580,10 +588,12 @@ class Room:
         if not np.isfinite(lines).all():
             raise ValueError("wall outlines must be finite")
         sizes = [len(w) for w in groups]
-        return cls._from_lines(lines, sizes, cell, None, margin, fill_outside, yaw, origin, kwargs)
+        return cls._from_lines(lines, sizes, cell, None, margin, fill_outside, yaw, origin, kwargs,
+                               conservative=conservative)
 
     @classmethod
-    def _from_lines(cls, segments, sizes, cell, thickness, margin, fill_outside, yaw, origin, kwargs):
+    def _from_lines(cls, segments, sizes, cell, thickness, margin, fill_outside, yaw, origin, kwargs, *,
+                    conservative=False):
         auto = isinstance(yaw, str) and yaw == "auto"
         rotation = None if auto else _rotation(yaw)
         anchor = np.asarray(origin, float)
@@ -604,7 +614,7 @@ class Room:
         if sizes is None:
             occ, corner = _rasterize_segments(segments, cell, thickness, margin, fill_outside, scale)
         else:
-            occ, corner = _rasterize_outlines(segments, sizes, cell, margin, fill_outside, scale)
+            occ, corner = _rasterize_outlines(segments, sizes, cell, margin, fill_outside, scale, conservative)
         origin = anchor + (corner if rotation is None else rotation @ corner)
         return cls(occ, cell=cell, origin=origin, yaw=yaw, **kwargs)
 

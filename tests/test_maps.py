@@ -870,15 +870,78 @@ def test_wall_outlines_preserve_door_width(angle):
     assert r.geometry.occ[1:-1, 1:-1].sum() == 200
 
 
-def test_wall_outlines_holes_and_overlaps():
+@pytest.mark.parametrize("conservative", [False, True])
+def test_wall_outlines_holes_and_overlaps(conservative):
     shell = np.vstack((_rectangle_edges(0., 0., 4., 4.), _rectangle_edges(.25, .25, 3.5, 3.5)))
     partition = _rectangle_edges(.1, 1., 2.15, .25)
     r = Room.from_wall_outlines([shell[::-1], partition[:, [2, 3, 0, 1]]], cell=.25,
-                                backend="numpy", double_diffraction="utd")
+                                conservative=conservative, backend="numpy", double_diffraction="utd")
     assert r.floor_area == pytest.approx(3.5**2 - 2. * .25)
     assert not r.is_free((.125, 1.125))
     assert r.is_free((.375, 1.375))
     assert not r.is_free((.375, 1.125))
+
+
+def test_wall_outlines_thin_partition_blocks_sound():
+    shell = np.vstack((_rectangle_edges(-3.1, -2.1, 6.2, 4.2), _rectangle_edges(-2.9, -1.9, 5.8, 3.8)))
+    # A 4 cm panel joins the thick ends of the partition between two columns of cell centres.
+    xy = np.array([[-.1, -2.1], [.1, -2.1], [.1, -.45], [.02, -.45], [.02, .45], [.1, .45],
+                   [.1, 2.1], [-.1, 2.1], [-.1, .45], [-.02, .45], [-.02, -.45], [-.1, -.45]])
+    walls = [shell, np.column_stack((xy, np.roll(xy, -1, axis=0)))]
+    options = dict(cell=.05, backend="numpy", double_diffraction="utd", use_numba=False)
+    centre = Room.from_wall_outlines(walls, **options)
+    covered = Room.from_wall_outlines(walls, conservative=True, **options)
+    src, mic = (-1, 0, 1.4), (1, 0, 1.4)
+    assert centre.route_clearance([src, mic])[0] == pytest.approx(.45)
+    assert centre.first_arrival(src, mic, check_model=False)["length"] == pytest.approx(2.)
+    assert covered.route_clearance([src, mic])[0] == 0.
+    assert covered.first_arrival(src, mic) is None
+    np.testing.assert_array_equal(covered.transfer(src, [mic], [500., 1000.], lmax=2.01), [[0., 0.]])
+
+
+@pytest.mark.parametrize("half_width, clearance", [(.45, .45), (.425, .4), (.04, 0.)])
+def test_conservative_outlines_doorway(half_width, clearance):
+    walls = [_rectangle_edges(-2., -.1, 2. - half_width, .2),
+             _rectangle_edges(half_width, -.1, 2. - half_width, .2)]
+    angle = .47
+    transform = np.array([[np.cos(angle), np.sin(angle)], [-np.sin(angle), np.cos(angle)]])
+    anchor = np.array([500000., 9000000.])
+    moved = [(s.reshape(-1, 2) @ transform + anchor).reshape(-1, 4) for s in walls]
+    room = Room.from_wall_outlines(moved, cell=.05, origin=anchor, yaw="auto", margin=1.5, conservative=True,
+                                   fill_outside=False, backend="numpy", double_diffraction="utd")
+    path = np.array([[0., -.5], [0., .5]]) @ transform + anchor
+    assert room.route_clearance(path)[0] == pytest.approx(clearance)
+    assert room.line_of_sight(*path) == (clearance > 0)
+
+
+def test_conservative_outlines_exclude_edge_and_vertex_contact():
+    xy = np.array([[0., 0.], [.6, .6], [0., .6]])
+    triangle = np.column_stack((xy, np.roll(xy, -1, axis=0)))
+    opts = dict(cell=.1, margin=.2, fill_outside=False, backend="numpy", double_diffraction="utd")
+    room = Room.from_wall_outlines([triangle], conservative=True, **opts)
+    expected = np.zeros((10, 10), np.uint8)
+    expected[2:8, 2:8] = np.tri(6)
+    np.testing.assert_array_equal(room.geometry.occ[1:-1, 1:-1], expected)
+    thin = _rectangle_edges(.01, .02, .01, .01)
+    room = Room.from_wall_outlines([thin], conservative=True, **opts)
+    assert room.geometry.occ[1:-1, 1:-1].sum() == 1
+    with pytest.raises(ValueError, match="conservative"):
+        Room.from_wall_outlines([triangle], conservative="False", **opts)
+
+
+def test_conservative_outlines_crossing_loops():
+    xy = np.array([[0., 0.], [.4, 0.], [1.4, 1.], [1., 1.]])
+    up = np.column_stack((xy, np.roll(xy, -1, axis=0)))
+    down = up.copy()
+    down[:, [1, 3]] = 1. - down[:, [1, 3]]
+    opts = dict(cell=.1, fill_outside=False, conservative=True, backend="numpy", double_diffraction="utd")
+    single = Room.from_wall_outlines([np.vstack((up, down))], **opts)
+    separate = Room.from_wall_outlines([up, down], **opts)
+    for room in (single, separate):
+        assert room.is_free((.65, .05))
+        assert not room.is_free((.05, .05))
+    assert single.is_free((.65, .45))
+    assert not separate.is_free((.65, .45))
 
 
 def test_wall_outlines_oblique():
