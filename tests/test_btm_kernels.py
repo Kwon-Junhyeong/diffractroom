@@ -208,6 +208,9 @@ def test_fifth_order_pairs(integral):
     f = [200., 550., 1000.]
     ref = Room(occ, **opts).transfer(s, mics, f, lmax=10., dtype=dt, components=True)["d5"]
     paths = Room(occ, btm_kernel=name, **opts).prepare(s, mics, lmax=10.)
+    work = paths.estimate(f, channel_batch=2)
+    _, actual = paths.transfer(f, dtype=dt, profile=True, channel_batch=2)
+    assert actual["integration"] == work["integration"]
     parts, info = paths.transfer(f, dtype=dt, components=True, profile=True, channel_batch=2, block_size=1)
     assert info["btm_blocks"][name] > 0 and info["cache_hits"] > 0
     assert np.any(ref) and np.max(abs(parts["d5"] - ref)) <= tol * np.max(abs(ref))
@@ -240,6 +243,7 @@ def test_door(integral):
     for precision, selected in ((dt, name), (other, "torch")):
         parts, stats = paths.transfer(args[2], components=True, dtype=precision, profile=True)
         assert stats["btm_blocks"][selected] > 0
+        assert stats["integration"] == paths.estimate(args[2])["integration"]
         assert stats["fallback"] == (None if precision == dt else "precision")
         np.testing.assert_allclose(parts["d2"], field(name, precision), rtol=1e-5, atol=1e-10)
 

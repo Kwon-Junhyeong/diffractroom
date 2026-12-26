@@ -8,7 +8,7 @@ import numpy as np
 from scipy.special import wofz
 
 from . import impedance
-from .diffraction import _btm_kernel, _sum_rows
+from .diffraction import _btm_kernel, _integration_stats, _sum_rows
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, utd_D
 from .geometry import C_SOUND, _sound_speed
 from .paths import Leg, PathFinder
@@ -849,9 +849,11 @@ class Model:
                            source_directivity=None):
         """Sum paths for receivers at one height, keeping each channel separate."""
         self._check_dtype(dtype)
+        stats = _integration_stats.get()
+        preview = stats is not None and stats.preview
         if self.backend == "torch":
             xp = torch = require_torch()
-            dev = torch.device(self.device)
+            dev = torch.device("cpu" if preview else self.device)
             dt = dtype or (torch.float64 if dev.type == "cpu" else torch.float32)
             ct = torch.complex128 if dt == torch.float64 else torch.complex64
             T = lambda x: torch.tensor(x, dtype=dt, device=dev)
@@ -954,7 +956,7 @@ class Model:
 
         Pz = np.broadcast_to
         sp, ends = select("spec")
-        if sp:
+        if sp and not preview:
             lp = np.array([lg.length for lg in sp])
             C, w, _ = self._legs_arrays([(lg,) for lg in sp])
             L = np.hypot(lp[:, None], dzv[None, :])
@@ -964,7 +966,7 @@ class Model:
             amp = w[:, None] * gain * zfac(frac) / L
             parts["spec"] += phase_sum(amp[m], L[m], factors, **reduction(sp, ends, m))
         d1, ends = select("d1")
-        if d1:
+        if d1 and not preview:
             ds = np.array([l1.length for _, l1, _ in d1])
             dr = np.array([l2.length for _, _, l2 in d1])
             ph = np.array([g.corners[ci].phi(*l2.virt_b) for ci, _, l2 in d1])
@@ -1033,7 +1035,7 @@ class Model:
                 orders = np.array([len(a.walls) + len(b.walls) + len(c.walls) for _, _, a, b, c in d2])
                 remaining = Pz((self.pf.max_order - orders)[:, None], m.shape)
             mu = m & (kd == 0)
-            if mu.any():
+            if not preview and mu.any():
                 L1 = (s1 * s2 * sinb ** 2 / (s1 + s2))[mu]
                 L2 = (s3 * (s1 + s2) * sinb ** 2 / (s1 + s2 + s3))[mu]
                 spread = ((1 / s1) * np.sqrt(s1 / (s2 * (s1 + s2))) * np.sqrt((s1 + s2) / (s3 * (s1 + s2 + s3))))[mu]

@@ -102,7 +102,17 @@ def test_prepared_sweeps(backend, monkeypatch):
             prepared.transfer(freqs, cache_bytes=size)
     with pytest.raises(ValueError, match="limit"):
         prepared.path_transfers(freqs, limit=0)
+    work = prepared.estimate(freqs, components=True)
+    assert work["frequencies"] == len(freqs) and work["max_frequency"] == max(freqs)
+    assert work["integration"] == prepared.estimate([max(freqs)])["integration"]
+    for bad in ([], [np.nan], [[100.]]):
+        with pytest.raises(ValueError, match="freqs"):
+            prepared.estimate(bad)
+    with pytest.raises(ValueError, match="channel_batch"):
+        prepared.estimate(freqs, channel_batch=0)
     actual, info = prepared.transfer(freqs, block_size=2, components=True, profile=True)
+    assert work["output_bytes"] == info["output_bytes"]
+    assert work["integration"] == info["integration"]
     batched = prepared.transfer(freqs, block_size=2, components=True, channel_batch=3)
     for k, expected in reference.items():
         np.testing.assert_allclose(batched[k], expected, atol=1e-12, rtol=1e-10)
@@ -125,6 +135,40 @@ def test_prepared_sweeps(backend, monkeypatch):
     np.testing.assert_allclose(sum(p["transfer"] for p in paths), sum(reference.values()), atol=1e-12)
     np.testing.assert_allclose(prepared.transfer(freqs), sum(reference.values()), atol=1e-12)
     assert not prepared.transfer([0., -1.]).any()
+
+
+def test_estimate_includes_refined_pairs_and_triples(monkeypatch):
+    pytest.importorskip("torch")
+    from diffractroom import diffraction
+
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    s = [.425, .68, 1.25]
+    m = [[1.175, .84 + dy, 1.25] for dy in (-1e-6, 0., 1e-6)]
+    room = Room(occ, cell=.02, btm_span=.5, btm_ppw=6, device="cpu", use_numba=False,
+                reflected_triples=True, match_reflection_order=True, max_reflections=2)
+    paths = room.prepare(s, m, lmax=1.31)
+    f = [500., 1000., 1500.]
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail("estimate must not allocate integration grids")
+
+        for name in ("_edge_grid", "_btm2_block", "_btm3_block"):
+            patch.setattr(diffraction, name, unexpected)
+        estimate = paths.estimate(f, channel_batch=3)
+        low = paths.estimate([200., 500.], channel_batch=3)
+    result, stats = paths.transfer(f, channel_batch=3, profile=True)
+    assert estimate["output_bytes"] == result.nbytes
+    assert estimate["integration"] == stats["integration"]
+    for name in ("btm2", "btm3"):
+        grid = estimate["integration"][name]
+        assert grid["rows"] > 0
+        assert 0 < grid["max_block_points"] <= grid["points"]
+        assert low["integration"][name]["points"] < grid["points"]
+    _, repeated = paths.transfer(f, channel_batch=3, block_size=1, cache_bytes=0, profile=True)
+    for name, grid in estimate["integration"].items():
+        assert repeated["integration"][name]["points"] == len(f) * grid["points"]
 
 
 def test_prepared_length_limit_and_wall():

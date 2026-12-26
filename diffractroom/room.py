@@ -13,7 +13,7 @@ import numpy as np
 from scipy import ndimage
 
 from . import presets as _presets
-from .diffraction import _BinCache, _kernel_counts, require_torch
+from .diffraction import _BinCache, _integration_stats, _IntegrationStats, require_torch
 from .floorplan import CELL, _whole, random_floorplan
 from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
 from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
@@ -1969,6 +1969,52 @@ class PreparedPaths:
         _check_directivity(source_directivity)
         return self._group(limit, f, dtype, source_directivity)
 
+    def estimate(self, freqs, *, components=False, channel_batch=1):
+        """Count integration points and output bytes for one frequency sweep.
+
+        Parameters
+        ----------
+        freqs : array_like, shape (F,)
+            Frequencies in Hz. The highest frequency sets the edge grid.
+        components : bool, optional
+            Include one output array per path kind.
+        channel_batch : int, optional
+            Maximum number of microphones processed together, as in transfer.
+
+        Returns
+        -------
+        dict
+            output_bytes counts the returned arrays. integration gives rows,
+            points and max_block_points for two- and three-edge integrals. A row
+            is one integral for one height image. Points include candidates
+            outside the path length limit. The largest block counts grid points
+            processed together, before any filtering.
+
+        Notes
+        -----
+        Uses the stored paths and computes the grid sizes on the CPU without
+        evaluating the integrals. Splitting the sweep can repeat work when
+        binned responses do not fit in the cache.
+        """
+        f, _ = self._room._transfer_params(freqs, self._lmax, None)
+        channel_batch = _batch_size(channel_batch)
+        model = self._room.model
+        peak = float(f.max())
+        size = len(self._mics) * len(f) * np.dtype(complex).itemsize
+        stats = _IntegrationStats(preview=True)
+        if model.btm and peak >= 1.:
+            token = _integration_stats.set(stats)
+            try:
+                with self._room._lock:
+                    for i in _channel_groups(self._mics, channel_batch):
+                        model._transfer_channels([peak], self._source, self._mics[i.start, 2],
+                                                 tuple(self._paths[i]), self._lmax, None)
+            finally:
+                _integration_stats.reset(token)
+        if components:
+            size *= len(model.components)
+        return dict(frequencies=len(f), max_frequency=peak, output_bytes=size, integration=stats.grids)
+
     def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20,
                  channel_batch=1, source_directivity=None):
         """Evaluate the stored paths at new frequencies.
@@ -2020,14 +2066,14 @@ class PreparedPaths:
         if block_size < len(f) and cache_bytes and self._room.model.btm:
             cache = _BinCache(int(cache_bytes))
         if profile:
-            counts = dict(torch=0, numba=0, triton=0)
-            token = _kernel_counts.set(counts)
+            stats = _IntegrationStats()
+            token = _integration_stats.set(stats)
             start = perf_counter()
         try:
             result = self._evaluate(f, components, dtype, int(block_size), cache, channel_batch, source_directivity)
         finally:
             if profile:
-                _kernel_counts.reset(token)
+                _integration_stats.reset(token)
         if not profile:
             return result
         elapsed = perf_counter() - start
@@ -2038,14 +2084,15 @@ class PreparedPaths:
             cpu = torch.device(model.device).type == "cpu"
             precision = str(dtype or (torch.float64 if cpu else torch.float32)).split(".")[-1]
         fallback = None
-        if counts["torch"] and model.btm_kernel != "torch":
+        if stats.blocks["torch"] and model.btm_kernel != "torch":
             native = "float64" if model.btm_kernel == "numba" else "float32"
             fallback = "precision" if precision != native else "grid size"
         size = sum(v.nbytes for v in result.values()) if components else result.nbytes
         return result, dict(prepare_seconds=self._seconds, transfer_seconds=elapsed, output_bytes=size,
                             backend=model.backend, device=str(model.device), precision=precision,
                             search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
-                            btm_blocks=counts, fallback=fallback, cache_hits=cache.hits if cache else 0,
+                            btm_blocks=stats.blocks, integration=stats.grids, fallback=fallback,
+                            cache_hits=cache.hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
 
     def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity):
