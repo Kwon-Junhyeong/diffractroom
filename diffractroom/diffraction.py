@@ -11,11 +11,6 @@ from scipy.special import fresnel
 
 from .geometry import C_SOUND, GRAZE
 
-try:
-    import torch
-except ImportError:
-    torch = None
-
 NU_W = 2.0 / 3.0                          # pi divided by the exterior angle
 _kernel_counts = ContextVar("btm2_counts", default=None)
 _E_P4 = complex(math.cos(math.pi / 4), math.sin(math.pi / 4))
