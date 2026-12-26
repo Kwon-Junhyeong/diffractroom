@@ -163,9 +163,28 @@ requested point. Keep measurements on opposite sides of a wall in separate grids
 `grid.sample_aligned(points, source, fs, room=room)` aligns the first arrivals
 before interpolation. Give the source position in metres and the sampling rate
 in Hz. With a room, the sampler follows the shortest path around walls. Omit
-`room` for unobstructed paths. With scattered positions and a room, a wall between
-the requested point and a contributing microphone also prevents interpolation.
-Check both methods against recordings left out of the grid.
+`room` for unobstructed paths. When a room is supplied, both `sample` and
+`sample_aligned` reject interpolation across a wall between the requested point and
+a contributing microphone. Check both methods against recordings left out of the grid.
+
+### Playback from recordings
+
+To move microphones through a measured sound field, create `Auralizer(fs=fs, duration=duration)`.
+Use the sampling rate of the recordings and set `duration` to their sample count divided
+by `fs`. No floor plan is required.
+
+Register each fixed source with `add_measured_source(name, position, signal, grid)`.
+The mono input signal and the impulse responses in `grid` must share a sampling rate.
+Use `align=True` if the recordings have a common time reference. For each block,
+set the microphone coordinates with `set_array` and call `step`. Consecutive blocks
+crossfade between the responses at the two positions.
+
+The renderer samples the grid synchronously whenever the array moves. If a position
+falls outside the measured region, correct the position and retry the block. No
+source advances on a failed block. To mix recorded and simulated sources, supply a
+`Room` to `Auralizer` and register the simulated sources with `add_source`. The
+room provides geometry for the recordings. Synthetic reflections, source directivity
+and the diffuse tail apply only to simulated sources.
 
 ## Moving sources and microphones
 

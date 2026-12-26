@@ -8,6 +8,7 @@ third digit does not.
 
 ### Added
 
+- Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
 - Interpolate irregular microphone measurements with `ResponseGrid(layout="scattered")`.
   Set `max_distance` to limit how far the sampler can reach across gaps.
 - Preserve thin partitions with `Room.from_wall_outlines(outlines, conservative=True)`.
@@ -15,7 +16,8 @@ third digit does not.
 
 ### Changed
 
-- Batch arrival alignment across microphone positions in `ResponseGrid.sample_aligned`.
+- Reduce the cost of arrival alignment for individual positions and batches.
+- Reject interpolation across walls when a room is supplied to `ResponseGrid` sampling methods.
 
 ### Fixed
 
