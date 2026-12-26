@@ -253,7 +253,7 @@ class Geometry:
                          np.ascontiguousarray(self.concave, np.int64), np.ascontiguousarray(self._cpos, float))
         return self._arr
 
-    def grazes(self, a, b):
+    def grazes(self, a, b, first=None, last=None):
         """Number of corners that the open segment a-b passes exactly through (within GRAZE): such a leg lies on
         the shadow boundary of the corner and counts 1/2, like a reflection at the end of a wall. Corners at the
         ends of the segment (within 10 GRAZE) do not count: a reflection at the end of a wall has its own 1/2."""
@@ -267,7 +267,12 @@ class Geometry:
         L = math.sqrt(L2)
         s = r @ d / L
         off = np.abs(r[:, 0] * d[1] - r[:, 1] * d[0]) / L
-        return int(np.sum((off < GRAZE) & (s > 10 * GRAZE) & (s < L - 10 * GRAZE)))
+        crossed = (off < GRAZE) & (s > 10 * GRAZE) & (s < L - 10 * GRAZE)
+        # At grazing incidence the intersection can lie far along the wall from its counted end.
+        for end in (first, last):
+            if end is not None:
+                crossed &= np.any(self._cpos != end, axis=1)
+        return int(crossed.sum())
 
     def clear(self, a, b):
         """Test whether the open segment from a to b is clear.

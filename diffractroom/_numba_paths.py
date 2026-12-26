@@ -115,7 +115,7 @@ if AVAILABLE:
         return indices[:count]
 
     @nb.njit(cache=True)
-    def grazes(CP, ax, ay, bx, by):
+    def grazes(CP, ax, ay, bx, by, x0=np.nan, y0=np.nan, x1=np.nan, y1=np.nan):
         dx, dy = bx - ax, by - ay
         L2 = dx * dx + dy * dy
         if L2 < 1e-12:
@@ -126,6 +126,9 @@ if AVAILABLE:
             rx, ry = CP[i, 0] - ax, CP[i, 1] - ay
             s = (rx * dx + ry * dy) / L
             if abs(rx * dy - ry * dx) / L < GRAZE and 10 * GRAZE < s < L - 10 * GRAZE:
+                x, y = CP[i, 0], CP[i, 1]
+                if (x == x0 and y == y0) or (x == x1 and y == y1):
+                    continue
                 c += 1
         return c
 
@@ -248,6 +251,7 @@ if AVAILABLE:
                 d = (imx[i] - W0[k, 0]) * WN[k, 0] + (imy[i] - W0[k, 1]) * WN[k, 1]
                 imx[i + 1], imy[i + 1] = imx[i] - 2 * d * WN[k, 0], imy[i] - 2 * d * WN[k, 1]
             cx, cy = bx, by
+            prev_x, prev_y = np.nan, np.nan
             wgt = 1.0
             rev[0, 0], rev[0, 1] = bx, by
             nr = 1
@@ -293,9 +297,12 @@ if AVAILABLE:
                 if not clear_seg(occ, pin, cell, cx, cy, qx, qy):
                     good = False
                     break
+                end_x, end_y = np.nan, np.nan
                 if end >= 0 and not pair:
+                    end_x, end_y = (W1[k, 0], W1[k, 1]) if end else (W0[k, 0], W0[k, 1])
                     wgt *= 0.5
-                wgt *= 0.5 ** grazes(CP, cx, cy, qx, qy)
+                wgt *= 0.5 ** grazes(CP, cx, cy, qx, qy, prev_x, prev_y, end_x, end_y)
+                prev_x, prev_y = end_x, end_y
                 for _ in range(2 if pair else 1):
                     rev[nr, 0], rev[nr, 1] = qx, qy
                     nr += 1
@@ -303,7 +310,7 @@ if AVAILABLE:
                 j -= 2 if pair else 1
             if not good or not clear_seg(occ, pin, cell, cx, cy, ax, ay):
                 continue
-            wgt *= 0.5 ** grazes(CP, cx, cy, ax, ay)
+            wgt *= 0.5 ** grazes(CP, cx, cy, ax, ay, prev_x, prev_y)
             rev[nr, 0], rev[nr, 1] = ax, ay
             nr += 1
             okv[r] = True

@@ -792,6 +792,24 @@ def test_field_symmetric_in_height(xi):
     assert np.allclose(a, b, rtol=1e-9, atol=1e-12)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_grazing_reflection_counts_a_wall_end_once(compiled):
+    if compiled and not numba_available():
+        pytest.skip("Numba unavailable")
+    occ = np.zeros((40, 40))
+    occ[20:, 20:] = 1
+    r = Room(occ, cell=.2, height=3.2, use_numba=compiled, backend="numpy", double_diffraction="utd")
+    source = [3.9, 5.8, 1.6]
+    offset = np.array([-.3, -.15, 0., .15, .3]) * 1e-6
+    mics = [np.array([3.9 + d, 2.2, 1.6]) for d in offset]
+    for mic in mics[1:-1]:
+        for a, b in [(source, mic), (mic, source)]:
+            spec = [leg for leg in r.paths(a, b)["spec"] if leg.length < 3.8 and leg.walls]
+            assert [leg.weight for leg in spec] == [.5]
+    h = r.transfer(source, np.array(mics), [500., 1000., 1500.], lmax=3.8)
+    np.testing.assert_allclose(h, np.broadcast_to(h[2], h.shape), atol=1e-6)
+
+
 def test_spherical_wall_reflection():
     from scipy.special import erfc
 

@@ -180,6 +180,7 @@ class PathFinder:
             return g.clear(a, b), [a, b], 0.5 ** g.grazes(a, b)
         pts = [b]
         cur = b
+        previous = None
         images = [a]
         wgt = 1.0
         for k in ws:
@@ -204,14 +205,17 @@ class PathFinder:
                     return False, None, 0.0
             if not g.clear(cur, q):
                 return False, None, 0.0
+            corner = None
             if end >= 0 and not pair:
+                corner = w.p1 if end else w.p0
                 wgt *= 0.5
-            wgt *= 0.5 ** g.grazes(cur, q)
+            wgt *= 0.5 ** g.grazes(cur, q, previous, corner)
+            previous = corner
             pts += [q, q] if pair else [q]
             cur = q
             idx -= 2 if pair else 1
         if not g.clear(cur, a):
             return False, None, 0.0
-        wgt *= 0.5 ** g.grazes(cur, a)
+        wgt *= 0.5 ** g.grazes(cur, a, previous)
         pts.append(a)
         return True, pts[::-1], wgt
