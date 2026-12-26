@@ -5,8 +5,9 @@ The envelope uses the Jing and Xiang boundary condition. See docs/method.md, "Di
 import math
 
 import numpy as np
+from scipy import ndimage
 
-from .geometry import C_SOUND
+from .geometry import C_SOUND, ON_WALL, _sound_speed, _wall_distance
 from .impedance import random_incidence_absorption
 
 # Envelope calibration from docs/method.md, "Diffuse tail".
@@ -16,19 +17,35 @@ STRETCH = 1.1
 
 def _cell(xy, cell):
     """(row, column) of the cell holding the plan point xy (grid frame, m)."""
-    return int(xy[1] / cell), int(xy[0] / cell)
+    return math.floor(xy[1] / cell), math.floor(xy[0] / cell)
 
 
-def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end):
+def _source_region(occ, cell, src_xy):
+    labels, _ = ndimage.label(np.asarray(occ) == 0)
+    i, j = _cell(src_xy, cell)
+    if not (0 <= i < labels.shape[0] and 0 <= j < labels.shape[1] and labels[i, j]):
+        raise ValueError("the diffusion source must be in a free cell")
+    return labels == labels[i, j]
+
+
+def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end, *, sound_speed=C_SOUND):
     """Energy density at the cells of rec_xy (grid frame, m) for a unit energy pulse at src_xy: (w [n, R], dt,
-    info dict with V, S, lam, D, h); w[k] is the density at the time k dt, and the last row is at t_end or later."""
-    free = np.asarray(occ) == 0
+    info dict with V, S, lam, D, h for the source region); w[k] is the density at k dt, up to at least t_end."""
+    region = _source_region(occ, cell, src_xy)
+    return _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, _sound_speed(sound_speed))
+
+
+def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed):
+    # Keep a solid rim for the wall flux, including at the edge of the input grid.
+    rows, cols = ndimage.find_objects(region, max_label=1)[0]
+    free = np.pad(region[rows, cols], 1)
+    offset = np.array([rows.start, cols.start]) - 1
     area = free.sum() * cell ** 2
     edges = (np.sum(free[:, 1:] != free[:, :-1]) + np.sum(free[1:, :] != free[:-1, :])) * cell
     V, S = area * H, 2 * area + edges * H
     lam = 4 * V / S
-    D = lam * C_SOUND / 3
-    h = C_SOUND * alpha / (2 * (2 - alpha))
+    D = lam * sound_speed / 3
+    h = sound_speed * alpha / (2 * (2 - alpha))
     fx = free[:, 1:] & free[:, :-1]                    # open edges between free cells
     fy = free[1:, :] & free[:-1, :]
     wall_x = free[:, 1:] != free[:, :-1]               # free/solid edges
@@ -46,8 +63,10 @@ def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end):
     dt = 0.2 * cell ** 2 / D if top == 0 else min(0.2 * cell ** 2 / D, 1.0 / top)
     n = int(math.ceil(t_end / dt)) + 1
     w = np.zeros(free.shape)
-    w[_cell(src_xy, cell)] = 1.0 / (cell ** 2 * H)
-    ri, rj = np.array([_cell(p, cell) for p in rec_xy], int).reshape(-1, 2).T
+    w[tuple(_cell(src_xy, cell) - offset)] = 1.0 / (cell ** 2 * H)
+    receivers = np.array([_cell(p, cell) for p in rec_xy], int).reshape(-1, 2)
+    # Receivers outside the bounding box sample the silent rim.
+    ri, rj = np.clip(receivers - offset, 0, np.array(free.shape) - 1).T
     out = np.zeros((n, len(ri)))
     for k in range(n):
         out[k] = w[ri, rj]
@@ -64,28 +83,44 @@ def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end):
     return out, dt, dict(V=V, S=S, lam=lam, D=D, h=h)
 
 
-def envelope(occ, cell, H, src_xy, centres_xy, alpha, t_end):
+def envelope(occ, cell, H, src_xy, centres_xy, alpha, t_end, *, sound_speed=C_SOUND):
     """|h|^2 energy density (per second) at each centre on the time grid of the diffusion model: (e [n, A], dt)."""
-    w, dt, _ = diffusion_energy(occ, cell, H, src_xy, centres_xy, alpha, t_end / STRETCH)
-    return 4 * math.pi * C_SOUND * w * 10 ** (LEVEL_DB / 10) / STRETCH, dt * STRETCH
+    region = _source_region(occ, cell, src_xy)
+    return _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, _sound_speed(sound_speed))
 
 
-def diffuse_noise(mics_xyz, fs, n, rng, K=256):
+def _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, sound_speed):
+    w, dt, _ = _diffusion_energy(region, cell, H, src_xy, centres_xy, alpha, t_end / STRETCH, sound_speed)
+    return 4 * math.pi * sound_speed * w * 10 ** (LEVEL_DB / 10) / STRETCH, dt * STRETCH
+
+
+def _band_taper(f, fmin, fmax):
+    roll = 0.5 + 0.5 * np.cos(np.pi * np.clip((f - 0.9 * fmax) / (0.1 * fmax), 0, 1))
+    if fmin > 0:
+        roll *= 0.5 - 0.5 * np.cos(np.pi * np.clip(f / fmin, 0, 1))
+    roll[f == 0] = 0
+    return roll
+
+
+def diffuse_noise(mics_xyz, fs, n, rng, K=256, band=None, *, sound_speed=C_SOUND):
     """[M, n] noise with diffuse-field coherence between microphones (plane waves from K random directions)."""
     u = rng.normal(size=(K, 3))
     u /= np.linalg.norm(u, axis=1, keepdims=True)
     f = np.fft.rfftfreq(n, 1 / fs)
     N = np.fft.rfft(rng.normal(size=(K, n)), axis=1)                          # [K, F]
-    tau = (np.asarray(mics_xyz, float) @ u.T) / C_SOUND                       # [M, K]
+    if band is not None:
+        N *= _band_taper(f, *band)
+    tau = (np.asarray(mics_xyz, float) @ u.T) / _sound_speed(sound_speed)     # [M, K]
     X = np.stack([np.sum(N * np.exp(-2j * np.pi * f[None, :] * t[:, None]), axis=0) for t in tau]) / math.sqrt(K)
     return np.fft.irfft(X, n, axis=1)
 
 
-def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed=None, at_mics=False):
+def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed=None, at_mics=False, band=None,
+            *, sound_speed=C_SOUND):
     """Return a diffuse tail [M_a, n] for each array of microphone positions [M_a, 3] in grid coordinates.
 
-    Arrays share the same noise field. The envelope is sampled at each array centre unless at_mics is set
-    or the centre is in a solid cell. The raised cosine fade starts at t_join and lasts fade seconds.
+    Arrays share the same noise field. Use the centre envelope only when the centre and all microphones
+    can reach the source and at_mics is false. The raised cosine fade starts at t_join and lasts fade seconds.
     """
     if xi is None:
         raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
@@ -94,14 +129,17 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     rng = np.random.default_rng(seed)
     alpha = random_incidence_absorption(xi)
     occ = np.asarray(occ)
+    region = _source_region(occ, cell, src_xy)
     where = []                                         # [1, 2] or [M_a, 2]
     for m in arrays_xyz:
         xy = np.asarray(m, float)[:, :2]
+        if not np.isfinite(xy).all() or any(_wall_distance(occ, cell, *p, ON_WALL) < ON_WALL for p in xy):
+            raise ValueError("each microphone must be in free space")
         c = xy.mean(axis=0)
-        i, j = _cell(c, cell)
-        free = 0 <= i < occ.shape[0] and 0 <= j < occ.shape[1] and occ[i, j] == 0
-        where.append(xy if at_mics or not free else c[None, :])
-    e, dt = envelope(occ, cell, H, src_xy, np.concatenate(where), alpha, n / fs)
+        shared = (not at_mics and _wall_distance(occ, cell, *c, ON_WALL) >= ON_WALL
+                  and region[_cell(c, cell)] and all(region[_cell(p, cell)] for p in xy))
+        where.append(c[None, :] if shared else xy)
+    e, dt = _envelope(region, cell, H, src_xy, np.concatenate(where), alpha, n / fs, _sound_speed(sound_speed))
     t = np.arange(n) / fs
     te = np.arange(e.shape[0]) * dt
     if fade > 0:
@@ -109,8 +147,9 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     else:
         ramp = (t >= t_join).astype(float)
     sizes = [len(m) for m in arrays_xyz]
-    noise = np.split(diffuse_noise(np.concatenate([np.asarray(m, float) for m in arrays_xyz]), fs, n, rng),
-                     np.cumsum(sizes)[:-1])
+    positions = np.concatenate([np.asarray(m, float) for m in arrays_xyz])
+    field = diffuse_noise(positions, fs, n, rng, band=band, sound_speed=sound_speed)
+    noise = np.split(field, np.cumsum(sizes)[:-1])
     out, col = [], 0
     for nz, w in zip(noise, where):
         env = np.stack([np.interp(t, te, e[:, col + k], right=0.0) for k in range(len(w))])  # |h|^2 per second
@@ -119,15 +158,120 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     return out
 
 
+def _energy_samples(e, dt):
+    if not math.isfinite(dt) or dt <= 0:
+        raise ValueError("dt must be a finite positive sample interval in seconds")
+    if np.iscomplexobj(e):
+        raise ValueError("expected real energy samples")
+    e = np.asarray(e, dtype=float)
+    if e.ndim != 1 or not len(e) or not np.isfinite(e).all() or e.min() < 0:
+        raise ValueError("energy must be a nonempty vector of finite nonnegative samples")
+    return e
+
+
+def clarity(e, dt, *, arrival, early=.05):
+    """Early-to-late energy ratio in dB for one impulse response.
+
+    Parameters
+    ----------
+    e : array_like, shape (N,)
+        Energy samples of one channel. Filter to the desired band before squaring.
+    dt : float
+        Sample interval in seconds.
+    arrival : float
+        Time of the first arrival in seconds from the start of the recording.
+    early : float, optional
+        Early interval in seconds, 0.05 for C50 or 0.08 for C80.
+
+    Returns
+    -------
+    float
+        Ratio in dB, or NaN if either interval is empty or has zero energy. The arrival
+        and interval length are rounded to the nearest sample. The first sample after
+        the early interval belongs to the late part.
+    """
+    e = _energy_samples(e, dt)
+    if not math.isfinite(arrival) or arrival < 0:
+        raise ValueError("arrival must be finite and nonnegative")
+    if not math.isfinite(early) or early <= 0:
+        raise ValueError("early must be a finite positive duration")
+    if arrival >= len(e) * dt or early >= len(e) * dt:
+        return math.nan
+    start = round(arrival / dt)
+    split = start + round(early / dt)
+    if not start < split < len(e):
+        return math.nan
+
+    def level(x):
+        peak = x.max()
+        if not peak:
+            return math.nan
+        return 10 * (math.log10(peak) + math.log10(np.sum(x / peak)))
+
+    return level(e[start:split]) - level(e[split:])
+
+
+def _decay_curve(e, dt):
+    e = _energy_samples(e, dt)
+    peak = e.max()
+    edc = np.cumsum(e[::-1] / peak)[::-1] if peak else e
+    with np.errstate(divide="ignore"):
+        return np.arange(len(e)) * dt, 10 * np.log10(edc)
+
+
+def decay_fit(e, dt, start, stop):
+    """Fit the slope of the backward-integrated energy over a time interval.
+
+    Parameters
+    ----------
+    e : array_like, shape (N,)
+        Energy samples from one channel, e.g. a squared bandpass-filtered impulse response.
+    dt : float
+        Sample interval in seconds.
+    start, stop : float
+        First and last times to include, in seconds from the start of the recording.
+
+    Returns
+    -------
+    dict or None
+        Slope in dB/s (slope), time for a 60 dB drop in seconds (decay_time) and coefficient
+        of determination (r_squared). Returns None if there are fewer than three samples,
+        the integrated energy reaches zero in the interval or the level does not fall.
+    """
+    t, level = _decay_curve(e, dt)
+    if not 0 <= start < stop <= math.nextafter(len(t) * dt, math.inf):
+        raise ValueError("decay interval must satisfy 0 <= start < stop <= duration")
+    use = (t >= math.nextafter(start, -math.inf)) & (t <= math.nextafter(stop, math.inf))
+    return _decay_fit(t[use], level[use])
+
+
+def _decay_fit(x, y):
+    if len(x) < 3 or not np.isfinite(y[-1]) or y[0] <= y[-1]:
+        return None
+    x -= x.mean()
+    y -= y.mean()
+    xy, xx = np.sum(x * y), np.sum(x * x)
+    slope = float(xy / xx)
+    r2 = xy * xy / (xx * np.sum(y * y))
+    return dict(slope=slope, decay_time=-60. / slope, r_squared=min(1., float(r2)))
+
+
 def schroeder_t20(e, dt, t_from):
-    """T20 (s) from the backward integral of the energy e(t) (samples dt), fitted on -5..-25 dB below the level at
-    t_from; nan when the decay is too short."""
-    i0 = int(t_from / dt)
-    edc = np.cumsum(e[::-1])[::-1]
-    edc = 10 * np.log10(edc / edc[i0] + 1e-30)
-    t = np.arange(len(e)) * dt
-    sel = (t >= t_from) & (edc <= -5) & (edc >= -25)
+    """T20 (s) from the backward integral of energy sampled every dt seconds.
+
+    Fit the slope between 5 and 25 dB below the level at t_from. Return NaN if the
+    recording is silent or there are fewer than ten samples in the fit.
+    """
+    t, level = _decay_curve(e, dt)
+    if not math.isfinite(t_from) or t_from < 0:
+        raise ValueError("t_from must be finite and nonnegative")
+    if t_from >= len(t) * dt:
+        return float("nan")
+    ref = level[t.searchsorted(math.nextafter(t_from, math.inf), side="right") - 1]
+    if not np.isfinite(ref):
+        return float("nan")
+    sel = (t >= t_from) & (level <= ref - 5) & (level >= ref - 25)
     if sel.sum() < 10:
         return float("nan")
-    k = np.polyfit(t[sel], edc[sel], 1)[0]
-    return -60.0 / k
+    result = _decay_fit(t[sel], level[sel])
+    return result["decay_time"] if result is not None else float("nan")
