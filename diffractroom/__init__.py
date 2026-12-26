@@ -10,7 +10,7 @@ from .presets import PARAMETERS, PRESETS
 from .room import MicArray, PreparedPaths, Room
 from .stream import Auralizer
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = ["Room", "MicArray", "PreparedPaths", "Auralizer", "ResponseGrid", "PRESETS", "PARAMETERS", "Geometry", "Model",
            "C_SOUND", "load_floorplan_image", "load_ros_map", "coarsen", "fit_grid", "rasterize_segments",
