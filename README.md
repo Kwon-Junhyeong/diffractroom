@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffractroom_dark.png">
-    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffractroom.png" width="438" alt="diffractroom">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/diffractroom_dark.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/diffractroom.png" width="438" alt="diffractroom">
   </picture>
 </h1>
 
@@ -10,18 +10,18 @@
 <p align="center">
   <a href="#install">Install</a> &emsp;
   <a href="#quick-start">Quick start</a> &emsp;
-  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md">User guide</a> &emsp;
-  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md">Examples</a> &emsp;
-  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md">Acoustic model</a> &emsp;
-  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md">Validation</a>
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/guide.md">User guide</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/examples/README.md">Examples</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/method.md">Acoustic model</a> &emsp;
+  <a href="https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/validation.md">Validation</a>
 </p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway.gif">
-    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway.png">
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot_dark.png">
-    <img alt="Image Source Method (ISM) on the left and diffractroom on the right. The pulse reaches the right microphone." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/wave_snapshot.png">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/doorway.gif">
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/doorway.png">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/wave_snapshot_dark.png">
+    <img alt="Image Source Method (ISM) on the left and diffractroom on the right. The pulse reaches the right microphone." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/wave_snapshot.png">
   </picture>
 </p>
 
@@ -31,16 +31,15 @@ the doorway, and the pulse reaches the microphone.
 
 ## Install
 
-The examples on this branch use diffractroom 0.5.0. From the repository root, install
-the package with image input and plotting support using Python 3.10 or later.
+With Python 3.10 or later, install diffractroom from [PyPI](https://pypi.org/project/diffractroom/)
+with support for floor plan images and plotting.
 
 ```bash
-python -m pip install ".[maps,plot]"
+python -m pip install "diffractroom[maps,plot]"
 ```
 
-The latest release is on [PyPI](https://pypi.org/project/diffractroom/).
 `Room` uses CUDA when available. Pass `device="cpu"` to run on the CPU.
-See [installation options](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#installation-options)
+See [installation options](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/guide.md#installation-options)
 for PyTorch builds and optional kernels.
 
 ## Quick start
@@ -73,7 +72,7 @@ The output is `(4, 1600) d2 15.03`. Each row of `h` contains one microphone's im
 response, sampled at 16 kHz for 100 ms. The first sound reaches the **array centre**
 after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door jamb.
 
-<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway_path.png" width="850" alt="First arrival times at microphone height and a close view of the shortest path along the end face of the partition.">
+<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.5.0/docs/fig/doorway_path.png" width="850" alt="First arrival times at microphone height and a close view of the shortest path along the end face of the partition.">
 
 The curves connect points with the same first arrival time at microphone height.
 The plan is rotated 90° clockwise and shows the entire room, including positions
@@ -97,7 +96,7 @@ for kind, pressure in parts.items():
 
 The only line printed is `d2 4`. Within the 6 m limit, all four microphones receive
 sound via double diffraction. No direct or reflected path reaches them without diffraction.
-The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#analyse-the-response)
+The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/guide.md#analyse-the-response)
 shows how to inspect individual paths and their frequency responses.
 
 ## Use your own floor plan
@@ -113,28 +112,28 @@ microphone positions in the same coordinate system as the plan.
 | Solid walls in a 3D mesh | `slice_mesh` followed by `Room.from_wall_outlines` | Vertex coordinates in metres |
 
 Walls extend from floor to ceiling. When slicing a mesh, check that the cut passes
-through the doorways. The [Porto laboratory example](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/floor-plans.md#wall-segments-and-meshes)
+through the doorways. The [Porto laboratory example](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/floor-plans.md#wall-segments-and-meshes)
 shows how the same building produces different plans at two heights.
 
 ## Recordings and moving sources
 
 Use `room.render(source, array, signal, fs)` to simulate a mono recording at every
 microphone. The result includes the reverberation after the recording ends.
-The [command line](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#recordings-and-wav-files)
+The [command line](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/guide.md#recordings-and-wav-files)
 can write the result directly to a multichannel WAV file.
 
-For [moving sources or microphones](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#moving-sources-and-microphones),
+For [moving sources or microphones](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/guide.md#moving-sources-and-microphones),
 `Auralizer` renders one block at a time. Preload a known route or interpolate between
 responses on a grid.
 
 If you have measured impulse responses for a fixed source,
-[`ResponseGrid`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#measured-impulse-responses)
+[`ResponseGrid`](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/docs/guide.md#measured-impulse-responses)
 can estimate the response between microphone positions.
 
 ## Citation and license
 
 Cite the [software release](https://doi.org/10.5281/zenodo.25261334) you used or see
-[CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CITATION.cff). The [benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md)
+[CITATION.cff](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/CITATION.cff). The [benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/benchmark/README.md)
 has a separate [data DOI](https://doi.org/10.5281/zenodo.25121120).
 
-[MIT license](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/LICENSE)
+[MIT license](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.5.0/LICENSE)

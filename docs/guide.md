@@ -231,14 +231,15 @@ for comparisons with simulations and measurements.
 
 The package requires NumPy, SciPy and PyTorch. To select a CPU or CUDA build, install
 [PyTorch](https://pytorch.org/get-started/locally/) before diffractroom.
-For a CPU-only installation on Linux, run these commands from the repository root.
+For a CPU-only installation on Linux, run these commands in order.
 
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-python -m pip install ".[maps,plot]"
+python -m pip install "diffractroom[maps,plot]"
 ```
 
-In a source checkout, `python -m pip install ".[all]"` also installs Numba for compiled path search.
+Use `diffractroom[all]` to include Numba for compiled path search.
+To install from source, run `python -m pip install ".[all]"` in the repository root.
 On Intel Macs, use Python 3.10 to 3.12 with NumPy 1 and PyTorch 2.2.
 
 `Room` uses CUDA when available. To select the CPU, pass `device="cpu"`.
