@@ -23,8 +23,21 @@ def _room(case, **kw):
 
 def max_rel_diff(case, parts):
     name = case["name"]
-    scale = np.max(np.abs(sum(REF["%s_%s" % (name, k)] for k in KINDS)))
-    return max(float(np.max(np.abs(parts[k] - REF["%s_%s" % (name, k)]))) for k in KINDS) / scale
+    reference = {k: REF[f"{name}_{k}"] for k in KINDS}
+    for k, expected in reference.items():
+        assert parts[k].shape == expected.shape, (name, k, parts[k].shape, expected.shape)
+        assert np.isfinite(parts[k]).all(), (name, k)
+    scale = np.max(np.abs(sum(reference.values())))
+    return max(float(np.max(np.abs(parts[k] - reference[k]))) for k in KINDS) / scale
+
+
+@pytest.mark.parametrize("k", KINDS)
+def test_reference_rejects_nonfinite_component(k):
+    case = META[0]
+    parts = {s: REF[f"{case['name']}_{s}"] for s in KINDS}
+    parts[k].flat[0] = np.nan
+    with pytest.raises(AssertionError, match=k):
+        max_rel_diff(case, parts)
 
 
 @pytest.mark.parametrize("case", META, ids=[c["name"] for c in META])
