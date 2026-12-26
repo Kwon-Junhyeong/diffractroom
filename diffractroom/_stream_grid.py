@@ -291,6 +291,17 @@ class ResponseGrid:
         self._bounds = [_sample_bounds(axis) for axis in axes]
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
+    def _prepare_playback(self, align):
+        """Compile the playback loops even if the first position is a recording."""
+        if self._mix is _mix_rows:
+            return
+        indices = np.empty(0, dtype=np.intp)
+        values = np.empty(0)
+        out = np.empty((0, self._h.shape[1]))
+        self._mix(self._h, indices[:, None], values[:, None], out)
+        if align:
+            self._align_rows(out, self._h, indices, indices, values, values, values, 1.)
+
     def sample(self, positions, *, method="linear", room=None, return_indices=False):
         """Return an impulse response at each requested position.
 
@@ -500,6 +511,9 @@ class ResponseGrid:
             return
         shifts = times - target[query]
         gains = weights[query, slot]
+        # A single remaining neighbour must have the same stride signature as a full batch.
+        if self._align_rows is _align_compiled:
+            query = np.ascontiguousarray(query)
         width = min(out.shape[1], 2 * radius + 1)
         batch = max(1, int((1 << 16) / (width + len(_TAPS))))
         for start in range(0, len(query), batch):

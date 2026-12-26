@@ -419,6 +419,8 @@ class Auralizer:
         -----
         Sampling runs synchronously at each new array position. Positions outside the
         grid raise an error. The renderer never fills a missing recording with a simulation.
+        For a grid with use_numba=True, this call compiles the interpolation loops
+        before playback starts.
         """
         if not isinstance(grid, ResponseGrid):
             raise TypeError("grid must be a ResponseGrid")
@@ -436,6 +438,7 @@ class Auralizer:
         else:
             sample = partial(grid.sample, method=method, room=self.room, return_indices=True)
         sample(np.empty((0, 3)))
+        grid._prepare_playback(align)
         self._add(name, pos, signal, loop, sample)
 
     def _add(self, name, position, signal, loop, sample=None):

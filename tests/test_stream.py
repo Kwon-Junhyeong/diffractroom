@@ -2142,6 +2142,29 @@ def test_compiled_response_grid(dtype, layout):
             np.testing.assert_allclose(a, b, atol=1e-13)
 
 
+def test_measured_playback_compiles_before_motion():
+    pytest.importorskip("numba")
+    from diffractroom._numba_stream import align_rows, delay_kernel, mix_rows
+
+    def signatures():
+        return [set(fn.signatures) for fn in (mix_rows, delay_kernel, align_rows)]
+
+    axis = np.arange(10) * .04
+    p = np.stack(np.meshgrid(axis, axis, axis), -1).reshape(-1, 3)
+    h = np.zeros((len(p), 441), np.float32)
+    h[:, 200] = 1.
+    grid = ResponseGrid(p, h, use_numba=True)
+    q = .04 * np.array([[2.2, 2.3, 1.4], [2.4, 1.5, 1.6], [2.5, 1.6, .6], [2.3, .8, .7]])
+    with Auralizer(fs=44100, duration=.01, cache=0) as player:
+        player.add_measured_source("s", [.8, .4, .2], [1.], grid, align=True, method="lanczos")
+        ready = signatures()
+        assert all(ready)
+        for pose in (p[:4], p[444:448] + .003, q):
+            player.set_array(pose)
+            assert np.isfinite(player.step(441)).all()
+            assert signatures() == ready
+
+
 def test_compiled_delay_kernel():
     pytest.importorskip("numba")
     from diffractroom._stream_grid import _delay_kernel
