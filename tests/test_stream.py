@@ -1976,6 +1976,45 @@ def test_array_precision_does_not_hide_motion_on_other_axes():
         ResponseGrid(a, np.eye(4), max_distance=.05).sample(b)
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_mixed_centre_precision(layout):
+    p = MicArray.square([1.2, 2.3, 1.4], side=.2)
+    h = np.eye(4)
+    for axis in range(3):
+        centre = [1.2, 2.3, 1.4]
+        centre[axis] = np.float32(centre[axis])
+        q = MicArray.square(tuple(centre), side=.2)
+        for a, b in [(p, q), (q, p)]:
+            grid = ResponseGrid(a, h, layout=layout)
+            np.testing.assert_array_equal(grid.sample(b), h)
+        centre[(axis + 1) % 3] += 1e-9
+        with pytest.raises(ValueError):
+            ResponseGrid(p, h, layout=layout).sample(MicArray.square(centre, side=.2))
+
+
+def test_circle_precision_per_channel():
+    a = MicArray.circle([1., 2., 1.5], .125, 2)
+    b = MicArray.circle([1., 2. + 1e-9, 1.5], np.float32(.125), 2)
+    for p, q in [(a, b), (b, a)]:
+        with pytest.raises(ValueError, match="line or plane"):
+            ResponseGrid(p, np.eye(2), layout="scattered").sample(q)
+
+
+def test_scattered_height_between_recordings():
+    p = MicArray.square([1.2, 2.3, 1.4], side=.25).positions
+    t = np.vstack([p, p + [0., 0., .1]])
+    q = MicArray.square([1.2, 2.3, 1.4 + 1e-9], side=np.float32(.25))
+    grid = ResponseGrid(t, t, layout="scattered")
+    h, ids = grid.sample(q, return_indices=True)
+    np.testing.assert_array_equal(ids, [-1] * len(p))
+    np.testing.assert_allclose(h, q.positions, rtol=0, atol=2e-15)
+    t = [1.125, 2., 1.5] + .125 * np.array([[0, 0, 0], [1, 0, 1], [0, 1, 1], [-1, -1, 1]])
+    q = MicArray.circle([1., 2., 1.5 + 1e-9], np.float32(.125), 1)
+    for pos in (q, q.positions):
+        with pytest.raises(ValueError, match="max_distance"):
+            ResponseGrid(t, np.eye(4), layout="scattered", max_distance=.05).sample(pos)
+
+
 def test_measured_source_configuration():
     p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
     grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")

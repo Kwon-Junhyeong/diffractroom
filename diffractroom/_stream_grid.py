@@ -55,11 +55,13 @@ def _sample_bounds(axis):
     return axis - radius, axis + radius
 
 
-def _snap_samples(axis, query, precision, error):
+def _snap_samples(axis, query, precision, error, recorded):
     """Match a recorded coordinate only within its rounding error and away from adjacent nodes."""
     right = axis.searchsorted(query).clip(max=len(axis) - 1)
     left = (right - 1).clip(min=0)
     i = np.where(np.abs(query - axis[left]) < np.abs(query - axis[right]), left, right)
+    if recorded is not None:
+        error = error + recorded[i]
     match = _same_coordinate(axis[i], query, precision, error)
     if len(axis) > 1:
         gaps = np.r_[np.inf, np.diff(axis), np.inf]
@@ -120,11 +122,13 @@ class _Scattered:
         ulp = np.spacing(magnitude.astype(precision)).astype(float)
         return np.minimum(ulp, _MAX_ROUNDING * distance) / self.scale
 
-    def neighbours(self, points, precision, offsets):
+    def neighbours(self, points, precision, offsets, recorded_error):
         distances, indices = self.tree.query(points, k=2)
         distance, second = distances.T
         closest = indices[:, 0]
         recorded = self.tree.data[closest]
+        if recorded_error is not None:
+            offsets = offsets + recorded_error[closest]
         snapped = distance == 0.
         match = np.all(_same_coordinate(recorded, points, precision, offsets), axis=1)
         snapped |= match & (distance <= _MAX_ROUNDING * second)
@@ -138,7 +142,7 @@ class _Scattered:
         gap = second[~snapped, None]
         error = self._resolution(magnitude, gap, precision)
         if np.any(offsets):
-            error = np.minimum(error + offsets / self.scale, _MAX_ROUNDING * gap / self.scale)
+            error = np.minimum(error + offsets[~snapped] / self.scale, _MAX_ROUNDING * gap / self.scale)
         tol = self.tol + self.residual + error @ np.abs(self.normals)
         if q.shape[1] == 0 or np.any(np.abs(delta @ self.normals) > tol):
             raise ValueError("positions must lie in the measured line or plane")
@@ -170,7 +174,18 @@ class _Scattered:
         resolved = tol.sum(axis=1) < 1.
         tol = np.minimum(tol, _MAX_ROUNDING)
         valid = (weights >= -tol).all(axis=1) & resolved
-        weights[weights <= tol] = 0.
+        small = weights <= tol
+        # Removing a small weight can move a point along a more precise axis.
+        check = np.flatnonzero(valid & np.any(small & (weights > self.tol), axis=1))
+        if len(check):
+            vertices = self.mesh.points[self.mesh.simplices[idx[check]]]
+            kept = np.where(small[check], 0., weights[check])
+            centre = np.broadcast_to(q, (len(idx), self.basis.shape[1]))[check]
+            delta = np.einsum("ij,ijk->ik", kept, vertices - centre[:, None, :]) @ self.basis.T
+            bounds = np.broadcast_to(error, (len(idx), 3))[check] * kept.sum(axis=1, keepdims=True)
+            preserve = check[np.any(np.abs(delta) > bounds + self.tol, axis=1)]
+            small[preserve] = weights[preserve] <= self.tol
+        weights[small] = 0.
         return weights, valid
 
     def _simplex_weights(self, q, error):
@@ -225,7 +240,8 @@ class ResponseGrid:
     """
 
     def __init__(self, positions, responses, *, layout="grid", max_distance=None, use_numba=False):
-        points, dtype, self._offset_error = _mic_input(positions)
+        points, dtype, error = _mic_input(positions)
+        self._offset_error = None if error is None else np.asarray(error)
         h = _measurement(responses, "responses")
         if (points.ndim != 2 or not len(points) or points.shape[1] != 3
                 or points.dtype.kind not in "fiu" or not np.isfinite(points).all()):
@@ -267,6 +283,11 @@ class ResponseGrid:
             raise ValueError("positions must form a complete grid with no duplicates")
         self._rows = rows
         self._axes = axes
+        self._axis_error = [None] * 3
+        if self._offset_error is not None:
+            for i, (axis, ids) in enumerate(zip(axes, indices)):
+                self._axis_error[i] = np.zeros(len(axis))
+                np.maximum.at(self._axis_error[i], ids, self._offset_error[:, i])
         self._bounds = [_sample_bounds(axis) for axis in axes]
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
@@ -374,20 +395,19 @@ class ResponseGrid:
             out = np.empty((0, self._h.shape[-1]))
             return (out, indices) if return_indices else out
         precision = self._precision
-        offsets = 0.
-        if self._offset_error is not None or offset_error is not None:
-            offsets = np.add(self._offset_error or 0., offset_error or 0.)
+        offsets = 0. if offset_error is None else np.asarray(offset_error)
         if dtype.kind == "f" and dtype.itemsize < (precision.itemsize if precision else 8):
             precision = dtype
         points = points.astype(float)
         requested = points.copy() if self._limit is not None or room is not None else points
         if self._scattered is not None:
-            rows, weights = self._scattered.neighbours(points, precision, offsets)
+            rows, weights = self._scattered.neighbours(points, precision, offsets, self._offset_error)
             batches = [(slice(None), rows, weights)]
         else:
             if precision is not None or self._offset_error is not None or offset_error is not None:
-                for axis, query, error in zip(self._axes, points.T, np.broadcast_to(offsets, (3,))):
-                    _snap_samples(axis, query, precision, error)
+                errors = np.broadcast_to(offsets, points.shape).T
+                for axis, query, error, recorded in zip(self._axes, points.T, errors, self._axis_error):
+                    _snap_samples(axis, query, precision, error, recorded)
             else:
                 for axis, (lo, hi), query in zip(self._axes, self._bounds, points.T):
                     i = np.minimum(hi.searchsorted(query), len(axis) - 1)
@@ -413,7 +433,11 @@ class ResponseGrid:
                 a, b = requested[sl][i], self._positions[rows[i, j]]
                 if self._limit is not None:
                     magnitude = np.maximum(np.abs(a), np.abs(b))
-                    error = np.spacing(magnitude.astype(precision)).astype(float) + offsets
+                    error = np.spacing(magnitude.astype(precision)).astype(float)
+                    if offset_error is not None:
+                        error += offsets[sl][i]
+                    if self._offset_error is not None:
+                        error += self._offset_error[rows[i, j]]
                     lower = np.maximum(np.abs(a - b) - np.minimum(error, _MAX_ROUNDING * self._limit), 0.)
                     if np.any(np.linalg.norm(lower, axis=1) > self._limit):
                         raise ValueError("a contributing microphone exceeds max_distance")

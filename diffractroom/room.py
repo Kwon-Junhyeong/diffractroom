@@ -75,10 +75,11 @@ def _array_centre(centre, height):
     c = np.asarray(raw, float)
     if c.shape not in ((2,), (3,)):
         raise ValueError("centre must be (x, y) or (x, y, z)")
-    z = raw[2] if len(c) == 3 else height
+    values = centre if isinstance(centre, (list, tuple)) else raw
+    z = values[2] if len(c) == 3 else height
     if z is None:
         raise ValueError("give the height as centre[2] or height=")
-    error = np.array([_half_step(raw[0]), _half_step(raw[1]), _half_step(z)])
+    error = np.array([_half_step(values[0]), _half_step(values[1]), _half_step(z)])
     return c[0], c[1], _array_scalar(z, "height"), error
 
 
@@ -112,10 +113,10 @@ class MicArray:
         self._set_precision(raw.dtype)
 
     def _set_precision(self, dtype, error=None):
-        if error is not None and not any(error):
-            error = None
+        if error is not None:
+            error = tuple(map(tuple, np.broadcast_to(error, self.positions.shape))) if np.any(error) else None
         if error is not None or (dtype.kind == "f" and dtype.itemsize < 8):
-            self._original = self.positions.tobytes(), dtype, None if error is None else tuple(error)
+            self._original = self.positions.tobytes(), dtype, error
 
     @classmethod
     def square(cls, centre, side=0.0667, height=None):
@@ -182,8 +183,12 @@ class MicArray:
         dr = _half_step(radius)
         radius = _array_scalar(radius, "radius")
         a = np.radians(_array_scalar(start_deg, "start_deg")) + 2 * np.pi * np.arange(n) / n
-        error[:2] += dr + abs(radius) * np.radians(_half_step(start_deg))
-        array = cls(np.stack([x + radius * np.cos(a), y + radius * np.sin(a), np.full(n, z)], 1))
+        direction = np.column_stack((np.cos(a), np.sin(a)))
+        da = min(np.pi, np.radians(_half_step(start_deg)))
+        error = np.tile(error, (n, 1))
+        error[:, :2] += dr * np.abs(direction)
+        error[:, :2] += (abs(radius) + dr) * (da * np.abs(direction[:, ::-1]) + .5 * da ** 2)
+        array = cls(np.column_stack((np.array([x, y]) + radius * direction, np.full(n, z))))
         array._set_precision(array.positions.dtype, error)
         return array
 
