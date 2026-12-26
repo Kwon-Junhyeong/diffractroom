@@ -232,21 +232,12 @@ class ResponseGrid:
         shifts = times - target
         ids = self._rows[index[::-1]]
         weights = mix[k, j, i]
-        # A common window suffices while all arrivals lie in its flat half.
-        gap = np.abs(shifts)
-        separate = gap.max() > radius / 2
-        if separate:
-            # Move the subtraction window continuously to the original arrival
-            # as that arrival crosses the taper. Leave the output window fixed.
-            move = np.sign(shifts) * np.clip(2 * gap - radius, 0., gap)
-            _remove_arrivals(row, self._grid.h, ids, weights, centre + move, radius)
+        _remove_arrivals(row, self._grid.h, ids, weights, centre + shifts, radius)
         start = int(np.ceil(max(0., centre - radius)))
         stop = int(np.floor(min(len(row) - 1, centre + radius))) + 1
         if start >= stop:
             return
         aligned = _shift_sum(self._grid.h, ids, weights, shifts, start, stop)
-        if not separate:
-            aligned -= row[start:stop]
         row[start:stop] += _arrival_window(np.arange(start, stop) - centre, radius) * aligned
 
 

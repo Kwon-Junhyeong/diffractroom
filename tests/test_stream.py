@@ -1591,7 +1591,14 @@ def test_response_grid_aligned_fractional_delay(method):
     q = (p[2] + p[3]) / 2
     aligned = grid.sample_aligned(q, [0., 0., 0.], 17000, sound_speed=340., method=method)
     np.testing.assert_allclose(aligned[36:68], np.sinc(.35 * (t[36:68] - q[0] * 50)), atol=5e-5)
-    np.testing.assert_array_equal(aligned[86:], grid.sample(q, method=method)[86:])
+    ordinary = grid.sample(q, method=method)
+    late = t > q[0] * 50 + .002 * 17000
+    weights = ResponseGrid(p, np.eye(len(p))).sample(q, method=method)
+    delay = np.abs(t[late] - x[:, None] * 50)
+    decay = .5 + .5 * np.cos(np.pi * np.clip((delay - 17) / 17, 0., 1.))
+    np.testing.assert_allclose(aligned[late], ordinary[late] - weights @ (h[:, late] * decay), atol=1e-15)
+    outside = t > x.max() * 50 + .002 * 17000
+    np.testing.assert_array_equal(aligned[outside], ordinary[outside])
 
 
 def test_response_grid_aligns_around_a_pillar():
@@ -1674,6 +1681,24 @@ def test_response_grid_wide_spacing_does_not_duplicate_arrivals():
     expected[np.arange(3), [75, 100, 125]] = 1.
     expected[:, 220] = .25
     np.testing.assert_allclose(result, expected, atol=1e-13)
+
+
+@pytest.mark.parametrize("shift", [4, 16, 17, 23, 34, 40])
+@pytest.mark.parametrize("lag", [13, 17, 25, 34, 39])
+def test_aligned_reflection_moves_once(shift, lag):
+    arrivals = np.array([60, 60 + 2 * shift])
+    positions = np.column_stack((arrivals / 50., np.zeros((2, 2))))
+    h = np.zeros((2, 200))
+    h[np.arange(2), arrivals] = 1.
+    h[np.arange(2), arrivals + lag] = .5
+    actual = ResponseGrid(positions, h).sample_aligned(positions.mean(axis=0), [0., 0., 0.],
+                                                       17000, sound_speed=340.)
+    fraction = .5 + .5 * np.cos(np.pi * np.clip((lag - 17) / 17, 0., 1.))
+    expected = np.zeros(200)
+    expected[60 + shift] = 1.
+    expected[60 + shift + lag] += .5 * fraction
+    expected[arrivals + lag] += .25 * (1 - fraction)
+    np.testing.assert_allclose(actual, expected, atol=3e-14)
 
 
 def test_response_grid_reuses_horizontal_paths_across_heights(monkeypatch):
