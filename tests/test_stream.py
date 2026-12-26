@@ -1947,6 +1947,20 @@ def test_lanczos_weights_and_limits(dtype):
         ResponseGrid(p[1:] ** 2, np.eye(len(p) - 1)).sample(q[-1], method="lanczos")
 
 
+@pytest.mark.parametrize("method", ["cubic", "quintic", "lanczos"])
+def test_interpolation_along_different_axes_in_one_batch(method):
+    axis = 1. + .04 * np.arange(8)
+    p = np.array(np.meshgrid(axis, axis, axis)).reshape(3, -1).T
+    h = np.random.default_rng(23).normal(size=(len(p), 511)).astype(np.float32)
+    grid = ResponseGrid(p, h)
+    q = np.vstack([axis[3] + .02 * np.eye(3), p[37], [1.14, 1.14, 1.14]])
+    for sample in (grid.sample, lambda pos, **kw: grid.sample_aligned(pos, [1., 1., .2], FS, **kw)):
+        batch, indices = sample(q, method=method, return_indices=True)
+        np.testing.assert_array_equal(indices, [-1, -1, -1, 37, -1])
+        singles = np.stack([sample(pos, method=method) for pos in q])
+        np.testing.assert_allclose(batch, singles, atol=1e-13)
+
+
 def test_lanczos_oblique_wave():
     x = np.arange(8) * .04
     p = np.array(np.meshgrid(x, x, x)).reshape(3, -1).T

@@ -434,6 +434,21 @@ class ResponseGrid:
 
 def _mix_rows(h, rows, weights, out):
     """Limit temporary storage for long recordings and dense grids."""
+    if rows.shape[1] > _POINT_NEIGHBOURS and weights.size * h.shape[1] >= 4096:
+        active = np.count_nonzero(weights, axis=1)
+        if np.any(2 * active < rows.shape[1]):
+            # Different axes can be exact for different microphones in the same batch.
+            for i, count in enumerate(active):
+                nz = np.flatnonzero(weights[i])
+                if count == 1:
+                    out[i] = h[rows[i, nz[0]]]
+                else:
+                    _weighted_sum(h, rows[i, nz][None], weights[i, nz][None], out[i:i + 1])
+            return
+    _weighted_sum(h, rows, weights, out)
+
+
+def _weighted_sum(h, rows, weights, out):
     if len(out) == 1 and 1 < rows.shape[1] <= _POINT_NEIGHBOURS and h.shape[1] > 1 and out.nbytes <= 1 << 20:
         y = out[0]
         y.fill(0.)
