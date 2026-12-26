@@ -1,0 +1,626 @@
+"""Sampling and interpolation of early impulse responses on rectilinear grids."""
+import threading
+from collections import namedtuple
+from itertools import product
+
+import numpy as np
+
+from .geometry import C_SOUND
+from .room import Room, _positive
+
+_Grid = namedtuple("_Grid", "x y z h token method kernel fixed moving_source progress seconds",
+                   defaults=(None, 0.))
+
+
+def _check_method(method):
+    if not isinstance(method, str) or method not in ("linear", "cubic", "quintic"):
+        raise ValueError("method must be 'linear', 'cubic' or 'quintic'")
+
+
+def _finite_rows(h):
+    if h.size <= 1 << 22:
+        return np.isfinite(h).all(axis=1)
+    valid = np.empty(len(h), dtype=bool)
+    batch = max(1, (1 << 22) // h.shape[1])
+    for start in range(0, len(h), batch):
+        valid[start:start + batch] = np.isfinite(h[start:start + batch]).all(axis=1)
+    return valid
+
+
+def _measurement(values, name):
+    if np.ma.is_masked(values):
+        raise ValueError(f"{name} contains masked values")
+    return np.asarray(values)
+
+
+def _sample_axis(axis, precision):
+    """Use grid indices when rounding the recorded positions perturbs a uniform step."""
+    if precision is not None and len(axis) > 2:
+        step = (axis[-1] - axis[0]) / (len(axis) - 1)
+        error = 2 * np.finfo(precision).eps * np.max(np.abs(axis))
+        if np.max(np.abs(np.diff(axis) - step)) <= min(error, 1e-3 * step):
+            return np.arange(len(axis), dtype=float)
+    return axis
+
+
+def _snap_samples(axis, query, precision):
+    """Match a recorded coordinate only within its rounding error and away from adjacent nodes."""
+    right = axis.searchsorted(query).clip(max=len(axis) - 1)
+    left = (right - 1).clip(min=0)
+    i = np.where(np.abs(query - axis[left]) < np.abs(query - axis[right]), left, right)
+    match = axis[i].astype(precision) == query.astype(precision)
+    if len(axis) > 1:
+        gaps = np.r_[np.inf, np.diff(axis), np.inf]
+        match &= np.abs(query - axis[i]) < .25 * np.minimum(gaps[i], gaps[i + 1])
+    query[match] = axis[i[match]]
+
+
+class ResponseGrid:
+    """Interpolate measured or simulated impulse responses for a fixed source.
+
+    Parameters
+    ----------
+    positions : array_like of shape (N, 3)
+        Microphone coordinates in metres, in any order. Supply each combination
+        of x, y and z once. An axis with a single coordinate is allowed.
+    responses : array_like of shape (N, L)
+        Real impulse responses in the same order, with a common sampling rate
+        and time origin. The grid shares the samples with the input array.
+        Keep the array unchanged while using the grid.
+
+    Notes
+    -----
+    Use sample for independent interpolation of each time sample or sample_aligned
+    to compensate for differences in arrival times. Pass a room to account
+    for paths around walls.
+    """
+
+    def __init__(self, positions, responses):
+        points = _measurement(positions, "positions")
+        h = _measurement(responses, "responses")
+        if (points.ndim != 2 or not len(points) or points.shape[1] != 3
+                or points.dtype.kind not in "fiu" or not np.isfinite(points).all()):
+            raise ValueError("positions must contain finite (x, y, z) coordinates")
+        if h.ndim != 2 or len(h) != len(points) or not h.shape[1] or h.dtype.kind not in "fiu":
+            raise ValueError("responses must contain one real impulse response per position")
+        axes, indices = zip(*(np.unique(v, return_inverse=True) for v in points.astype(float).T))
+        nx, ny, nz = map(len, axes)
+        if nx * ny * nz != len(points):
+            raise ValueError("positions must form a complete grid with no duplicates")
+        rows = np.full((nz, ny, nx), -1, dtype=np.intp)
+        rows[indices[::-1]] = np.arange(len(points))
+        if np.any(rows < 0):
+            raise ValueError("positions must form a complete grid with no duplicates")
+        if not _finite_rows(h).all():
+            raise ValueError("responses must contain only finite samples")
+        self._rows = rows
+        self._axes = axes
+        self._precision = points.dtype if points.dtype.kind == "f" and points.itemsize < 8 else None
+        coords = [_sample_axis(axis, self._precision) for axis in axes]
+        self._grid = _Grid(*coords, h, None, "linear", None, None, False)
+
+    def sample(self, positions, *, method="linear"):
+        """Return an impulse response at each requested position.
+
+        Parameters
+        ----------
+        positions : array_like of shape (3,) or (M, 3)
+            Microphone positions inside the grid, in metres.
+        method : {"linear", "cubic", "quintic"}, optional
+            Use the same interpolation rules as Auralizer.preload_grid.
+            Higher orders require equally spaced neighbours.
+
+        Returns
+        -------
+        ndarray of shape (L,) or (M, L)
+            Interpolated samples, in the order requested.
+        """
+        return self._sample(positions, method)
+
+    def sample_aligned(self, positions, source, fs, *, method="linear", sound_speed=None,
+                       time_offset=0., half_width=.002, room=None):
+        """Align the first arrivals before mixing neighbouring impulse responses.
+
+        The recordings must share a time reference. Reflections inside the
+        window also shift. Compare with sample at withheld positions.
+
+        Parameters
+        ----------
+        positions : array_like of shape (3,) or (M, 3)
+            Microphone positions inside the grid, in metres.
+        source : array_like of shape (3,)
+            Fixed source position in the same coordinate frame, in metres.
+        fs : float
+            Sampling rate in Hz.
+        method : {"linear", "cubic", "quintic"}, optional
+            Spatial interpolation rule, as in sample.
+        sound_speed : float, optional
+            Propagation speed in metres per second. Defaults to the room's
+            speed of sound if supplied, otherwise the package default.
+        time_offset : float, optional
+            Common delay in seconds added to the geometric arrival time.
+        half_width : float, optional
+            Window radius in seconds around each arrival. The aligned
+            contribution fades out over the outer half of each window.
+        room : Room, optional
+            Use the shortest path around walls for each arrival. Without a
+            room the sampler assumes clear paths. Keep separate grids across
+            walls. Points unreachable from the source use ordinary interpolation
+            and cannot be mixed with reachable points.
+
+        Returns
+        -------
+        ndarray of shape (L,) or (M, L)
+            Interpolated responses. Samples outside the original and target
+            windows match ordinary interpolation.
+        """
+        source = _measurement(source, "source")
+        if source.shape != (3,) or source.dtype.kind not in "fiu" or not np.isfinite(source).all():
+            raise ValueError("source must contain finite (x, y, z) coordinates")
+        if not isinstance(time_offset, (float, int, np.floating, np.integer)) or not np.isfinite(time_offset):
+            raise ValueError("time_offset must be finite")
+        if room is not None:
+            if not isinstance(room, Room):
+                raise TypeError("room must be a Room")
+            room._check(source, "source")
+        if sound_speed is None:
+            sound_speed = C_SOUND if room is None else room.sound_speed
+        fs = _positive("fs", fs)
+        scale = fs / _positive("sound_speed", sound_speed)
+        radius = fs * _positive("half_width", half_width)
+        travel = _travel_samples(source.astype(float), scale, room)
+        return self._sample(positions, method, (travel, fs * time_offset, radius))
+
+    def _sample(self, positions, method, alignment=None):
+        _check_method(method)
+        p = _measurement(positions, "positions")
+        points = np.atleast_2d(p)
+        if (points.ndim != 2 or points.shape[1] != 3
+                or p.dtype.kind not in "fiu" or not np.isfinite(p).all()):
+            raise ValueError("positions must contain finite (x, y, z) coordinates")
+        if not len(points):
+            return np.empty((0, self._grid.h.shape[-1]))
+        precision = self._precision
+        if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
+            precision = p.dtype
+        points = points.astype(float)
+        if precision is not None:
+            for axis, query in zip(self._axes, points.T):
+                _snap_samples(axis, query, precision)
+        if not _within_axes(self._axes, points):
+            raise ValueError("positions must lie within the response grid")
+        if alignment is not None:
+            travel, offset, radius = alignment
+            times = travel(points)
+            centres = times + offset
+            if not (np.isfinite(centres[np.isfinite(times)]).all() and np.isfinite(radius) and radius > 0):
+                raise ValueError("arrival times and window size must be finite")
+        for axis, coords, query in zip(self._axes, self._grid[:3], points.T):
+            if axis is not coords:
+                query[:] = np.interp(query, axis, coords)
+        h = _grid_sample(self._grid._replace(method=method), points, rows=self._rows)
+        if h is None:
+            raise FloatingPointError("interpolation produced nonfinite samples")
+        if alignment is not None:
+            weights = [_grid_weights(axis, query, method != "linear", quintic=method == "quintic")
+                       for axis, query in zip(self._grid[:3], points.T)]
+            for i, row in enumerate(h):
+                self._align(row, [(j[i], w[i]) for j, w in weights], travel, times[i], centres[i], radius)
+            if not _finite_rows(h).all():
+                raise FloatingPointError("alignment produced nonfinite samples")
+        return h[0] if p.ndim == 1 else h
+
+    def _align(self, row, weights, travel, target, centre, radius):
+        (x, u), (y, v), (z, w) = weights
+        mix = w[:, None, None] * v[None, :, None] * u[None, None, :]
+        k, j, i = np.nonzero(mix)
+        if len(i) == 1:
+            return
+        index = (x[i], y[j], z[k])
+        xyz = np.column_stack([axis[a] for axis, a in zip(self._axes, index)])
+        times = travel(xyz)
+        if np.any(np.isfinite(times) != np.isfinite(target)):
+            raise ValueError("cannot mix reachable and unreachable microphones. Use separate grids")
+        if not np.isfinite(target):
+            return
+        shifts = times - target
+        ids = self._rows[index[::-1]]
+        weights = mix[k, j, i]
+        # A common window suffices while all arrivals lie in its flat half.
+        gap = np.abs(shifts)
+        separate = gap.max() > radius / 2
+        if separate:
+            # Move the subtraction window continuously to the original arrival
+            # as that arrival crosses the taper. Leave the output window fixed.
+            move = np.sign(shifts) * np.clip(2 * gap - radius, 0., gap)
+            _remove_arrivals(row, self._grid.h, ids, weights, centre + move, radius)
+        start = int(np.ceil(max(0., centre - radius)))
+        stop = int(np.floor(min(len(row) - 1, centre + radius))) + 1
+        if start >= stop:
+            return
+        aligned = _shift_sum(self._grid.h, ids, weights, shifts, start, stop)
+        if not separate:
+            aligned -= row[start:stop]
+        row[start:stop] += _arrival_window(np.arange(start, stop) - centre, radius) * aligned
+
+
+def _arrival_window(t, radius):
+    return .5 + .5 * np.cos(np.pi * np.clip(2 * (np.abs(t) / radius) - 1., 0., 1.))
+
+
+def _remove_arrivals(row, h, ids, weights, centres, radius):
+    n = len(row)
+    first = np.ceil(np.clip(centres - radius, 0, n)).astype(np.intp)
+    stop = np.floor(np.clip(centres + radius, -1, n - 1)).astype(np.intp) + 1
+    width = int(np.max(stop - first))
+    if width <= 0:
+        return
+    cols = first[:, None] + np.arange(width)
+    rows, offsets = np.nonzero(cols < stop[:, None])
+    cols = cols[rows, offsets]
+    gain = weights[rows] * _arrival_window(cols - centres[rows], radius)
+    np.subtract.at(row, cols, gain * h[ids[rows], cols])
+
+
+def _travel_samples(source, scale, room):
+    """Travel times for one source and one batch. Disconnected points have infinite delay."""
+    paths = {}
+    if room is not None:
+        start = room.to_grid(source)[:2]
+
+    def travel(points):
+        times = np.linalg.norm(points - source, axis=1) * scale
+        if not np.isfinite(times).all():
+            raise ValueError("arrival times must be finite")
+        if room is None:
+            return times
+        z = points[:, 2]
+        bad = np.flatnonzero((z <= 0) | (z >= room.height))
+        if len(bad):
+            room._check(points[bad[0]], "microphone")
+        keys = list(zip(points[:, 0], points[:, 1]))
+        new = {key: i for i, key in enumerate(keys) if key not in paths}
+        if new:
+            subset = points[list(new.values())]
+            local = room.to_grid(subset)
+            free = room._free_mask(local)
+            if not free.all():
+                room._check(subset[np.flatnonzero(~free)[0]], "microphone")
+            clear = room.line_of_sight(source, subset)
+            for key, p, direct in zip(new, local, clear):
+                paths[key] = None if direct else room.geometry.shortest_path(start, p[:2])[0]
+        for i, key in enumerate(keys):
+            length = paths[key]
+            if length is not None:
+                times[i] = np.hypot(length, z[i] - source[2]) * scale
+        return times
+
+    return travel
+
+
+_TAPS = np.arange(-16, 17)
+_KAISER = np.kaiser(len(_TAPS), 8.6)
+
+
+def _shift_sum(h, ids, weights, shifts, start, stop):
+    """Mix fractional delays with a windowed sinc and zero extension at both ends."""
+    if not np.isfinite(shifts).all():
+        raise ValueError("arrival times must be finite")
+    limit = h.shape[1] + len(_TAPS)
+    shifts = np.clip(shifts, -limit, limit)
+    whole = np.rint(shifts).astype(np.intp)
+    kernel = np.sinc(_TAPS - (shifts - whole)[:, None]) * _KAISER
+    kernel *= (weights / kernel.sum(axis=1))[:, None]
+    samples = whole[:, None] + np.arange(start + _TAPS[0], stop + _TAPS[-1])
+    block = h[ids[:, None], samples.clip(0, h.shape[1] - 1)]
+    block[(samples < 0) | (samples >= h.shape[1])] = 0.
+    frames = np.lib.stride_tricks.sliding_window_view(block, len(_TAPS), axis=1)
+    return np.einsum("ij,ikj->k", kernel, frames)
+
+
+class _GridWindow:
+    """Select overlapping subgrids along a moving source or array."""
+
+    def __init__(self, axes, window, points):
+        shape = np.asarray(window, dtype=object)
+        if shape.shape != (3,) or any(isinstance(n, bool) or not isinstance(n, (int, np.integer))
+                                     or n < min(2, len(a)) for n, a in zip(shape, axes)):
+            raise ValueError("window needs three integer sizes, at least two per moving axis")
+        self.axes = axes
+        self.shape = tuple(min(len(a), int(n)) for n, a in zip(shape, axes))
+        self.target = None
+        self.spare = None
+        self.previous = points
+        self.interval = None
+        self.still = False
+
+    def around(self, points, preferred=None):
+        """Centre the window subject to including both ends of the array."""
+        axes = []
+        for j, (axis, size, values) in enumerate(zip(self.axes, self.shape, points.T)):
+            lo = axis.searchsorted(values.min(), side="right") - 1
+            hi = axis.searchsorted(values.max())
+            first = max(0, hi - size + 1)
+            last = min(len(axis) - size, lo)
+            if first > last:
+                return None
+            start = (lo + hi - size + 1) // 2 if preferred is None else preferred[j]
+            i = min(last, max(first, start))
+            axes.append(axis[i:i + size])
+        return tuple(axes)
+
+    def advance(self, grid, points, interval):
+        """Predict the first block beyond the current bounds in playback time."""
+        previous, dt = self.previous, self.interval or interval
+        self.previous, self.interval = points, interval
+        if points is None:
+            self.target = None
+            return None
+        delta = points - previous if previous is not None else np.zeros_like(points)
+        stopped = not delta.any()
+        paused, self.still = stopped and self.still, stopped
+        current = (grid.x, grid.y, grid.z)
+        inside = _in_grid(grid, points)
+        if self.target is not None:
+            if not inside and not _within_axes(self.target, points):
+                self.target = self.around(points)
+                return points
+            reverse = any((a[0] - b[0]) * d.mean() < 0 for a, b, d in zip(self.target, current, delta.T))
+            if inside and (paused or reverse):
+                self.target = None
+            else:
+                return None
+        if not inside:
+            self.target = self.around(points)
+            return points
+        if stopped:
+            return None
+
+        crossing = np.inf
+        starts = [a.searchsorted(b[0]) for a, b in zip(self.axes, current)]
+        for j, (axis, sub, size) in enumerate(zip(self.axes, current, self.shape)):
+            if len(axis) == size:
+                continue
+            v = delta[:, j]
+            p = points[:, j]
+            start = starts[j]
+            shift = max(1, (size - 1) // 2)
+            # Budget the new positions or receiver rows plus one playback block.
+            if grid.moving_source:
+                calls = shift * (np.prod(self.shape) // size)
+            else:
+                _, ny, nz = self.shape
+                calls = (ny * nz, shift * nz, ny * shift)[j]
+            lead = 1 + grid.seconds * calls / dt
+            for sign, edge in ((1, sub[-1]), (-1, sub[0])):
+                moving = sign * v > 0
+                if not moving.any():
+                    continue
+                steps = np.min((edge - p[moving]) / v[moving])
+                dest = min(len(axis) - size, max(0, start + sign * shift))
+                if steps <= lead and dest != start:
+                    starts[j] = dest
+                    crossing = min(steps, crossing)
+                    break
+        if not np.isfinite(crossing):
+            return None
+        focus = points + (np.floor(crossing + 1e-9) + 1) * delta
+        if self.spare is not None and _in_grid(self.spare, focus):
+            return None
+        self.target = self.around(focus, starts)
+        return focus
+
+
+class _GridProgress:
+    """Publish completed samples. The worker never rewrites a marked response."""
+
+    def __init__(self, shape):
+        self._done = np.zeros(shape, bool)
+        self._lock = threading.Lock()
+
+    def mark(self, k, j, i):
+        with self._lock:
+            self._done[k, j, i] = True
+
+    def covers(self, k, j, i):
+        with self._lock:
+            return self._done[k[:, :, None, None], j[:, None, :, None], i[:, None, None, :]].all()
+
+    def needed(self, grid, points):
+        """Unfinished samples for the predicted pose, grouped by height on the worker."""
+        if not _in_grid(grid, points):
+            return {}
+        # The two outer quintic samples can wait until the cubic is ready.
+        cubic = grid.method != "linear"
+        axes = zip((grid.z, grid.y, grid.x), points.T[::-1])
+        indices = [_grid_weights(axis, coord, cubic)[0] for axis, coord in axes]
+        needed = {}
+        for channel in zip(*indices):
+            for k, j, i in product(*channel):
+                if not self._done[k, j, i]:
+                    needed.setdefault(k, set()).add((j, i))
+        return needed
+
+    def unfinished(self, k, j):
+        """Select remaining work after the worker has filled the predicted pose."""
+        return ~self._done[k, j]
+
+
+def _within_axes(axes, points):
+    x, y, z = axes
+    return not (np.any(points < (x[0], y[0], z[0])) or np.any(points > (x[-1], y[-1], z[-1])))
+
+
+def _in_grid(grid, points):
+    return _within_axes((grid.x, grid.y, grid.z), points)
+
+
+def _covers(grid, pos, mics):
+    fixed, points = (mics, pos) if grid.moving_source else (pos, mics)
+    return np.array_equal(fixed, grid.fixed) and _in_grid(grid, points)
+
+
+def _grid_axis(values, edges, limit, allow_single=False):
+    axis = np.asarray(values, float)
+    if allow_single and axis.ndim <= 1 and axis.size == 1 and np.isfinite(axis).all():
+        return axis.reshape(1).copy()
+    if axis.ndim != 1 or len(axis) < 2 or not np.all(np.isfinite(axis)) or np.any(np.diff(axis) <= 0):
+        raise ValueError("grid axes must be strictly increasing with at least two finite coordinates")
+    if np.any(np.diff(axis) > limit + 1e-12):
+        raise ValueError("grid spacing must not exceed tol or the room cell size")
+    # Sample each side of a wall extension separately.
+    cuts = edges[(edges >= axis[0]) & (edges <= axis[-1])]
+    merged = np.union1d(axis, cuts)
+    points = []
+    for i in np.searchsorted(merged, cuts):
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(merged):
+                step = merged[j] - merged[i]
+                if abs(step) > 1e-5:
+                    points.extend((merged[i] + np.copysign(1e-5, step), merged[i] + step / 8, merged[i] + step / 2))
+    return np.union1d(merged, points)
+
+
+def _shared_indices(old, new):
+    """Index of each new coordinate in the previous grid, or -1 for a new point."""
+    if len(old) == len(new) and np.array_equal(old, new):
+        return np.arange(len(new))
+    i = np.minimum(np.searchsorted(old, new), len(old) - 1)
+    return np.where(old[i] == new, i, -1)
+
+
+def _near_first(old, new):
+    """Visit coordinates in order of distance from the old interval."""
+    if new[0] >= old[0]:
+        return np.arange(len(new))
+    if new[-1] <= old[-1]:
+        return np.arange(len(new) - 1, -1, -1)
+    distance = np.maximum(np.maximum(old[0] - new, new - old[-1]), 0.)
+    return np.argsort(distance, kind="stable")
+
+
+def _shared_runs(indices):
+    """Matching contiguous slices on the new and old axes, including nonuniform axes."""
+    if len(indices) == 1:
+        if indices[0] >= 0:
+            yield slice(None), slice(indices[0], indices[0] + 1)
+        return
+    dest = np.flatnonzero(indices >= 0)
+    if not len(dest):
+        return
+    if dest[-1] - dest[0] == indices[dest[-1]] - indices[dest[0]] == len(dest) - 1:
+        yield slice(dest[0], dest[-1] + 1), slice(indices[dest[0]], indices[dest[-1]] + 1)
+        return
+    cuts = np.flatnonzero((np.diff(dest) != 1) | (np.diff(indices[dest]) != 1)) + 1
+    for run in np.split(dest, cuts):
+        yield slice(run[0], run[-1] + 1), slice(indices[run[0]], indices[run[-1]] + 1)
+
+
+def _copy_overlap(old, h, iz, iy, ix, progress):
+    """Copy matching blocks before computing the first new response, without a grid-sized temporary."""
+    populated = False
+    for block in product(_shared_runs(iz), _shared_runs(iy), _shared_runs(ix)):
+        dest, source = zip(*block)
+        h[dest] = old.h[source]
+        populated = populated or np.isfinite(h[dest][..., 0]).any()
+        if progress is not None:
+            progress.mark(*dest)
+    return populated
+
+
+def _grid_weights(axis, coords, cubic, previous=None, *, quintic=False):
+    hi = np.searchsorted(axis, coords)
+    if len(axis) == 1 or np.array_equal(axis[hi], coords):
+        return hi[:, None], np.ones((len(coords), 1))
+    lo = np.where(axis[hi] == coords, hi, hi - 1)
+    step = axis[hi] - axis[lo]
+    t = (coords - axis[lo]) / np.where(step == 0, 1., step)
+    if cubic and len(axis) == 3:
+        left, right = np.diff(axis)
+        if abs(left - right) <= 1e-9 * min(left, right):
+            u = t + (lo - 1)
+            indices = np.where((hi == lo)[:, None], lo[:, None], np.arange(3))
+            return indices, np.column_stack((u * (u - 1) / 2, 1 - u * u, u * (u + 1) / 2))
+    if not cubic or len(axis) < 4:
+        return np.column_stack((lo, hi)), np.column_stack((1 - t, t))
+
+    # The outer interval of a growing window can use three points on the old side.
+    mid = lo if previous is None else lo + (coords < previous[0]) - (coords > previous[-1])
+    mid = np.clip(mid, 1, len(axis) - 3)
+    regular = step > 0
+    for j in (-1, 0, 1):
+        regular &= np.abs(axis[mid + j + 1] - axis[mid + j] - step) <= step * 1e-9
+    t += np.where(regular, lo - mid, 0)
+    a = np.where(regular, -t * (1 - t) * (2 - t) / 6, 0.)
+    b = np.where(regular, -t * (1 - t) * (1 + t) / 6, 0.)
+    indices = np.column_stack((np.where(regular, mid - 1, lo), np.where(regular, mid, lo),
+                               np.where(regular, mid + 1, hi), np.where(regular, mid + 2, hi)))
+    weights = np.column_stack((a, 1 - t - 2 * a + b, t + a - 2 * b, b))
+    if quintic and len(axis) >= 6:
+        rows = np.flatnonzero(regular & (lo == mid) & (lo >= 2) & (hi + 2 < len(axis)))
+        for j in (-2, 2):
+            gap = axis[lo[rows] + j + 1] - axis[lo[rows] + j]
+            rows = rows[np.abs(gap - step[rows]) <= step[rows] * 1e-9]
+        if len(rows):
+            # Repeat valid indices at the ends for rows that still use four samples.
+            indices = np.column_stack((indices[:, 0], indices, indices[:, -1]))
+            weights = np.column_stack((np.zeros(len(t)), weights, np.zeros(len(t))))
+            indices[rows] = lo[rows, None] + np.arange(-2, 4)
+            weights[rows] = _quintic_weights(t[rows])
+    return indices, weights
+
+
+def _quintic_weights(t):
+    """Lagrange weights at t in [0, 1] for nodes -2 to 3."""
+
+    def left(x):
+        a = (1 - x) * (2 - x) * (3 - x)
+        return a * x * (1 + x) / 120, -a * x * (2 + x) / 24, a * (1 + x) * (2 + x) / 12
+
+    return np.column_stack((*left(t), *left(1 - t)[::-1]))
+
+
+def _grid_sample(grid, points, previous=(None, None, None), *, rows=None):
+    x, y, z, h = grid.x, grid.y, grid.z, grid.h
+    if not _in_grid(grid, points):
+        return None
+
+    def sample(p, method):
+        cubic, quintic = method != "linear", method == "quintic"
+        i, u = _grid_weights(x, p[:, 0], cubic, previous[0], quintic=quintic)
+        j, v = _grid_weights(y, p[:, 1], cubic, previous[1], quintic=quintic)
+        k, w = _grid_weights(z, p[:, 2], cubic, previous[2], quintic=quintic)
+        if grid.progress is not None and not grid.progress.covers(k, j, i):
+            return None
+        out = np.empty((len(p), h.shape[-1]))
+        if grid.kernel is not None:
+            grid.kernel(h, i, j, k, u, v, w, out)
+            return out
+
+        # Limit the temporary array of neighbouring responses for large microphone arrays.
+        stride = i.shape[1] * j.shape[1] * k.shape[1] * h.itemsize
+        width = (1 << 20) // stride
+        batch = max(1, width // h.shape[-1])
+        for start in range(0, len(p), batch):
+            sl = slice(start, start + batch)
+            weights = w[sl, :, None, None] * v[sl, None, :, None] * u[sl, None, None, :]
+            index = (k[sl, :, None, None], j[sl, None, :, None], i[sl, None, None, :])
+            if rows is not None:
+                index = (rows[index],)
+            for offset in range(0, h.shape[-1], width):
+                cols = slice(offset, offset + width)
+                block = h[index + (cols,)]
+                np.einsum("mkji,mkjit->mt", weights, block, out=out[sl, cols])
+        return out
+
+    result = sample(points, grid.method)
+    if result is None:
+        return None
+    missing = ~_finite_rows(result)
+    if grid.method == "quintic" and missing.any():
+        result[missing] = sample(points[missing], "cubic")
+        missing = ~_finite_rows(result)
+    if grid.method != "linear" and missing.any():
+        result[missing] = sample(points[missing], "linear")
+        missing = ~_finite_rows(result)
+    return None if missing.any() else result
