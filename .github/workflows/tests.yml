@@ -85,15 +85,19 @@ jobs:
           rm -r diffractroom
           ls tests/data/reference.npz examples/scenes.py benchmark/evaluate.py CITATION.cff CHANGELOG.md
           python -m pytest -q
-      - name: README examples on the installed wheel (all but the training loop and Isaac Sim)
+      - name: Run README and user guide examples on the installed wheel
         working-directory: ${{ runner.temp }}
         run: |
-          python - "$GITHUB_WORKSPACE/README.md" <<'PY'
+          python - "$GITHUB_WORKSPACE" <<'PY'
           import re, sys
-          blocks = re.findall(r"```python\n(.*?)```", open(sys.argv[1], encoding="utf-8").read(), re.S)
-          for b in blocks:
-              compile(b, "README.md", "exec")
-          run = [b for b in blocks if "Room.random(" not in b and "diffractroom.isaac" not in b]
-          exec(compile("\n".join(run), "README.md", "exec"), {})
-          print("ran %d of %d blocks" % (len(run), len(blocks)))
+          from pathlib import Path
+
+          scope = {}
+          for name in ("README.md", "docs/guide.md"):
+              text = (Path(sys.argv[1]) / name).read_text(encoding="utf-8")
+              blocks = re.findall(r"```python\n(.*?)```", text, re.S)
+              assert blocks, name
+              for block in blocks:
+                  exec(compile(block, name, "exec"), scope)
+              print(f"{name} ran {len(blocks)} examples")
           PY

@@ -148,7 +148,7 @@ The last column counts early directions within 5° of the FDTD result.
 Versions 0.4.0 and 0.2.0 produced sound in all 7,110 cases and gave the same early azimuths.
 The two versions differed by less than 2 × 10⁻⁶ dB in level error and 10⁻⁴° in phase-difference error.
 
-To run all splits in single precision, use CUDA with the [Triton kernel](../README.md#installation-options).
+To run all splits in single precision, use CUDA with the [Triton kernel](../docs/guide.md#installation-options).
 
 ```bash
 python evaluate.py "$BENCH_DIR" --device cuda --preset fast --set btm_kernel=triton \

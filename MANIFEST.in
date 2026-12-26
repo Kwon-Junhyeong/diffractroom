@@ -2,7 +2,8 @@ include tests/data/*.npz
 include examples/*.py examples/*.kit
 include benchmark/evaluate.py
 include benchmark/README.md examples/README.md
-include docs/method.md docs/validation.md
+include docs/guide.md docs/floor-plans.md docs/method.md docs/validation.md
 include docs/fig/doorway-field.png docs/fig/measured_path.png
+include docs/fig/doorway_path.png docs/fig/lab_section.png docs/fig/moving_array.png
 include examples/results/ablation.json examples/results/isaac_door.json examples/results/moving_array.json
 include CITATION.cff CHANGELOG.md
