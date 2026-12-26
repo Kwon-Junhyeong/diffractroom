@@ -1,14 +1,110 @@
 # Method
 
-This page lists the models and the formulas the package evaluates. Time convention e^{jωt}: a path of length L
-contributes e^{−jkL}, k = ω/c, c = 343 m/s. Every transfer function G(f) multiplies the source spectrum referenced to
-1 m, so that the free field is e^{−jkL}/L.
+diffractroom searches for paths on the floor plan and evaluates each path in three dimensions.
+At each microphone it sums the complex pressures from the paths, including floor and ceiling images.
+`Room.transfer` returns this sum at the requested frequencies. `Room.rir` transforms it into a
+band-limited impulse response and can add a diffuse tail.
 
-Code: `geometry.py` (walls and convex corners of the grid), `paths.py` and `_numba_paths.py` (path search),
-`diffraction.py` (UTD and BTM), `impedance.py` (impedance correction), `model.py` (evaluation of all paths and
-floor/ceiling images at once), `tail.py` (diffuse tail), `room.py` (interface), `stream.py` (`Auralizer`).
+All pressures refer to the free field at 1 m. With the time convention $e^{j\omega t}$, a direct path
+of length $L$ has transfer function $G(f) = e^{-jkL}/L$, where $k = 2\pi f/c$.
+Each room uses a uniform sound speed $c$ (`sound_speed`, default 343 m/s). It sets the
+propagation delay $L/c$, the wavelength used for diffraction integrals and the time scale
+of the diffuse tail. The normalized impedance $\xi$ stays fixed when $c$ changes.
+With a fixed response duration, the default path length limit can change with $c$.
+Set `lmax` in metres to compare the same paths. The limit includes the endpoint.
+`Room` allows for rounding in the coordinate transform and the path length. It uses
+eight units in the last place at the larger of the room coordinate scale and the limit.
+The minimum separation between a point source and a microphone is the grazing
+tolerance (0.1 µm) plus the coordinate rounding allowance.
+
+[Path search](#paths) | [Single diffraction](#single-diffraction-utd) |
+[Double diffraction](#double-diffraction) | [Diffuse tail](#diffuse-tail) |
+[Impulse responses](#impulse-responses) | [Moving sources and microphones](#moving-sources-and-microphones)
 
 ## Geometry
+
+`Room` takes positions in world coordinates. The grid's positive x axis points at
+`room.yaw` radians counterclockwise from world +x. `room.origin` is the world position
+of the grid's lower left corner after padding and fitting. `room.to_grid` and
+`room.to_world` convert positions in metres and leave height unchanged. Path vertices,
+arrival azimuths and directions passed to directivity functions use the world axes.
+
+For wall segments the grid orientation determines where the rasterizer places
+corners. A straight wall oblique to both grid axes becomes a staircase, and each
+convex step can diffract sound. Aligning the grid with the wall before rasterization
+prevents those steps. Changing `yaw` on an existing image rotates its cells together
+and retains any steps already in the image.
+
+`Room.from_segments` keeps the world axes by default. With `yaw="auto"` it tries
+the wall directions modulo a right angle. For each segment, the shorter of its
+two projections onto the grid axes estimates the distance covered by steps.
+The selected direction minimizes the sum of those distances. It lies between
+−45° inclusive and 45° exclusive. The grid anchor and cell size stay fixed.
+An oblique partition can still form steps, and the rasterized walls can narrow
+a door. Check `room.route_clearance` before using the plan for a moving array.
+
+`Room.from_segments` widens each centre line by the specified thickness, with
+a minimum of one cell. Applying it to both faces of a solid wall can narrow an
+opening. `Room.from_wall_outlines` instead fills cells whose centres lie inside
+the section. Each array describes a solid with closed loops of matching endpoints.
+Nested loops make holes. Separate arrays are combined by union. A narrow section
+can vanish between cell centres. If a whole solid disappears, the loader raises
+`ValueError`. Check thin partitions on the original mesh as well.
+
+`Room.from_ros_map` uses all three values of the YAML origin. To read the grid
+separately, `load_ros_map(path, return_yaw=True)` returns the occupancy grid, cell
+size, origin pair and yaw.
+
+`Room.route_clearance` measures the closest approach to a wall along each straight move.
+For a 3D trajectory it also checks the floor and ceiling. Contact gives zero clearance,
+including a corner that a sound ray can graze. For a rotating array, supply intermediate
+poses to approximate the arc of each microphone with straight segments.
+
+On a ROS map, `keep_connected` permits a detour between points.
+`keep_route` requires the straight segments between successive points to remain clear.
+The loader marks every input pixel touched by a disc of radius `route_radius` moving
+along the segments. It rejects any grid alignment that puts a marked pixel in a solid
+or partial cell. The radius applies in the horizontal plane. Use `route_clearance` with
+3D positions to check the floor and ceiling.
+
+When several routes share a map, the loader checks the union of their swept areas.
+It never joins the end of one route to the start of another. The routes may occupy
+separate rooms unless `keep_connected` is also set. If `cell` lists several spacings,
+the loader tries each distinct spacing from largest to smallest. At each spacing it
+tries whole-pixel shifts of the origin in row order, starting at the map origin.
+
+`Room.line_of_sight` checks the direct sound path in the floor plan. It accepts
+paired trajectories or one fixed position and an array of positions. With a source
+trajectory of shape `(N, 3)` and microphone positions of shape `(N, M, 3)`, pass
+`sources[:, None, :]` and `microphones` to get a visibility mask of shape `(N, M)`.
+
+`Room.visibility_intervals` finds when a source and one microphone have a clear direct
+path. Both move at constant velocity between successive times. A single position
+keeps either device fixed. Omit `times` to space the positions uniformly from 0 to 1.
+The method returns pairs of start and end times. It ignores isolated instants of
+visibility or obstruction.
+
+Between two poses the horizontal positions $a(t)$ and $b(t)$ are linear in time.
+The direct path can change when the segment passes a wall corner $v$. The determinant
+of $a(t)-v$ and $b(t)-v$ is at most quadratic in $t$. The solver keeps roots with $v$
+between the two points and tests a ray between successive crossings. It samples away
+from tangencies. Unlike a single visibility query, the test allows only roundoff at
+a wall edge so a near miss cannot turn a brief opening into a longer one.
+
+To preserve a clear line between a source and a microphone at a given instant, add
+the two horizontal positions as a separate route with zero radius. Use this only
+when the segment has positive clearance. A sound ray can graze a corner that a
+route must avoid. Compare the clear intervals on both maps. If a direct path
+disappears, add the segment at the midpoint of the lost interval and fit again.
+Recheck the entire trajectory
+because a different grid origin can block a previously clear path.
+
+With `max_detour`, the loader compares the shortest horizontal paths between each pair
+of `keep_connected` positions on the input and candidate grids. It accepts the first
+alignment whose paths lengthen by at most `max_detour` metres. If none meets the limit,
+the loader raises `ValueError`. The bound applies to path length. A change in the number
+or spacing of corners can still affect diffraction. The number of pairs grows
+quadratically with the number of distinct positions.
 
 The floor plan is an occupancy grid of square cells (rows along y, columns along x). Walls are vertical and run from
 the floor (z = 0) to the ceiling (z = H). Every boundary between a free and a solid cell is part of a wall; collinear
@@ -19,12 +115,24 @@ angle φ is measured from one face (face 0) through the free space to the other 
 A segment is in line of sight when the midpoint of every piece between its crossings with the grid lines lies in a
 free cell (a point on a grid line is free when a cell on either side is, so legs along a face are not blocked).
 
+`mesh_first_hit` tests the segment in the original 3D mesh before rasterization.
+It counts contact at either endpoint and along a face. For a segment in the plane
+of a triangle, clipping against the three edges gives the first contact. A segment
+entirely inside a closed object can miss every face. The test gives no transmission
+coefficient and does not add paths over furniture to the floor-plan model.
+
 ## Paths
 
 All legs are straight in the plan once unfolded by the image method (Allen and Berkley 1979; Borish 1984). The image
 tree of a point is pruned: each image must lie behind its wall, within the maximum path length, and the wall must
 meet the beam of the previous image through the part of the previous wall it can see. Every candidate is traced back
 and its pieces checked for line of sight.
+
+For a source $S$, receiver $R$ and path length limit $L$, a corner $C$ can contribute
+only if the horizontal distances satisfy $|S-C|+|C-R|\leq L$. For a two-edge path,
+the search also adds the shortest available first and last legs to the straight
+distance between the corners. If this sum exceeds $L$, it skips the image search
+between them. Moving the receiver can bring new corners within the limit.
 
 | kind | path | parameters |
 |---|---|---|
@@ -33,6 +141,7 @@ and its pieces checked for line of sight.
 | double diffraction | S → walls* → Ca → walls* → Cb → walls* → R | as above; Ca = Cb needs a wall in between |
 | third order | S → C0 → Ca → Cb → R or S → Ca → Cb → C2 → R | (Ca, Cb) share a face (with `third_order_pairs="close"` also: closer than `third_order_far`, free leg); leg to the far corner ≥ `third_order_far`; `third_order_reflections` per leg |
 | fourth order (`fourth_order`) | pairs P and far corners C in the orders P P, P C C, C P C, C C P | as third order; every leg between two units ≥ `third_order_far` |
+| shortest path with five bends (`shortest_fifth`) | two pairs and one single corner | one shortest path per receiver, without wall reflections in the plan |
 | three close corners (`close_triples`) | S → Ca → Cb → Cc → R; with `fourth_order` also a far corner before or after (C T, T C) | both links free and shorter than `third_order_far` |
 
 A reflection on a face of a corner right before or after that corner is excluded: the wedge coefficient holds it.
@@ -56,9 +165,28 @@ path). A specular path contributes
 
     G = w ∏ R_i e^{−jkL} / L.
 
-## Single diffraction: UTD
+## Source directivity
 
-Kouyoumjian and Pathak (1974), hard faces, spherical incidence. For a corner at plan distances r_s and r_r from the
+`source_directivity(directions, freqs)` receives two NumPy arrays. Each row of
+`directions` is a unit vector from the source along the first leg in world coordinates.
+`freqs` contains the frequencies in Hz for the current block. For $N$ directions and
+$F$ frequencies, return a scalar or finite real or complex pressure gains of shape
+`(N,)`, `(N, 1)`, `(1, F)` or `(N, F)`. A one-dimensional result always indexes directions.
+
+The model weights each path before adding its complex pressure to the total. A wall
+reflection changes the horizontal departure direction. Each floor or ceiling image
+sets its own elevation, with the vertical direction reversed for an odd number of
+reflections. For a finite edge integral the model uses the direction of the shortest
+path through the edges for that image. A narrow beam can vary over the integration
+points, which this approximation omits. The diffuse tail is unchanged.
+
+`Auralizer` uses the same pattern for all sources. Keep it fixed while reusing cached
+responses. A zero gain can silence a path without changing its geometric arrival time.
+
+## Single diffraction (UTD)
+
+The uniform theory of diffraction (UTD) follows Kouyoumjian and Pathak (1974) for hard faces and spherical incidence.
+For a corner at plan distances r_s and r_r from the
 (unfolded) source and receiver, the diffraction point lies on the edge where the unfolded path is straight; s' and s
 are the 3D legs, β₀ the angle between the legs and the edge (sin β₀ = (r_s + r_r)/√((r_s + r_r)² + Δz²)), and
 
@@ -114,6 +242,10 @@ is moved by half a step so that no point falls on a stationary point. The contri
 1/(32 f_max) and linear interpolation, Fourier transformed, and divided by the interpolation loss sinc²(f Δt). Points
 arriving later than the cut length plus `btm_margin` are skipped.
 
+The Numba CPU kernel computes path lengths and amplitudes for a row of second-edge
+points together. It then adds them to the time bins in order, since several points
+can contribute to the same bin.
+
 **Near a shadow or reflection boundary.** Let φ be the distance of ν(π + aθ_S + cθ_R) to the nearest multiple of 2π,
 zero on a boundary of the edge. The term peaks along the line x = 1, on which the path runs straight across the edge:
 
@@ -166,6 +298,29 @@ The shortest geometric path can fall outside these patterns. Check `Room.first_a
 `modelled=False`. With `close_triples=True`, a fourth-order path can also combine three close
 corners with a distant corner. Floor and ceiling images of that path can reinforce or cancel its
 first arrival, so recovering the arrival time alone does not guarantee an accurate early level.
+
+## Shortest path with five bends
+
+`shortest_fifth=True` adds one path when the shortest route to a microphone turns at five
+corners. The search can return a different route for each microphone. If several routes
+tie, it keeps the one returned by `Geometry.shortest_path`. The option requires BTM and
+is off in all presets.
+
+The approximation divides the five corners into two disjoint pairs and one single corner.
+It minimizes the sum of distances within the pairs and averages tied partitions. Each pair
+uses the second-order BTM integral. The single corner uses UTD. Each calculation uses the
+accumulated incoming distance and the distance to the next corner or receiver. The factors
+are relative to free propagation over those distances. A shared face contributes a factor
+of one half, including when it connects two groups.
+
+For each floor or ceiling image within `lmax`, the model averages the two complex responses
+obtained by traversing the path in opposite directions. The length limit applies to the
+image path. Each pair integrates over its own `btm_span` without a further length cut.
+The result is an approximation to fifth-order diffraction. It omits alternative five-bend
+routes and five-bend paths with wall reflections. If an endpoint moves across a shadow
+boundary and the shortest path changes from five bends to four or six, the entire
+`d5` term disappears. The transfer function can change abruptly even when the path
+length changes smoothly.
 
 ## Three close corners: third-order BTM
 
@@ -220,6 +375,12 @@ the same way, so that single, double and third-order terms treat each face alike
 
 ## Diffuse tail
 
+Only cells connected to the source through open edges contribute to the volume V and surface
+area S. A corner contact does not connect two rooms. A microphone in a separate room receives
+no diffuse energy. An array shares the envelope at its centre if the centre is clear of walls
+and both the centre and every microphone can reach the source. Otherwise each microphone
+samples its own envelope.
+
 **Envelope.** The late energy density w(x, y, t) on the free cells, extruded over the height H, follows the
 diffusion equation of room acoustics (Valeau, Picaut and Hodgson 2006)
 
@@ -239,11 +400,144 @@ microphone pair at distance d is sin(kd)/(kd), as in a diffuse field (Cook et al
 call, of every array, hear the same plane waves. The noise is scaled by √(|h|²/f_s) and faded in with a raised cosine
 from `t_join` over `fade`.
 
+### Clarity
+
+`diffractroom.tail.clarity(e, dt, arrival=t)` compares the energy in the first 50 ms after
+the sound arrives with the energy in the rest of the recording. The result is C50 in dB.
+Set `early=0.08` for C80. Pass squared samples of one channel, filtered to the band of interest.
+Both the sample interval `dt` and the arrival time `t` are in seconds.
+
+Use the time of the first arrival in the recording. Use zero only if the response starts
+at that arrival. Samples before `t` are excluded. The sample at the split belongs to the late
+interval. If either interval has no energy, the result is NaN. Truncating the decay raises
+the ratio, so use recordings long enough to capture the tail.
+
+### Decay time
+
+Use the energy of one channel. For an impulse response, filter it to the frequency band of
+interest before squaring the samples. Set `dt` to the sampling interval in seconds.
+
+`diffractroom.tail.decay_fit(e, dt, start, stop)` integrates the energy backwards from the
+end of the recording, then fits a straight line in decibels between `start` and `stop`
+in seconds. Pass the full recording for each fit so that later energy contributes to both.
+The result contains `slope` in dB/s, `decay_time` in seconds for a 60 dB drop, and `r_squared`.
+The function returns `None` if the interval has fewer than three samples, the level stays flat
+or the integrated energy reaches zero. It does not subtract background noise.
+
+`diffractroom.tail.schroeder_t20(e, dt, t_from)` fits the part of the same curve between
+5 and 25 dB below its level at `t_from`. This interval can shift across two decay rates
+as a door opens. Use the same time intervals across recordings to compare the slopes directly.
+
 ## Impulse responses
 
-`Room.rir` evaluates G on the FFT grid of twice the requested length (so that late contributions do not wrap
-around), applies zero-phase raised-cosine tapers below `fmin` and over the top 10 % below `fmax`, and takes the
-inverse FFT. A direct path of length L becomes a band-limited pulse of spectrum 1/L (its sampled peak is lower).
+`Room.rir` uses an FFT at least twice the requested length. The padding covers the path length limit,
+height images and edge integration delays. The early response and the diffuse plane waves use the same
+zero-phase raised-cosine tapers below `fmin` and over the top 10 % below `fmax`. The tail envelope and
+fade follow the filtering, so some energy can extend outside the band. A direct path of length L becomes
+a band-limited pulse of spectrum 1/L (its sampled peak is lower).
+
+## Moving sources and microphones
+
+`Auralizer.step(n)` uses overlap-save convolution with the previous input samples. When the response
+changes, it filters the same input with both responses and fades between the outputs over one block.
+For sample $i$ in the block, starting at zero, the new output has weight $(i+0.5)/n$.
+
+**Small moves.** The renderer checks the segment from each previous position to its new
+position before reusing a response within `tol`. A wall across a segment, a change in
+direct visibility or a close pass by the source requires an update. For a close pass,
+the minimum source-to-microphone distance along the segment is at most half the
+relative displacement. The renderer also skips interpolation along such a segment.
+In background mode, the previous response can still play until the update finishes.
+The transition then lasts one block.
+
+**Grid limits.** A microphone at the source has no finite direct pressure in this model.
+Grid samples at that position are excluded. If the interpolation region comes within half
+a grid step of the source or crosses a contact between diagonally touching rooms, the renderer tries a
+smaller set of neighbours. When that fails it skips grid interpolation. Near the source,
+compare the result with `Room.rir` at the requested position.
+
+**Known route.** For each microphone, the renderer shifts the two impulse responses to a common
+first arrival before mixing them. It interpolates the arrival delay by distance along the segment.
+It splits the route at turns and wall extensions. With `split_on_visibility=True`, it also
+keeps both supplied poses around a change in direct or wall-reflected paths. A change between
+two samples can go undetected. Changes confined to diffraction do not split the route.
+
+When both devices move, `preload_source_route` pairs each source position with an
+array pose. Interpolation requires a common fraction of the segment for the source and
+every microphone. The longest displacement must fit within `tol`. The renderer uses
+neighbours from the last paired route for that source while both responses remain cached.
+
+**Response grid.** The renderer interpolates the impulse response samples along x, y and z.
+The default uses linear weights. Cubic interpolation uses four equally spaced points per axis
+where available. An axis of three equally spaced points uses a quadratic. Irregular spacing or
+an invalid neighbour can reduce the interpolation to linear. A cell with an invalid endpoint
+cannot supply a response. With `method="quintic"`, a centred six-point Lagrange polynomial
+replaces the cubic on axes with three equally spaced points on either side of the query.
+The renderer uses the cubic rules when either outer point is unavailable. In three dimensions
+the six-point rule can read 216 responses per microphone.
+
+`ResponseGrid` applies the same weights to measured responses. It maps each combination of
+coordinates to the corresponding row of the input array, so the rows can be in any order.
+The grid shares the array. Keep it unchanged while sampling. With single-precision coordinates,
+the sampler allows for rounding at recorded positions and when checking equal spacing.
+On irregular axes it uses linear weights wherever the required evenly spaced neighbours
+are missing. `ResponseGrid.sample` operates on each time sample separately.
+
+**First arrivals in measured responses.** `ResponseGrid.sample_aligned` uses the
+source position, sampling rate and speed of sound to align the first arrivals.
+Without a room it assumes clear paths. Pass `room=room` to use the shortest path
+around walls to the target and to each microphone with nonzero weight. The room
+supplies the speed of sound unless you set `sound_speed`. If the target and all
+its neighbours are unreachable, the sampler uses ordinary interpolation.
+Mixing reachable and unreachable positions raises `ValueError`. Keep separate
+grids for regions divided by a wall.
+
+For a target path length $d$ and a recorded path length $d_i$, the sampler reads the recorded
+response at $t + (d_i-d)/c$. It uses a 33-tap Kaiser-windowed sinc for fractional delays
+and extends recordings with zeros. The output window is centred at $d/c$ plus
+`time_offset`, the common recording delay in seconds. The default `half_width` is
+2 ms. Within 1 ms of the centre the sampler uses the aligned arrivals. From 1 to
+2 ms a raised cosine fades out their contribution.
+
+For closely spaced microphones the same window removes the original arrivals
+from the ordinary interpolation. If a recorded arrival falls in the taper,
+the removal window moves towards that arrival. Once the delay difference reaches
+`half_width` the window is centred on the recorded arrival. This keeps the
+original arrival from appearing twice. Reflections within a selected window
+can also shift. Check the result against recordings at intermediate positions.
+
+For large errors near a corner, compare `Room.rir` at adjacent positions before interpolating.
+A reflection can enter or leave the path set as the source moves. Check the reflection orders
+on the diffraction legs and repeat with a longer `lmax`. This limit selects paths. The frequency
+tapers in `Room.rir` have zero phase, so a change in the path set can affect samples before
+`lmax / room.sound_speed`. Compare both waveform and energy over the same interval.
+
+**Moving window.** With `window`, the initial grid covers the current source or all microphones.
+With `lookahead`, it also covers those positions translated by the specified displacement.
+The window size stays fixed. Only the initial placement uses this displacement.
+The renderer estimates the time to the boundary from successive positions and the audio block
+duration. It estimates preparation time from recent calls to `Room.rir` and the number of new
+positions or rows. A worker copies overlapping responses and prepares the samples needed at the
+predicted crossing first. If motion takes the source or array beyond both windows, the worker
+prepares a new window around the current positions. A pending playback request takes priority
+over filling that window. The worker can reuse the playback response when the source position
+and all microphone positions match the requested batch in channel order. While a response is
+being computed, a newer request can replace one that has yet to start.
+If the centred cubic needs a sample still in progress, the renderer
+can use four points with the query in the outer interval. It never extrapolates beyond the grid.
+
+Interpolation requires one end of the path to stay fixed and excludes the diffuse tail.
+If the target response is late, playback normally keeps the previous response. For a source
+or a single microphone moving along one grid axis, it can advance to the last grid line before
+the target. This requires a ready response within `tol` and a clear segment from the previous
+position to the target.
+
+`response(name)` reports the positions used in the last nonempty block. Its `position_error`
+is the largest Euclidean distance in metres between a source or microphone and its requested
+position in that block. During a fade, `previous=True` measures the outgoing response against
+the same target. To isolate interpolation error, compare the response with `Room.rir` at the
+applied positions. To include the effect of motion, use the requested positions instead.
+See [playback options](../examples/README.md#moving-sources-and-arrays).
 
 ## References
 
