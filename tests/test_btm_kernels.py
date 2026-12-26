@@ -30,6 +30,26 @@ def test_transfer_precision(dtype):
         room.model.transfer([0.], source, mic, {}, dtype=dtype)
 
 
+def test_beta_offset():
+    pytest.importorskip("numba")
+    from diffractroom._numba_btm import _beta_offset
+
+    e = np.r_[0., np.geomspace(1e-300, 1e12, 257)]
+    eta = np.log1p(e + np.sqrt(e * (e + 2)))
+    expected = 2 * np.sinh(eta / 3) ** 2
+    np.testing.assert_allclose([_beta_offset(x) for x in e], expected, rtol=1e-14, atol=0.)
+
+
+def test_numba_cube_root_at_exponent_boundaries():
+    pytest.importorskip("numba")
+    from diffractroom._numba_btm import _cbrt_positive
+
+    powers = np.ldexp(1., np.arange(1, 513))
+    x = np.r_[1., powers, np.nextafter(powers, 0.), np.nextafter(powers, np.inf),
+              np.geomspace(1., 8., 513)]
+    np.testing.assert_allclose([_cbrt_positive(v) for v in x], np.cbrt(x), rtol=1e-15, atol=0.)
+
+
 def test_kernel_options():
     occ = np.zeros((4, 4))
     assert Room(occ).model.btm_kernel == "torch"
@@ -69,6 +89,131 @@ def test_edge_grid(integral, cut):
     assert torch.isfinite(result).all()
     assert (result - ref).abs().max() <= tol * ref.abs().max()
     assert not result[-1].any()
+
+
+@pytest.mark.parametrize("paths", [1, 3])
+def test_numba_split_edge(monkeypatch, paths):
+    nb = pytest.importorskip("numba")
+    items = [[3., .2, 3., 1.1 + .3 * i, 1.2, .8, 1.5 * math.pi, 0.,
+              math.pi + .01, .5, 1., .6, .8, .4] for i in range(paths)]
+    args = (items, np.array([250., 850., 1700.]), 1., "cpu")
+    kernel = diffraction._btm_kernel("numba", "cpu")
+    expected = diffraction.btm2_each(*args, lcut=6.7)
+    monkeypatch.setattr(nb, "get_num_threads", lambda: 4)
+    actual = diffraction.btm2_each(*args, lcut=6.7, kernel=kernel)
+    assert expected.abs().sum(dim=1).min() > 0
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
+
+
+@pytest.mark.parametrize("limit", [3.2, 3.201, 3.35])
+def test_numba_path_length_cut(limit):
+    pytest.importorskip("numba")
+    items = [[1.5, .2, 1.5, 1., 1., .8, 1.5 * math.pi, 0., math.pi + a, 1., 1., .3, .7, .1]
+             for a in (.006, .9)]
+    args = (items, np.array([125., 750., 1700.]), 1., "cpu")
+    ref = diffraction.btm2_each(*args, lcut=limit)
+    actual = diffraction.btm2_each(*args, kernel=diffraction._btm_kernel("numba", "cpu"), lcut=limit)
+    torch.testing.assert_close(actual, ref, rtol=1e-10, atol=1e-13)
+
+
+def test_numba_includes_path_at_exact_cut():
+    pytest.importorskip("numba")
+    # At equal heights of ±1/64 the outer legs are each exactly 1 + 2**-14.
+    r = 1. - 2**-14
+    length = 3. + 2**-13
+    items = [[r, 1., r, 1., 1., .8, 1.5 * math.pi, 0., math.pi + .9, 1., 1., .3, .7, .1]]
+    args = (items, np.array([250., 343. * 32 / 8.5]), 3 / 64, "cpu")
+    kernel = diffraction._btm_kernel("numba", "cpu")
+    expected = diffraction.btm2_each(*args, lcut=length)
+    assert expected.abs().min() > 0
+    below = diffraction.btm2_each(*args, lcut=np.nextafter(length, 0.), kernel=kernel)
+    assert not below.any()
+    for cut in (length, np.nextafter(length, np.inf)):
+        actual = diffraction.btm2_each(*args, lcut=cut, kernel=kernel)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
+
+
+def test_numba_uniform_grid(monkeypatch):
+    pytest.importorskip("numba")
+    items = [[3., .2, 3., z, 1.2, .8, 1.5 * math.pi, 0., math.pi + .8, gain, 1., 1., 1., .7]
+             for z, gain in ((1.4, .5), (-1.4, -.3))]
+    args = (items, np.array([250., 1000., 4000.]), .5, "cpu")
+    expected = diffraction.btm2_each(*args, lcut=6.85)
+    assert expected.abs().sum(dim=1).min() > 0
+
+    def unexpected(*args):
+        pytest.fail("the uniform grid should not need a two-dimensional mesh")
+
+    monkeypatch.setattr(diffraction, "_line_grid", unexpected)
+    actual = diffraction.btm2_each(*args, lcut=6.85, kernel=diffraction._btm_kernel("numba", "cpu"))
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
+
+
+def test_edge_integral_at_equal_wavelengths(integral):
+    device, name, dt, tol = integral
+    items = [[3., .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., 3.4, .5, 1., 1., 1., 1.]]
+    f = np.array([250., 850., 1500.])
+    expected = diffraction.btm2_each(items, f * (343. / 350.), 2., device, dtype=dt)
+    actual = diffraction.btm2_each(items, f, 2., device, dtype=dt, sound_speed=350.,
+                                    kernel=diffraction._btm_kernel(name, device))
+    assert expected.abs().max() > 0
+    assert (actual - expected).abs().max() <= tol * expected.abs().max()
+
+
+def test_height_image_grids(integral, monkeypatch):
+    device, name, dt, tol = integral
+    items = [[3., .2, 3., z, 1.2, .8, 1.5 * math.pi, 0., math.pi + angle, gain, 1., 1., 1., .7]
+             for angle in (.01, .04) for z, gain in ((1.4, .5), (-1.4, -.3), (3.6, .2))]
+    args = (items, np.array([250., 850., 1500.]), 2., device)
+    expected = diffraction.btm2_each(*args, dtype=dt)
+    kernel = diffraction._btm_kernel(name, device)
+    sizes = []
+    original = diffraction._line_grid
+
+    def grid(u, rows, lines, K, dz):
+        sizes.append(len(rows))
+        return original(u, rows, lines, K, dz)
+
+    monkeypatch.setattr(diffraction, "_line_grid", grid)
+    actual = diffraction.btm2_each(*args, dtype=dt, kernel=kernel)
+    assert sizes == [2]
+    for a, b in zip(actual, expected, strict=True):
+        assert (a - b).abs().max() <= tol * b.abs().max()
+
+
+def test_channel_refinement(integral):
+    device, name, dt, tol = integral
+    pi = math.pi
+    items = [[3., .2, 3., 1.4, 1.2, .8, 1.5 * pi, 0., pi + x, .5, 1., 1., 1., 1.]
+             for x in (.02, .04, 1e-5, .8, -.8)]
+    f = np.array([300., 900., 1300.])
+    options = dict(dtype=dt, kernel=diffraction._btm_kernel(name, device), chunk=3)
+    ends = np.array([2, 2, 5])
+    def evaluate(rows, **kw):
+        return diffraction.btm2_weighted(rows, f, 2., device, None, **options, **kw).cpu().numpy()
+
+    expected = np.stack([evaluate(items[:2]), np.zeros(len(f)), evaluate(items[2:])])
+    actual = evaluate(items, channel_ends=ends)
+    np.testing.assert_allclose(actual, expected, rtol=tol, atol=1e-7 if name == "triton" else 1e-13)
+
+
+def test_fifth_order_pairs(integral):
+    device, name, dt, tol = integral
+    occ = np.zeros((25, 36), np.uint8)
+    occ[:16, [8, 26]] = 1
+    occ[8:, 17] = 1
+    opts = dict(device=device, xi=18., max_reflections=0, diffraction_reflections=0, sound_speed=347.,
+                shortest_fifth=True, btm_span=1., use_numba=False)
+    s, mics = (.9, 1.3, 1.5), [(6.5, 3.7, .3), (6.6, 3.8, .3)]
+    f = [200., 550., 1000.]
+    ref = Room(occ, **opts).transfer(s, mics, f, lmax=10., dtype=dt, components=True)["d5"]
+    paths = Room(occ, btm_kernel=name, **opts).prepare(s, mics, lmax=10.)
+    parts, info = paths.transfer(f, dtype=dt, components=True, profile=True, channel_batch=2, block_size=1)
+    assert info["btm_blocks"][name] > 0 and info["cache_hits"] > 0
+    assert np.any(ref) and np.max(abs(parts["d5"] - ref)) <= tol * np.max(abs(ref))
+    gain = lambda d, hz: (.2 - .4j) * hz[None, :] / 1000.
+    weighted = paths.transfer(f, dtype=dt, components=True, source_directivity=gain, channel_batch=2, block_size=1)
+    np.testing.assert_allclose(weighted["d5"], ref * gain(None, np.array(f)), rtol=tol, atol=tol * np.max(abs(ref)))
 
 
 def test_door(integral):
@@ -120,6 +265,9 @@ def test_triple_bins():
 
     ref = evaluate([100., 200., 300.])
     assert torch.all(ref.abs().sum(dim=1) > 0)
+    shifted = diffraction.btm3_weighted(items, np.array([100., 200., 300.]) * (350. / 343.), 1., "cpu",
+                                        sound_speed=350.)
+    torch.testing.assert_close(shifted, ref.sum(0), rtol=1e-10, atol=1e-14)
     torch.testing.assert_close(evaluate([100., 300.], cache), ref[:, [0, 2]])
     torch.testing.assert_close(evaluate([200., 300.], cache), ref[:, 1:])
     assert cache.hits == 2
