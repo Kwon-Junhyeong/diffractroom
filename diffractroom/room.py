@@ -7,19 +7,46 @@ import math
 import threading
 import warnings
 from time import perf_counter
+from typing import NamedTuple
 
 import numpy as np
 from scipy import ndimage
 
 from . import presets as _presets
-from .diffraction import _BinCache, _kernel_counts, torch
-from .floorplan import random_floorplan
-from .geometry import C_SOUND, Geometry
-from .maps import coarsen, load_ros_map, rasterize_segments
+from .diffraction import _BinCache, _kernel_counts, require_torch
+from .floorplan import CELL, _whole, random_floorplan
+from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
+from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _positions, _region_changes,
+                   _rasterize_outlines, _rasterize_segments, _routes, _wall_yaw, coarsen, fit_grid,
+                   load_floorplan_image, load_ros_map)
 from .model import Model
-from .tail import tail_ir
+from .tail import _band_taper, tail_ir
 
-ON_WALL = 1e-6          # Wall contact tolerance (m)
+
+def _rotation(yaw):
+    if not isinstance(yaw, (float, int, np.integer, np.floating)) or not math.isfinite(yaw):
+        raise ValueError("yaw must be a finite angle in radians")
+    if not yaw:
+        return None
+    c, s = math.cos(yaw), math.sin(yaw)
+    if math.remainder(yaw, math.pi / 2) == 0:
+        c, s = round(c), round(s)
+    return np.array([[c, -s], [s, c]])
+
+
+def _check_directivity(pattern):
+    if pattern is not None and not callable(pattern):
+        raise ValueError("source_directivity must be callable")
+
+
+def _array_centre(centre, height):
+    c = np.asarray(centre, float)
+    if c.shape not in ((2,), (3,)):
+        raise ValueError("centre must be (x, y) or (x, y, z)")
+    z = c[2] if len(c) == 3 else height
+    if z is None:
+        raise ValueError("give the height as centre[2] or height=")
+    return c[0], c[1], z
 
 
 class MicArray:
@@ -38,13 +65,15 @@ class MicArray:
     Raises
     ------
     ValueError
-        If the positions are not an (M, 3) array with M >= 1 or a single (x, y, z).
+        If the positions are not finite triples or the array is empty.
     """
 
     def __init__(self, positions):
         p = np.atleast_2d(np.asarray(positions, float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p):
             raise ValueError("microphone positions must be an [M, 3] array of (x, y, z) in metres, M >= 1")
+        if not np.isfinite(p).all():
+            raise ValueError("microphone coordinates must be finite")
         self.positions = p
 
     @classmethod
@@ -68,14 +97,11 @@ class MicArray:
         Raises
         ------
         ValueError
-            If neither centre nor height gives the height.
+            If the centre has the wrong shape, the height is missing or any coordinate is nonfinite.
         """
-        c = np.asarray(centre, float)
-        z = c[2] if len(c) > 2 else height
-        if z is None:
-            raise ValueError("give the height as centre[2] or height=")
+        x, y, z = _array_centre(centre, height)
         h = side / 2
-        return cls([(c[0] + dx, c[1] + dy, z) for dx, dy in ((-h, -h), (h, -h), (-h, h), (h, h))])
+        return cls([(x + dx, y + dy, z) for dx, dy in ((-h, -h), (h, -h), (-h, h), (h, h))])
 
     @classmethod
     def circle(cls, centre, radius, n, height=None, start_deg=0.0):
@@ -102,22 +128,45 @@ class MicArray:
         Raises
         ------
         ValueError
-            If neither centre nor height gives the height.
+            If n is not a positive integer, the centre has the wrong shape, the height
+            is missing or any coordinate is nonfinite.
         """
-        c = np.asarray(centre, float)
-        z = c[2] if len(c) > 2 else height
-        if z is None:
-            raise ValueError("give the height as centre[2] or height=")
+        x, y, z = _array_centre(centre, height)
+        if not _whole(n) or n < 1:
+            raise ValueError("n must be a positive integer")
+        n = int(n)
         a = np.radians(start_deg) + 2 * np.pi * np.arange(n) / n
-        return cls(np.stack([c[0] + radius * np.cos(a), c[1] + radius * np.sin(a), np.full(n, float(z))], 1))
+        return cls(np.stack([x + radius * np.cos(a), y + radius * np.sin(a), np.full(n, float(z))], 1))
 
     @property
     def centre(self):
         """Plan centre (x, y) of the array, ndarray of shape (2,)."""
         return self.positions[:, :2].mean(0)
 
+    @property
+    def centre_xyz(self):
+        """Array centre (x, y, z) in metres, ndarray of shape (3,)."""
+        return self.positions.mean(0)
+
     def __len__(self):
         return len(self.positions)
+
+
+def _batch_size(value):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError("channel_batch must be a positive integer")
+    return int(value)
+
+
+def _channel_groups(mics, size):
+    """Paths carry the horizontal geometry. Height images share the receiver z."""
+    start = 0
+    while start < len(mics):
+        stop = start + 1
+        while stop < min(start + size, len(mics)) and mics[stop][2] == mics[start][2]:
+            stop += 1
+        yield slice(start, stop)
+        start = stop
 
 
 def _positive(name, v, inf=False):
@@ -142,6 +191,27 @@ def _as_arrays(arrays):
     return [MicArray(arrays)], True
 
 
+class _RIRPlan(NamedTuple):
+    """Sampling and frequency grid shared by all source and receiver pairs in a call."""
+
+    fs: float
+    n: int
+    lmax: float
+    fmin: float
+    fmax: float
+    nfft: int
+    freqs: np.ndarray
+    taper: np.ndarray
+    dtype: object
+    channel_batch: int
+    source_directivity: object
+
+    def inverse(self, values):
+        spectrum = np.zeros((len(values), self.nfft // 2 + 1), complex)
+        spectrum[:, 1:len(self.freqs) + 1] = values * self.taper
+        return np.fft.irfft(spectrum, self.nfft, axis=1)[:, :self.n].copy()
+
+
 class Room:
     """A room of vertical walls given by an occupancy grid, with the floor at z = 0 and the ceiling at z = height.
 
@@ -159,6 +229,8 @@ class Room:
         `xi_from_absorption` converts a random-incidence absorption coefficient.
     origin : (float, float), optional
         World (x, y) of the grid corner (0, 0), m.
+    yaw : float, optional
+        Counterclockwise angle in radians from world +x to grid +x.
     preset : {"fast", "quick", "accurate"}, optional
         Named setting of the path search (`PRESETS`).
     device : str or torch.device, optional
@@ -167,10 +239,12 @@ class Room:
         Default "torch" when PyTorch is installed. "numpy" computes UTD diffraction only
         (``double_diffraction="utd"``).
     use_numba : bool, optional
-        Compiled path search; default when numba is installed.
+        Compiled path search and response grid interpolation. Enabled by default when Numba is installed.
     btm_kernel : {"torch", "numba", "triton"}, optional
         Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
         on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
+    sound_speed : float, optional
+        Uniform speed of sound in m/s, default 343. The impedance xi remains normalized by rho c.
     **params
         Parameters that override the preset (`PARAMETERS`).
 
@@ -178,6 +252,10 @@ class Room:
     ----------
     geometry : Geometry
         Walls and convex corners of the grid (grid frame).
+    floor_area : float
+        Total area of free cells in square metres, including disconnected regions.
+    input_floor_area : float
+        Free area before reducing an image or ROS map. Otherwise equal to floor_area.
     model : Model
         Path search and transfer functions.
     params : dict
@@ -195,34 +273,41 @@ class Room:
 
     See Also
     --------
-    Room.from_ros_map, Room.from_segments, Room.random
+    Room.from_image, Room.from_ros_map, Room.from_segments, Room.from_wall_outlines, Room.random
     """
 
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
-                 backend=None, use_numba=None, btm_kernel="torch", **params):
+                 backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0., **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
         cell, height = _positive("cell", cell), _positive("height", height)
         if xi is not None:
             xi = _positive("xi", xi)
-        origin = np.asarray(origin, float)
+        origin = np.array(origin, float, copy=True)
         if origin.shape != (2,) or not np.all(np.isfinite(origin)):
             raise ValueError("origin must be two finite numbers (x, y)")
+        self._rotation = _rotation(yaw)
+        self.yaw = float(yaw)
         if not (occ[0].all() and occ[-1].all() and occ[:, 0].all() and occ[:, -1].all()):
             occ = np.pad(occ, 1, constant_values=1)
-            origin = origin - cell
-        if not np.any(occ == 0):
+            origin = origin - (cell if self._rotation is None else self._rotation @ [cell, cell])
+        free = occ.size - np.count_nonzero(occ)
+        if not free:
             raise ValueError("the occupancy grid has no free cell")
+        self.input_floor_area = self.floor_area = free * cell * cell
         self.cell, self.height, self.xi, self.origin = cell, height, xi, origin
+        scale = max(1., height, cell * max(occ.shape), *np.abs(origin))
+        self._coord_tol = 8 * math.ulp(scale)
+        self._source_tol = GRAZE + self._coord_tol
         self.preset = preset
         self.params = _presets.resolve(preset, **params)
         self.geometry = Geometry(occ, cell)
         if len(self.geometry.corners) > 1000:
-            warnings.warn("%d corners: the path search grows with their number; a coarser or cleaned grid (cell=0.2 "
-                          "in Room.from_ros_map) keeps it fast" % len(self.geometry.corners), stacklevel=2)
+            warnings.warn(f"Path search may be slow with {len(self.geometry.corners)} diffraction edges. "
+                          "Check narrow passages before reducing the grid resolution.", stacklevel=2)
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
-                           btm_kernel=btm_kernel, **_presets.model_kwargs(self.params))
+                           btm_kernel=btm_kernel, sound_speed=sound_speed, **_presets.model_kwargs(self.params))
         self._lock = threading.RLock()
 
     def __getstate__(self):
@@ -232,21 +317,92 @@ class Room:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        if "yaw" not in state:
+            self.yaw, self._rotation = 0., None
         self._lock = threading.RLock()
 
     @classmethod
-    def from_ros_map(cls, yaml_path, cell=None, unknown="solid", **kwargs):
+    def from_image(cls, path, cell=None, *, width=None, origin=(0., 0.), threshold=0.5, invert=False,
+                   max_cell=None, allow_shrink=False, **kwargs):
+        """Read a floor plan with dark walls on a light background.
+
+        Parameters
+        ----------
+        path : str or path-like
+            PNG or PGM file. PNG requires Pillow.
+        cell : float, optional
+            Width of one square pixel in metres. Supply either cell or width.
+        width : float, optional
+            Width of the entire image in metres, including wall thickness and margins.
+        origin : array_like, shape (2,), optional
+            World coordinates of the lower left image corner in metres.
+        yaw : float, optional
+            Image rotation in radians counterclockwise from world +x.
+        threshold : float, optional
+            Pixels with brightness below this value on a scale of 0 to 1 are walls.
+        invert : bool, optional
+            Reverse the brightness scale for light walls on a dark background.
+        max_cell : float, optional
+            Reduce the grid with fit_grid up to this cell size in metres. Omit to keep every pixel.
+        allow_shrink : bool, optional
+            Let fit_grid reduce free space. By default it preserves wall coordinates.
+        **kwargs
+            Arguments of Room.
+
+        Returns
+        -------
+        Room
+
+        Raises
+        ------
+        ValueError
+            If the scale is missing or ambiguous, or an image or room setting is invalid.
+
+        Notes
+        -----
+        The bottom row of pixels lies at the lowest grid y coordinates. Transparent
+        pixels are free space. Remove labels and furniture before loading the plan.
+        """
+        if (width is None) == (cell is None):
+            raise ValueError("provide either width in metres or cell in metres per pixel")
+        grid = load_floorplan_image(path, threshold=threshold, invert=invert)
+        if width is not None:
+            cell = _positive("width", width) / grid.shape[1]
+        return cls._from_map(grid, cell, origin, None, max_cell, allow_shrink, **kwargs)
+
+    @classmethod
+    def from_ros_map(cls, yaml_path, cell=None, unknown="solid", *, max_cell=None, allow_shrink=False,
+                     keep_connected=None, keep_route=None, route_radius=0., max_detour=None, **kwargs):
         """Room from a ROS map (a YAML file and its PGM or PNG image).
 
         Parameters
         ----------
         yaml_path : str
             Path of the YAML file.
-        cell : float, optional
-            Coarser cell size, m, an integer multiple of the map resolution; a cell is solid when any of its pixels
-            is. None keeps the resolution of the map.
+        cell : float or sequence of float, optional
+            Cell size in metres, a positive integer multiple of the map resolution.
+            With keep_connected or keep_route, a sequence selects the largest listed
+            size that satisfies all constraints. None keeps the map resolution.
         unknown : {"solid", "free"}, optional
             How the pixels of unknown occupancy are read.
+        keep_connected : array_like, shape (N, 2), optional
+            Keep these world positions (x, y) in one floor region. Other regions may shrink or split.
+        max_detour : float, optional
+            Maximum increase in horizontal shortest path length in metres for every pair
+            of keep_connected positions, relative to the input map. Each candidate grid
+            may require a path search for every pair.
+        keep_route : array_like of shape (N, 2) or sequence of such arrays, optional
+            Preserve straight moves between consecutive (x, y) positions in each route.
+            Routes can differ in length. If keep_connected is
+            supplied, its points and all routes must share a floor region.
+        route_radius : float or sequence of float, optional
+            One horizontal radius in metres for all routes or one per route. Touching a
+            wall or map boundary is a collision. The default checks the centre lines.
+        max_cell : float, optional
+            Fit a grid up to this cell size in metres while preserving connectivity.
+            Use instead of cell to let fit_grid choose the alignment.
+        allow_shrink : bool, optional
+            Let fit_grid reduce free space. By default it preserves wall coordinates.
         **kwargs
             Arguments of `Room` (height, xi, preset, ...).
 
@@ -256,15 +412,99 @@ class Room:
 
         Notes
         -----
+        The YAML origin sets the position and yaw of the grid. Supply all positions in world coordinates.
         Each convex grid vertex adds a diffraction edge. Coarser cells reduce spurious edges in noisy maps.
+        With keep_connected or keep_route, specify cell. For each distinct size, the loader tries whole-pixel
+        shifts of the lower left corner in row order, starting with the original alignment. If none works,
+        the loader raises ValueError. A coarse cell containing any solid pixel stays solid.
+        Connectivity does not guarantee the same path lengths or lines of sight.
         """
-        occ, res, origin = load_ros_map(yaml_path, unknown=unknown)
-        if cell is not None:
-            occ, res = coarsen(occ, res, cell)
-        return cls(occ, cell=res, origin=origin, **kwargs)
+        if "yaw" in kwargs:
+            raise ValueError("the ROS map origin already specifies yaw")
+        occ, res, origin, yaw = load_ros_map(yaml_path, unknown=unknown, return_yaw=True)
+        return cls._from_map(occ, res, origin, cell, max_cell, allow_shrink, yaw=yaw, keep_connected=keep_connected,
+                             keep_route=keep_route, route_radius=route_radius, max_detour=max_detour, **kwargs)
 
     @classmethod
-    def from_segments(cls, segments, cell=0.2, thickness=0.2, margin=0.4, fill_outside=True, **kwargs):
+    def _from_map(cls, occ, res, origin, cell, max_cell, allow_shrink, *, keep_connected=None, keep_route=None,
+                  route_radius=0., max_detour=None, yaw=0., **kwargs):
+        if keep_connected is not None and cell is None:
+            raise ValueError("keep_connected requires a fixed cell size on a ROS map")
+        if max_detour is not None:
+            if keep_connected is None:
+                raise ValueError("max_detour requires keep_connected")
+            max_detour = float(max_detour)
+            if not math.isfinite(max_detour) or max_detour < 0:
+                raise ValueError("max_detour must be finite and nonnegative")
+        if keep_route is not None and cell is None:
+            raise ValueError("keep_route requires a fixed cell size on a ROS map")
+        if keep_route is None and (np.ndim(route_radius) or route_radius != 0.):
+            raise ValueError("route_radius requires keep_route")
+        rotation = _rotation(yaw)
+        if rotation is not None:
+            anchor = np.asarray(origin, float)
+            if anchor.shape != (2,) or not np.isfinite(anchor).all():
+                raise ValueError("origin must be two finite numbers (x, y)")
+            if keep_connected is not None:
+                keep_connected = (_positions(keep_connected, "keep_connected") - anchor) @ rotation
+            if keep_route is not None:
+                paths, route_radius = _routes(keep_route, route_radius)
+                keep_route = [(path - anchor) @ rotation for path in paths]
+                # Subtracting the world origin can round a tangent route away from a wall.
+                uncertainty = 8 * np.finfo(float).eps * np.max(np.abs(anchor))
+                route_radius = np.maximum(route_radius, ON_WALL) + uncertainty
+            origin = (0., 0.)
+        input_area = None
+        if max_cell is not None or cell is not None:
+            resolution = float(res)
+            input_area = (occ.size - np.count_nonzero(occ)) * resolution * resolution
+        if max_cell is not None:
+            if cell is not None:
+                raise ValueError("choose either cell or max_cell for a ROS map")
+            occ, res, origin = fit_grid(occ, res, max_cell, origin=origin, allow_shrink=allow_shrink)
+        elif allow_shrink:
+            raise ValueError("allow_shrink requires max_cell")
+        elif cell is not None:
+            original = occ
+            row = col = 0
+            constrained = keep_connected is not None or keep_route is not None
+            if np.ndim(cell):
+                if not constrained:
+                    raise ValueError("multiple cell sizes require keep_route or keep_connected")
+                steps = _candidate_steps(resolution, cell)
+                occ, row, col, step = _aligned_grid(original, resolution, steps, origin, keep_connected,
+                                                   keep_route, route_radius, max_detour)
+                res = step * resolution
+            elif constrained:
+                step = _cell_step(resolution, cell)
+                occ, row, col = _connected_blocks(original, resolution, step, origin, keep_connected,
+                                                  keep_route, route_radius, max_detour)
+                res = step * resolution
+            else:
+                occ, res = coarsen(occ, res, cell)
+                step = round(res / resolution)
+            origin = (origin[0] + col * resolution, origin[1] + row * resolution)
+            if res > resolution and not occ.all():
+                split, lost = _region_changes(original, occ, step, row, col)
+                if split or lost:
+                    changes = []
+                    if split:
+                        changes.append(f"split {split} floor region" + ("s" if split > 1 else ""))
+                    if lost:
+                        changes.append(f"removed {lost} floor region" + ("s" if lost > 1 else ""))
+                    warnings.warn(f"Coarsening to {res:g} m {' and '.join(changes)}. "
+                                  "Use max_cell in Python or --max-cell on the command line to preserve connectivity.",
+                                  stacklevel=3)
+        if rotation is not None:
+            origin = anchor + rotation @ origin
+        room = cls(occ, cell=res, origin=origin, yaw=yaw, **kwargs)
+        if input_area is not None:
+            room.input_floor_area = input_area
+        return room
+
+    @classmethod
+    def from_segments(cls, segments, cell=0.2, thickness=0.2, margin=0.4, fill_outside=True, *,
+                      yaw=0., origin=(0., 0.), **kwargs):
         """Room from straight walls, rasterized on a grid (`rasterize_segments`).
 
         Parameters
@@ -279,6 +519,13 @@ class Room:
             Space around the walls in the grid, m.
         fill_outside : bool, optional
             Make the free space outside the building solid, so that only the enclosed rooms remain.
+        yaw : float or "auto", optional
+            Grid rotation in radians counterclockwise from world +x. With
+            "auto", choose a wall direction to minimize the total length
+            of the shorter projections of the segments onto the grid axes.
+        origin : (float, float), optional
+            World position of a grid vertex, in metres. The grid extends far
+            enough on each side to contain all the walls and the margin.
         **kwargs
             Arguments of `Room` (height, xi, preset, ...).
 
@@ -286,9 +533,80 @@ class Room:
         -------
         Room
         """
-        occ, origin = rasterize_segments(segments, cell=cell, thickness=thickness, margin=margin,
-                                         fill_outside=fill_outside)
-        return cls(occ, cell=cell, origin=origin, **kwargs)
+        return cls._from_lines(segments, None, cell, thickness, margin, fill_outside, yaw, origin, kwargs)
+
+    @classmethod
+    def from_wall_outlines(cls, outlines, cell=0.2, margin=0.4, fill_outside=True, *,
+                           yaw=0., origin=(0., 0.), **kwargs):
+        """Fill closed wall sections without adding thickness to their faces.
+
+        Parameters
+        ----------
+        outlines : iterable of arrays of shape (N, 4)
+            One array of segments (x0, y0, x1, y1) in metres per solid wall.
+            Each array must form closed loops with matching endpoints. Segment
+            order and direction do not matter. Nested loops form holes within
+            a solid. Separate solids may overlap.
+        cell : float, optional
+            Grid spacing in metres.
+        margin : float, optional
+            Space around the walls in metres.
+        fill_outside : bool, optional
+            Fill free space connected to the edge of the grid.
+        yaw : float or "auto", optional
+            Grid angle in radians counterclockwise from world +x, or infer
+            it from the wall edges as in `Room.from_segments`.
+        origin : (float, float), optional
+            World position of a grid vertex in metres.
+        **kwargs
+            Arguments of `Room`.
+
+        Returns
+        -------
+        Room
+            Cells with centres inside a wall are solid from floor to ceiling.
+            A narrow part of a wall can disappear between cell centres.
+
+        Raises
+        ------
+        ValueError
+            If an outline is open, contains no cell centres or has invalid
+            coordinates, or if `fill_outside` leaves no enclosed space.
+        """
+        groups = [np.asarray(w, float) for w in outlines]
+        if not groups or any(w.ndim != 2 or not len(w) or w.shape[1] != 4 for w in groups):
+            raise ValueError("supply a nonempty (N, 4) segment array for each wall outline")
+        lines = np.concatenate(groups)
+        if not np.isfinite(lines).all():
+            raise ValueError("wall outlines must be finite")
+        sizes = [len(w) for w in groups]
+        return cls._from_lines(lines, sizes, cell, None, margin, fill_outside, yaw, origin, kwargs)
+
+    @classmethod
+    def _from_lines(cls, segments, sizes, cell, thickness, margin, fill_outside, yaw, origin, kwargs):
+        auto = isinstance(yaw, str) and yaw == "auto"
+        rotation = None if auto else _rotation(yaw)
+        anchor = np.asarray(origin, float)
+        if anchor.shape != (2,) or not np.isfinite(anchor).all():
+            raise ValueError("origin must be two finite numbers (x, y)")
+        if auto or rotation is not None or anchor.any():
+            segments = np.atleast_2d(np.array(segments, dtype=float, copy=True))
+            if segments.ndim != 2 or segments.shape[1] not in (4, 5):
+                raise ValueError("segments must be rows (x0, y0, x1, y1) or (x0, y0, x1, y1, thickness)")
+            if auto:
+                yaw = _wall_yaw(segments)
+                rotation = _rotation(yaw)
+            xy = segments[:, :4].reshape(-1, 2) - anchor
+            if rotation is not None:
+                xy = xy @ rotation
+            segments[:, :4] = xy.reshape(-1, 4)
+        scale = np.abs(anchor).max()
+        if sizes is None:
+            occ, corner = _rasterize_segments(segments, cell, thickness, margin, fill_outside, scale)
+        else:
+            occ, corner = _rasterize_outlines(segments, sizes, cell, margin, fill_outside, scale)
+        origin = anchor + (corner if rotation is None else rotation @ corner)
+        return cls(occ, cell=cell, origin=origin, yaw=yaw, **kwargs)
 
     @classmethod
     def random(cls, seed, size=60, **kwargs):
@@ -307,7 +625,7 @@ class Room:
         -------
         Room
         """
-        return cls(random_floorplan(seed, size=size), cell=0.2, **kwargs)
+        return cls(random_floorplan(seed, size=size), cell=CELL, **kwargs)
 
     def to_grid(self, p):
         """Position in the grid frame.
@@ -323,18 +641,64 @@ class Room:
             The positions with x and y relative to the grid corner (0, 0); z is unchanged.
         """
         p = np.array(p, float)
+        if not p.ndim or p.shape[-1] not in (2, 3):
+            raise ValueError("positions must have two or three coordinates")
         p[..., :2] -= self.origin
+        if self._rotation is not None:
+            p[..., :2] = p[..., :2] @ self._rotation
+        # Preserve grid lines after subtracting a distant world origin.
+        xy = p[..., :2]
+        aligned = np.rint(xy / self.cell) * self.cell
+        np.copyto(xy, aligned, where=np.abs(xy - aligned) <= self._coord_tol)
         return p
+
+    def to_world(self, p):
+        """Convert positions from the grid frame to the world frame.
+
+        Parameters
+        ----------
+        p : array_like, shape (..., 2) or (..., 3)
+            Positions along the grid axes in metres from the grid corner.
+
+        Returns
+        -------
+        ndarray
+            World positions in metres with the same shape and heights as `p`.
+        """
+        p = np.array(p, float)
+        if not p.ndim or p.shape[-1] not in (2, 3):
+            raise ValueError("positions must have two or three coordinates")
+        if self._rotation is not None:
+            p[..., :2] = p[..., :2] @ self._rotation.T
+        p[..., :2] += self.origin
+        return p
+
+    def _grid_pattern(self, pattern):
+        """Pass world directions to the source pattern when tracing in the grid frame."""
+        if pattern is None or self._rotation is None:
+            return pattern
+
+        def rotated(directions, freqs):
+            world = directions.copy()
+            world[:, :2] = directions[:, :2] @ self._rotation.T
+            return pattern(world, freqs)
+
+        return rotated
+
+    @property
+    def sound_speed(self):
+        """Speed of sound in this room, m/s."""
+        return self.model.sound_speed
 
     @property
     def walls(self):
         """Wall segments, ndarray of shape (W, 2, 2): the two end points (x, y) of each wall, world frame, m."""
-        return np.array([[w.p0, w.p1] for w in self.geometry.walls]).reshape(-1, 2, 2) + self.origin
+        return self.to_world(np.array([[w.p0, w.p1] for w in self.geometry.walls]).reshape(-1, 2, 2))
 
     @property
     def corners(self):
         """Convex corners (diffracting vertical edges), ndarray of shape (C, 2), world frame, m."""
-        return np.array([cn.pos for cn in self.geometry.corners]).reshape(-1, 2) + self.origin
+        return self.to_world(self.geometry._cpos)
 
     def is_free(self, p):
         """Whether a point lies in the free space.
@@ -350,10 +714,64 @@ class Room:
             False also on a wall face or corner (within 1e-6 m of a solid cell), where the image sources and the
             diffraction angles are not defined.
         """
+        p = np.asarray(p, float)
+        if p.shape not in ((2,), (3,)) or not np.isfinite(p).all():
+            return False
         q = self.to_grid(p)
         ok = bool(self.geometry.free(q[0], q[1])) and self.geometry.wall_distance(q[0], q[1], ON_WALL) >= ON_WALL
         if len(q) > 2:
             ok = ok and 0.0 < q[2] < self.height
+        return ok
+
+    def route_clearance(self, positions):
+        """Minimum clearance in metres along each straight segment of a trajectory.
+
+        Parameters
+        ----------
+        positions : array_like, shape (N, 2), (N, 3) or (N, M, 3)
+            World coordinates of a moving point or M microphones at N successive poses.
+            With heights, clearance includes the floor and ceiling.
+
+        Returns
+        -------
+        ndarray of shape (N-1,) or (N-1, M)
+            Distance to the nearest surface between each pair of consecutive poses.
+            Zero indicates an invalid endpoint, a crossing or contact. The wall contact
+            tolerance is 1e-6 m. Each microphone follows its own straight segment.
+
+        Raises
+        ------
+        ValueError
+            If the coordinates are not finite, the shape is invalid or there are fewer than two poses.
+        """
+        points = np.asarray(positions, float)
+        single = points.ndim == 2 and points.shape[-1] in (2, 3)
+        array = points.ndim == 3 and points.shape[-1] == 3 and points.shape[1] > 0
+        if not (single or array):
+            raise ValueError("positions must have shape (N, 2), (N, 3) or (N, M, 3)")
+        if len(points) < 2 or not np.isfinite(points).all():
+            raise ValueError("route clearance requires at least two finite poses")
+        points = self.to_grid(points)
+        xy = points[..., :2]
+        valid = self.geometry.free(xy[..., 0], xy[..., 1], tol=0.)
+        if points.shape[-1] == 3:
+            z = points[..., 2]
+            vertical = np.minimum(z, self.height - z)
+            valid &= vertical > 0.
+            vertical = np.minimum(vertical[:-1], vertical[1:])
+        clearance = np.zeros_like(valid[:-1], dtype=float)
+        for i in np.ndindex(clearance.shape):
+            if valid[:-1][i] and valid[1:][i]:
+                gap = self.geometry._wall_clearance(xy[:-1][i], xy[1:][i])
+                clearance[i] = gap if points.shape[-1] == 2 else min(gap, vertical[i])
+        return clearance
+
+    def _free_mask(self, points):
+        """Free microphones in grid coordinates, with the same wall clearance as is_free."""
+        x, y, z = points.T
+        ok = self.geometry.free(x, y) & (z > 0) & (z < self.height)
+        for i in np.flatnonzero(ok):
+            ok[i] = self.geometry.wall_distance(x[i], y[i], ON_WALL) >= ON_WALL
         return ok
 
     def _clear_cells(self, clearance):
@@ -361,7 +779,7 @@ class Room:
         g = self.geometry
         dist = ndimage.distance_transform_edt(g.occ == 0) * g.cell
         c = np.argwhere((g.occ == 0) & (dist >= clearance))
-        return np.stack([(c[:, 1] + 0.5) * g.cell, (c[:, 0] + 0.5) * g.cell], 1) + self.origin
+        return self.to_world((c[:, ::-1] + 0.5) * g.cell)
 
     def random_source(self, rng=None, clearance=0.7, z=1.4):
         """A random source position at the centre of a free cell.
@@ -451,18 +869,102 @@ class Room:
         return np.array([(p[0], p[1], z) for p in out]).reshape(-1, 3)
 
     def line_of_sight(self, a, b):
-        """Whether the plan segment between two points is free of walls, 1 mm at each end left out.
+        """Check whether the open segments between paired positions are clear of walls.
 
         Parameters
         ----------
-        a, b : array_like, shape (2,) or (3,)
-            Points, world frame, m; z is ignored.
+        a, b : array_like, shape (..., 2) or (..., 3)
+            World positions in metres. Only x and y are used. Leading dimensions
+            broadcast, so two trajectories of length N give N pairs.
 
         Returns
         -------
-        bool
+        bool or ndarray of bool
+            A single result for two points, otherwise one result per pair.
+
+        Raises
+        ------
+        ValueError
+            If the shapes are incompatible or an x or y coordinate is nonfinite.
         """
-        return self.geometry.clear(self.to_grid(np.asarray(a, float)[:2]), self.to_grid(np.asarray(b, float)[:2]))
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        if any(not p.ndim or p.shape[-1] not in (2, 3) or not np.isfinite(p[..., :2]).all() for p in (a, b)):
+            raise ValueError("each point must have finite x and y coordinates and an optional height")
+        a, b = self.to_grid(a[..., :2]), self.to_grid(b[..., :2])
+        if a.ndim == b.ndim == 1:
+            return self.geometry.clear(a, b)
+        return self.geometry.clear_segments(a, b, self.model.pf.use_numba)
+
+    def visibility_intervals(self, source, microphone, *, times=None):
+        """Find intervals of direct sound as a source and microphone move along straight segments.
+
+        Parameters
+        ----------
+        source, microphone : array_like of shape (N, 2), (N, 3), (2,) or (3,)
+            World coordinates in metres. A single point stays fixed. Two trajectories
+            must use the same times. Each device moves at constant velocity between
+            successive positions. Heights must stay between the floor and ceiling.
+        times : array_like of shape (N,), optional
+            Strictly increasing times in seconds. By default the poses are equally
+            spaced from 0 to 1. Two fixed points use the endpoints 0 and 1.
+
+        Returns
+        -------
+        ndarray of shape (K, 2)
+            Start and end times of the intervals with a clear direct path. Isolated
+            instants of contact or visibility do not split or add an interval.
+
+        Raises
+        ------
+        ValueError
+            If the times or positions are invalid, or either trajectory touches a wall.
+        """
+        paths = []
+        size = None
+        for name, points in (("source", source), ("microphone", microphone)):
+            if np.iscomplexobj(points):
+                raise ValueError(f"{name} must have real coordinates")
+            points = np.asarray(points, float)
+            if points.ndim == 1 and points.size in (2, 3):
+                route = np.stack((points, points))
+            elif points.ndim == 2 and len(points) >= 2 and points.shape[1] in (2, 3):
+                if size is not None and size != len(points):
+                    raise ValueError("source and microphone must have the same number of poses")
+                size = len(points)
+                route = points
+            else:
+                raise ValueError(f"{name} must be a point or a trajectory with at least two poses")
+            if not np.all(self.route_clearance(route) > 0.):
+                raise ValueError(f"{name} trajectory must stay in free space without touching a wall")
+            paths.append(self.to_grid(points[..., :2]))
+        size = size or 2
+        if times is None:
+            times = np.linspace(0., 1., size)
+        else:
+            if np.iscomplexobj(times):
+                raise ValueError("times must be real")
+            times = np.asarray(times, float)
+            if times.shape != (size,) or not np.isfinite(times).all() or np.any(times[1:] <= times[:-1]):
+                raise ValueError("times must be finite and strictly increasing, one per pose")
+            if not math.isfinite(float(times[-1]) - float(times[0])):
+                raise ValueError("times must span a finite duration")
+        a, b = (np.broadcast_to(path, (size, 2)) for path in paths)
+        intervals = []
+        for i, (start, stop) in enumerate(zip(times, times[1:])):
+            if np.array_equal(a[i], a[i + 1]) and np.array_equal(b[i], b[i + 1]):
+                visible = [(0., 1.)] if self.geometry.clear(a[i], b[i]) else []
+            else:
+                visible = self.geometry._visible_intervals(a[i:i + 2], b[i:i + 2], self.model.pf.use_numba)
+            for low, high in visible:
+                left = start if low == 0. else start + low * (stop - start)
+                right = stop if high == 1. else start + high * (stop - start)
+                if right <= left:
+                    continue
+                if intervals and intervals[-1][1] == left:
+                    intervals[-1][1] = right
+                else:
+                    intervals.append([left, right])
+        return np.asarray(intervals, float).reshape(-1, 2)
 
     def _check(self, p, what):
         p = np.asarray(p, float)
@@ -470,11 +972,17 @@ class Room:
             raise ValueError("%s must be (x, y, z), three finite numbers in metres" % what)
         q = self.to_grid(p)
         if not self.is_free(p):
-            if self.geometry.free(q[0], q[1]) and 0.0 < q[2] < self.height:
-                raise ValueError("%s (%.3f, %.3f, %.3f) lies on a wall face or corner: move it into the room"
-                                 % ((what,) + tuple(p)))
-            raise ValueError("%s (%.3f, %.3f, %.3f) is not in the free space between floor (0) and ceiling (%g)"
-                             % ((what,) + tuple(p) + (self.height,)))
+            label = f"{what} at ({p[0]:.12g}, {p[1]:.12g}, {p[2]:.12g}) m"
+            if not 0.0 < p[2] < self.height:
+                raise ValueError(f"{label} requires a height strictly between 0 and {self.height:.12g} m")
+            if self.geometry.free(q[0], q[1]):
+                raise ValueError(f"{label} lies on a wall face or corner")
+            walls = self.walls
+            lo, hi = walls.min(axis=(0, 1)), walls.max(axis=(0, 1))
+            if np.any(p[:2] < lo) or np.any(p[:2] > hi):
+                raise ValueError(f"{label} is outside the room bounds "
+                                 f"(x from {lo[0]:.12g} to {hi[0]:.12g} m, y from {lo[1]:.12g} to {hi[1]:.12g} m)")
+            raise ValueError(f"{label} lies inside a wall")
         return q
 
     def paths(self, source, mic, near=None, slack=0.1):
@@ -493,8 +1001,8 @@ class Room:
         Returns
         -------
         dict
-            Lists of path descriptions in the grid frame by kind: "spec", "d1", "d2", and "d3" and "d4" when the
-            setting has third- and fourth-order paths (`Model.paths`).
+            Lists of paths by kind in the grid frame. "spec" covers image sources.
+            "d1" to "d5" group paths by the enabled diffraction orders (`Model.paths`).
 
         Raises
         ------
@@ -503,7 +1011,7 @@ class Room:
             source, or if near is farther than slack from the microphone.
         """
         s, m = self._check(source, "source"), self._check(mic, "microphone")
-        if math.dist(s, m) == 0.0:
+        if math.dist(s, m) <= self._source_tol:
             raise ValueError("the microphone coincides with the source")
         nr = None if near is None else self.to_grid(np.asarray(near, float)[:2])
         with self._lock:
@@ -526,7 +1034,7 @@ class Room:
         -------
         list of dict
             Paths ordered by length, then by events. An empty list means no path met the search criteria.
-            Each dict has a kind ("spec" for direct and reflected paths or "d1" through "d4" for diffraction),
+            Each dict has a kind ("spec" for direct and reflected paths or "d1" through "d5" for diffraction),
             length in metres, delay in seconds and a points array of shape (N, 3) in world coordinates, m.
             The events tuple describes points[1:-1] in order. Each pair is ("wall", i) for a reflection on
             room.walls[i] or ("corner", i) for diffraction at room.corners[i].
@@ -544,7 +1052,7 @@ class Room:
         """
         lm = self._path_limits(lmax, limit)
         s, m = self._check(source, "source"), self._check(mic, "microphone")
-        if math.dist(s, m) == 0.0:
+        if math.dist(s, m) <= self._source_tol:
             raise ValueError("the microphone coincides with the source")
         paths = self._search(s, m, lm)
         candidates = [(length, self._path_events(corners, legs), kind, corners, legs)
@@ -553,7 +1061,7 @@ class Room:
         result = []
         for length, events, kind, corners, legs in candidates[:limit]:
             points = self._path_points(s, m, corners, legs)
-            result.append(dict(kind=kind, length=length, delay=length / C_SOUND, points=points, events=events))
+            result.append(dict(kind=kind, length=length, delay=length / self.sound_speed, points=points, events=events))
         return result
 
     def array_paths(self, source, array, *, lmax=None, limit=None):
@@ -589,10 +1097,10 @@ class Room:
         The mask records which paths the search found. Walls, length limits and search settings
         can exclude a path.
         """
-        lm = self._path_limits(lmax, limit)
-        return self.prepare(source, array, lmax=lm)._group(limit)
+        self._check_limit(limit)
+        return self.prepare(source, array, lmax=lmax)._group(limit)
 
-    def path_transfers(self, source, array, freqs, *, lmax=None, limit=None, dtype=None):
+    def path_transfers(self, source, array, freqs, *, lmax=None, limit=None, dtype=None, source_directivity=None):
         """Resolve the complex transfer function of one array into individual paths.
 
         Parameters
@@ -609,6 +1117,8 @@ class Room:
             Keep at most this many paths in the order returned by `array_paths`.
         dtype : torch.dtype, optional
             Computation precision as in `transfer`.
+        source_directivity : callable, optional
+            Directional pressure gain as in `transfer`.
 
         Returns
         -------
@@ -631,7 +1141,8 @@ class Room:
         """
         f, lm = self._transfer_params(freqs, lmax, dtype)
         self._check_limit(limit)
-        return self.prepare(source, array, lmax=lm)._group(limit, f, dtype)
+        _check_directivity(source_directivity)
+        return self.prepare(source, array, lmax=lm)._group(limit, f, dtype, source_directivity)
 
     def prepare(self, source, array, *, lmax=None):
         """Find paths once for repeated frequency sweeps.
@@ -665,7 +1176,8 @@ class Room:
         paths = [self._search(s, m, lm, centre, slack) for m in mics]
         return PreparedPaths(self, s, mics, paths, lm, perf_counter() - start)
 
-    def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype):
+    def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype, source_directivity):
+        source_directivity = self._grid_pattern(source_directivity)
         groups = {}
         plans = []
         for i, (m, paths) in enumerate(zip(mics, paths_by_mic, strict=True)):
@@ -693,7 +1205,7 @@ class Room:
                 if f is not None:
                     plans[i][2][id(row)] = response[i]
             result.append(dict(kind=kind, events=events, present=np.isfinite(length), length=length,
-                               delay=length / C_SOUND, points=points))
+                               delay=length / self.sound_speed, points=points))
             if f is not None:
                 result[-1]["transfer"] = response
         for m, paths, targets in plans:
@@ -706,14 +1218,23 @@ class Room:
                     dest += values
 
             with self._lock:
-                self.model.transfer(f, s, m, paths, lmax=lm, dtype=dtype, collect=collect)
+                self.model.transfer(f, s, m, paths, lmax=lm, dtype=dtype, collect=collect,
+                                    source_directivity=source_directivity)
             for dest in targets.values():
                 dest[f < 1] = 0
         return result
 
     def _path_limits(self, lmax, limit):
         self._check_limit(limit)
-        return self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
+        lm = self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
+        return self._inclusive_limit(lm)
+
+    def _inclusive_limit(self, length):
+        # Grid translation and the scalar and vector norms can round in opposite directions.
+        return length + max(self._coord_tol, 8 * math.ulp(length))
+
+    def _coincident(self, a, b):
+        return np.linalg.norm(a - b, axis=-1) <= self._source_tol
 
     @staticmethod
     def _check_limit(limit):
@@ -725,6 +1246,17 @@ class Room:
         cut = lm if math.isfinite(lm) else None
         with self._lock:
             return self.model.paths(s[:2], m[:2], near=near, slack=slack, lmax=cut, max_len=cut)
+
+    def _specular_paths(self, source, microphones, limit):
+        """Wall sequences and grazing weights for the direct sound and wall reflections."""
+        s = self.to_grid(source)
+        limit = self._inclusive_limit(limit)
+        cut = limit if math.isfinite(limit) else None
+        with self._lock:
+            return tuple(tuple((leg.walls, leg.weight)
+                               for leg in self.model.pf.legs(s[:2], m[:2], max_len=cut)
+                               if np.hypot(leg.length, m[2] - s[2]) <= limit)
+                         for m in self.to_grid(microphones))
 
     @staticmethod
     def _routes(paths, dz, lm):
@@ -756,18 +1288,21 @@ class Room:
         points = [nodes[0]]
         for i, leg in enumerate(legs):
             if leg.walls:
-                ok, hits, _ = self.model.pf._trace(nodes[i], nodes[i + 1], leg.walls, leg.virt_a)
+                ok, hits, _ = self.model.pf._trace(nodes[i], nodes[i + 1], leg.walls)
                 if not ok or len(hits) != len(leg.walls) + 2:
                     raise RuntimeError("could not reconstruct the reflection points")
                 points.extend(hits[1:-1])
             points.append(nodes[i + 1])
+        return self._world_path(points, s[2], m[2])
+
+    def _world_path(self, points, start_z, end_z):
         xy = np.asarray(points)
         # Height varies linearly with cumulative distance in the unfolded plan.
         d = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
-        z = s[2] + (m[2] - s[2]) * d / d[-1] if d[-1] else np.linspace(s[2], m[2], len(xy))
-        return np.column_stack((xy + self.origin, z))
+        z = start_z + (end_z - start_z) * d / d[-1] if d[-1] else np.linspace(start_z, end_z, len(xy))
+        return np.column_stack((self.to_world(xy), z))
 
-    def first_arrival(self, source, point, check_model=True):
+    def first_arrival(self, source, point, check_model=True, *, lmax=None, return_path=False):
         """Find the first arrival from the shortest unobstructed path around walls.
 
         The search is independent of the reflection and diffraction orders used for synthesis.
@@ -777,66 +1312,94 @@ class Room:
         source, point : array_like, shape (3,)
             Positions, world frame, m; point is e.g. the centre of an array.
         check_model : bool, optional
-            Also say whether the engine's path set holds this path.
+            Report whether the first arrival is in the path set within lmax.
+        lmax : float, optional
+            3D length limit in metres for model coverage, as in transfer. The geometric
+            arrival is independent of this limit. Use the same limit as in synthesis.
+        return_path : bool, optional
+            Include the shortest path even if the synthesis model omits it.
 
         Returns
         -------
         dict or None
-            None when the point cannot be reached. Keys: "length" (3D, m), "delay" (s), "azimuth" (degrees
-            counterclockwise from +x: the plan direction the sound comes from, seen from the point; nan straight above
-            or below the source), "corners" (the
-            number of corners it bends at, 0 in sight), "kind" ("spec" for the direct sound, "d1", "d2", ... for 1,
-            2, ... corners) and, with check_model, "modelled". The engine holds third-order paths only through a close
-            corner pair and a corner at least third_order_far away (or, with close_triples, three close corners),
-            fourth-order ones only with fourth_order and none around more corners; where it does not hold the path,
-            its first arrival comes later or it has none.
+            None if no path reaches the point. Otherwise returns length in metres, delay in seconds,
+            azimuth in degrees counterclockwise from +x toward the incoming sound (NaN for vertical
+            paths), corners (number of bends) and kind ("spec" for direct sound, "d1" for one bend, etc.).
+            With check_model, modelled indicates whether synthesis includes this arrival.
+            model_length and model_delay give the shortest path in the model in metres
+            and seconds. Both are None if no model path fits within lmax.
+            With return_path, points contains the source, bends and receiver in world coordinates
+            as an (N, 3) array. Each entry in events is ("corner", i) for a bend at room.corners[i].
 
         Raises
         ------
         ValueError
             If the source, or with check_model the point, is not in the free space, or if the point is not (x, y, z)
-            or coincides with the source.
+            or coincides with the source, or if lmax is not positive.
         """
         s, p = self._check(source, "source"), np.asarray(point, float)
-        if p.shape != (3,):
-            raise ValueError("point must be (x, y, z) in metres")
+        lm = self._path_limits(lmax, None)
+        if p.shape != (3,) or not np.isfinite(p).all():
+            raise ValueError("point must be three finite coordinates (x, y, z) in metres")
         p = self._check(p, "point") if check_model else self.to_grid(p)
-        if math.dist(s, p) == 0.0:
+        if math.dist(s, p) <= self._source_tol:
             raise ValueError("the point coincides with the source")
         L, chain = self.geometry.shortest_path(s[:2], p[:2])
         if chain is None:
             return None
         frm = s[:2] if not chain else self.geometry.corners[chain[-1]].pos
         v = np.asarray(frm, float) - p[:2]
+        if self._rotation is not None:
+            v = self._rotation @ v
         az = math.degrees(math.atan2(v[1], v[0])) if math.hypot(v[0], v[1]) > 1e-9 else math.nan
-        L3 = math.hypot(L, float(s[2]) - float(p[2]))
-        out = dict(length=L3, delay=L3 / C_SOUND, azimuth=az, corners=len(chain),
+        L3 = float(np.hypot(L, float(s[2]) - float(p[2])))
+        out = dict(length=L3, delay=L3 / self.sound_speed, azimuth=az, corners=len(chain),
                    kind="spec" if not chain else "d%d" % len(chain))
+        if return_path:
+            nodes = [s[:2], *(self.geometry.corners[i].pos for i in chain), p[:2]]
+            out["points"] = self._world_path(nodes, s[2], p[2])
+            out["events"] = tuple(("corner", i) for i in chain)
         if check_model:
-            Lm = self.model.first_length(s, p, self.paths(source, point))
-            out["modelled"] = bool(Lm <= L3 + 1e-6)
+            out.update(modelled=False, model_length=None, model_delay=None)
+            if L3 <= lm + self._coord_tol:
+                length = self.model.first_length(s, p, self._search(s, p, lm))
+                if math.isfinite(length) and length <= lm:
+                    out.update(modelled=bool(length <= L3 + 1e-6), model_length=float(length),
+                               model_delay=float(length / self.sound_speed))
         return out
 
     def _array_frame(self, s, arr):
         """Validate the microphones and find the centre and radius for pruning image trees."""
-        mics = [self._check(p, "microphone") for p in arr.positions]
-        if any(math.dist(m, s) == 0.0 for m in mics):
+        mics = self.to_grid(arr.positions)
+        if not np.isfinite(mics).all():
+            raise ValueError("microphone coordinates must be finite")
+        invalid = np.flatnonzero(~self._free_mask(mics))
+        if invalid.size:
+            self._check(arr.positions[invalid[0]], "microphone")
+        if self._coincident(mics, s).any():
             raise ValueError("a microphone coincides with the source")
         centre = self.to_grid(arr.centre)
         radius = max(math.dist(m[:2], centre) for m in mics)
         return mics, centre, max(0.1, radius + 1e-9)
 
-    def _array_transfer(self, s, arr, freqs, lmax, dtype):
+    def _array_transfer(self, s, arr, freqs, lmax, dtype, channel_batch=1, source_directivity=None):
+        lmax = self._inclusive_limit(lmax)
+        source_directivity = self._grid_pattern(source_directivity)
         mics, centre, slack = self._array_frame(s, arr)
         cut = lmax if math.isfinite(lmax) else None
-        out = []
+        out = {k: np.empty((len(arr), len(freqs)), complex) for k in self.model.components}
         with self._lock:
-            for m in mics:
-                pth = self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut)
-                out.append(self.model.transfer(freqs, s, m, pth, lmax=lmax, dtype=dtype))
-        return {k: np.stack([o[k] for o in out]) for k in out[0]}
+            for sl in _channel_groups(mics, channel_batch):
+                paths = tuple(self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut)
+                              for m in mics[sl])
+                parts = self.model._transfer_channels(freqs, s, mics[sl.start][2], paths, lmax, dtype,
+                                                      source_directivity=source_directivity)
+                for k in out:
+                    out[k][sl] = parts[k]
+        return out
 
-    def transfer(self, source, arrays, freqs, lmax=None, components=False, dtype=None):
+    def transfer(self, source, arrays, freqs, lmax=None, components=False, dtype=None, *, channel_batch=1,
+                 source_directivity=None):
         """Transfer functions from the source to the microphones of one or more arrays.
 
         Parameters
@@ -857,28 +1420,39 @@ class Room:
         dtype : torch.dtype, optional
             torch.float32 or torch.float64. The default is float64 on the CPU and float32 on a GPU.
             The numpy backend always computes in float64.
+        channel_batch : int, optional
+            Maximum consecutive microphones at the same height to evaluate together.
+            Larger batches can reduce GPU transfers at the cost of more working memory.
+        source_directivity : callable, optional
+            Called with NumPy arrays of outgoing unit vectors (N, 3) in world axes and
+            frequencies (F,) in Hz. Return finite real or complex pressure gains, either
+            a scalar, one value per direction (N,) or an array of shape (N, 1), (1, F)
+            or (N, F). The default is omnidirectional. Each floor and ceiling image has
+            its own direction. Edge integrals use the stationary path direction.
 
         Returns
         -------
         ndarray of shape (M, F), dict, or list
             Complex transfer functions relative to the free field 1 m from the source, time convention e^{j w t}.
-            With components, a dict of such arrays: "spec" (image sources), "d1", "d2", "d3", "d4" (single, double,
-            third- and fourth-order diffraction; "d4" is zero unless fourth_order is on). For a list of arrays, a
-            list of results.
+            With components, a dict of such arrays: "spec" (image sources) and "d1" through "d4"
+            (diffraction by order). With shortest_fifth=True, "d5" contains the contribution from
+            the shortest path if it has five bends. For a list of arrays, a list of results.
 
         Raises
         ------
         ValueError
             If the source or a microphone is not in the free space (`is_free`) or a microphone coincides with the
-            source, freqs is not a 1D array of finite numbers, lmax is not positive or the torch backend
-            does not support dtype.
+            source, freqs is not a 1D array of finite numbers, lmax is not positive, channel_batch is not a
+            positive integer or the torch backend does not support dtype.
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
         f, lm = self._transfer_params(freqs, lmax, dtype)
+        channel_batch = _batch_size(channel_batch)
+        _check_directivity(source_directivity)
         res = []
         for arr in arrs:
-            parts = self._array_transfer(s, arr, f, lm, dtype)
+            parts = self._array_transfer(s, arr, f, lm, dtype, channel_batch, source_directivity)
             res.append(parts if components else sum(parts.values()))
         return res[0] if single else res
 
@@ -891,7 +1465,8 @@ class Room:
         lm = self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
         return f, lm
 
-    def transfer_grid(self, source, x, y, z, freqs, *, lmax=None, components=False, dtype=None):
+    def transfer_grid(self, source, x, y, z, freqs, *, lmax=None, components=False, dtype=None, channel_batch=1,
+                      source_directivity=None):
         """Sample the complex transfer function on a horizontal grid.
 
         Parameters
@@ -910,37 +1485,44 @@ class Room:
             Return a separate grid for each path kind.
         dtype : torch.dtype, optional
             Precision of the torch backend, as in `transfer`.
+        channel_batch : int, optional
+            Maximum valid points from one grid row to evaluate together.
+        source_directivity : callable, optional
+            Directional pressure gain as in `transfer`.
 
         Returns
         -------
         ndarray of shape (H, W, F) or dict
             Complex pressure relative to free field at 1 m. Entry [j, i] corresponds to (x[i], y[j], z).
-            With components, the keys are "spec", "d1", "d2", "d3" and "d4". Samples outside free space
+            Component keys match `transfer`, including "d5" with shortest_fifth=True. Samples outside free space
             and at the source are NaN. A valid sample with no paths has zero pressure.
 
         Raises
         ------
         ValueError
             If the source is outside free space, either axis or the frequency vector is empty, nonfinite or
-            not one-dimensional, the height is outside the room, lmax is not positive or the torch backend
-            does not support dtype.
+            not one-dimensional, the height is outside the room, lmax is not positive, channel_batch is not a
+            positive integer or the torch backend does not support dtype.
         """
         s = self._check(source, "source")
         f, lm = self._transfer_params(freqs, lmax, dtype)
+        channel_batch = _batch_size(channel_batch)
+        _check_directivity(source_directivity)
         x, y = np.asarray(x, float), np.asarray(y, float)
         if any(a.ndim != 1 or not a.size or not np.all(np.isfinite(a)) for a in (x, y)):
             raise ValueError("x and y must be nonempty 1D arrays of finite coordinates")
         if np.ndim(z) or _positive("z", z) >= self.height:
             raise ValueError("z must lie between the floor and the ceiling")
         shape = (len(y), len(x), len(f))
-        keys = ("spec", "d1", "d2", "d3", "d4") if components else ("total",)
+        keys = self.model.components if components else ("total",)
         grids = {k: np.full(shape, complex(np.nan, np.nan)) for k in keys}
         for j, row in enumerate(y):
             pts = np.column_stack((x, np.full(len(x), row), np.full(len(x), float(z))))
-            valid = np.array([self.is_free(p) and not np.array_equal(self.to_grid(p), s) for p in pts])
+            grid = self.to_grid(pts)
+            valid = self._free_mask(grid) & ~self._coincident(grid, s)
             if not valid.any():
                 continue
-            parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype)
+            parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype, channel_batch, source_directivity)
             if components:
                 for k in keys:
                     grids[k][j, valid] = parts[k]
@@ -948,13 +1530,28 @@ class Room:
                 grids["total"][j, valid] = sum(parts.values())
         return grids if components else grids["total"]
 
+    def _rir_nfft(self, n, fs, lm):
+        # A path leg lies within the room diagonal between consecutive reflections.
+        model = self.model
+        diagonal = math.hypot(*self.geometry.occ.shape) * self.cell
+        segments = max(int(self.params["max_reflections"]) + 1, 5 * (max(model.mod, model.mod3) + 1))
+        plan = diagonal * segments if math.isfinite(lm) else float(self.params["max_length"])
+        distance = min(lm, math.hypot(plan, (2 * model.mz + 2) * self.height))
+        if model.btm and self.geometry.corners:
+            # Each integrated edge can lengthen both adjacent legs by at most one span.
+            span = model.btm_span
+            extra = 4 * span if model.order4 else 0.
+            distance += min(8 * span, model.btm_margin + extra) if math.isfinite(lm) else 8 * span
+        return max(2 * n, n + math.ceil(distance * fs / self.sound_speed))
+
     def rir(self, source, arrays, fs=16000, duration=0.1, fmax=None, fmin=100.0, tail=False, t_join=None,
-            fade=0.01, seed=None, lmax=None, components=False, dtype=None):
+            fade=0.01, seed=None, lmax=None, components=False, dtype=None, *, return_paths=False, channel_batch=1,
+            source_directivity=None):
         """Impulse responses from the source to the microphones of one or more arrays.
 
         The deterministic early part holds the paths up to lmax, computed up to fmax with a raised-cosine roll-off
-        over the top 10 % of the band, on a frequency grid of twice the length so that arrivals up to twice the
-        duration do not wrap around. Below fmin a raised-cosine high-pass rising from 0 Hz removes the DC step and the
+        over the top 10 % of the band. The FFT includes padding for late arrivals.
+        Below fmin a raised-cosine high-pass rising from 0 Hz removes the DC step and the
         growth of the UTD coefficients as k -> 0, which would otherwise leave an offset and slow tails over the whole
         response. Both tapers are zero-phase, and the DC bin is always left out.
 
@@ -974,7 +1571,8 @@ class Room:
         fmin : float, optional
             Corner of the high-pass, Hz, below fmax; 0 turns it off.
         tail : bool, optional
-            Add the diffuse tail (needs xi).
+            Add the diffuse tail (needs xi). The same frequency tapers apply to the
+            diffuse field before the time envelope and fade.
         t_join : float, optional
             Start of the fade-in of the tail, s; default lmax / c (to be given with lmax inf).
         fade : float, optional
@@ -986,15 +1584,23 @@ class Room:
             Paths longer than this (3D, m) are left out, and the plan path search stops there; default the
             shorter of max_length and c * duration. inf as in `transfer`.
         components : bool, optional
-            Return the parts by path kind ("spec", "d1", "d2", "d3", "d4", and "tail" with tail) instead of their sum.
+            Return the parts by path kind as in `transfer`, plus "tail" when enabled.
         dtype : torch.dtype, optional
             Precision of the torch backend, as in `transfer`.
+        return_paths : bool, optional
+            Keep the plan paths used to synthesize the early response.
+        channel_batch : int, optional
+            Maximum consecutive microphones at the same height per batch, as in Room.transfer.
+        source_directivity : callable, optional
+            Directional pressure gain as in Room.transfer. Applies to early paths only.
+            The diffuse tail is unchanged.
 
         Returns
         -------
-        ndarray of shape (M, n), dict, or list
+        ndarray of shape (M, n), dict, list or tuple
             Impulse responses, n = round(duration * fs); a dict of parts with components; a list for a list of
-            arrays.
+            arrays. With return_paths, a pair of the responses and the corresponding PreparedPaths
+            object or list of objects in array order. The diffuse tail has no path geometry.
 
         Raises
         ------
@@ -1003,7 +1609,7 @@ class Room:
             in [0, fmax), if round(duration * fs) is below 2, if the source or a microphone is not in the free space
             (`is_free`) or a microphone coincides with the source, or if tail is asked for without xi, with lmax inf
             and no t_join, or with a t_join that is not finite or a fade that is not a finite length of at least 0.
-            Also raised if the torch backend does not support dtype.
+            Also raised if channel_batch is not a positive integer or the torch backend does not support dtype.
 
         Notes
         -----
@@ -1011,52 +1617,82 @@ class Room:
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
+        plan = self._rir_plan(fs, duration, tail, fmin=fmin, fmax=fmax, lmax=lmax, dtype=dtype,
+                              channel_batch=channel_batch, source_directivity=source_directivity)
+        out, prepared = [], []
+        for arr in arrs:
+            paths = self.prepare(source, arr, lmax=plan.lmax) if return_paths else None
+            if return_paths:
+                prepared.append(paths)
+            out.append(self._early(s, arr, plan, components, paths))
+        if tail:
+            for i, t in enumerate(self._tails(s, arrs, plan, t_join, fade, seed)):
+                if components:
+                    out[i]["tail"] = t
+                else:
+                    out[i] += t
+        responses = out[0] if single else out
+        if return_paths:
+            return responses, prepared[0] if single else prepared
+        return responses
+
+    def _rir_limit(self, duration, lmax):
+        if lmax is None:
+            return min(self.params["max_length"], self.sound_speed * duration)
+        return _positive("lmax", lmax, inf=True)
+
+    def _rir_plan(self, fs, duration, tail, *, fmax=None, fmin=100., lmax=None, dtype=None, channel_batch=1,
+                  source_directivity=None):
+        _check_directivity(source_directivity)
         self.model._check_dtype(dtype)
-        _positive("fs", fs), _positive("duration", duration)
-        n = int(round(duration * fs))
+        _positive("fs", fs)
+        _positive("duration", duration)
+        # Preserve the input precision when rounding half a sample.
+        samples = duration * fs
+        if not math.isfinite(samples):
+            raise ValueError("duration * fs must be finite")
+        n = int(round(samples))
         if n < 2:
             raise ValueError("duration * fs must be at least 2 samples")
         if tail and self.xi is None:
             raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
         if fmax is None and fs / 2 > 4000.0 and self.model.btm and str(self.model.device).startswith("cpu"):
             warnings.warn("fmax defaults to fs / 2 = %g Hz; on the CPU the BTM terms cost time with the square of "
-                          "fmax: pass a lower fmax or use a GPU" % (fs / 2), stacklevel=2)
+                          "fmax: pass a lower fmax or use a GPU" % (fs / 2), stacklevel=3)
         fmax = fs / 2 if fmax is None else min(_positive("fmax", fmax, inf=True), fs / 2)
         if not 0 <= fmin < fmax:
             raise ValueError("fmin (%g Hz; 100 by default, 0 turns the high-pass off) must lie in [0, fmax) with fmax "
                              "%g Hz" % (fmin, fmax))
-        lm = min(self.params["max_length"], C_SOUND * duration) if lmax is None else _positive("lmax", lmax, inf=True)
-        nfft = 2 * n
+        lm = self._rir_limit(duration, lmax)
+        channel_batch = _batch_size(channel_batch)
+        nfft = self._rir_nfft(n, fs, lm)
         f = np.fft.rfftfreq(nfft, 1 / fs)
         band = np.nonzero((f > 0) & (f <= fmax))[0]
         fb = f[band]
-        roll = 0.5 + 0.5 * np.cos(np.pi * np.clip((fb - 0.9 * fmax) / (0.1 * fmax), 0, 1))
-        if fmin > 0:
-            roll = roll * (0.5 - 0.5 * np.cos(np.pi * np.clip(fb / fmin, 0, 1)))
-        out = []
-        for arr in arrs:
-            parts = self._array_transfer(s, arr, fb, lm, dtype)
-            ir = {}
-            for key, Gp in parts.items():
-                G = np.zeros((len(arr), len(f)), complex)
-                G[:, band] = Gp * roll
-                ir[key] = np.fft.irfft(G, nfft, axis=1)[:, :n]
-            out.append(ir)
-        if tail:
-            for ir, t in zip(out, self._tails(s, arrs, fs, n, lm, t_join, fade, seed)):
-                ir["tail"] = t
-        if not components:
-            out = [sum(ir.values()) for ir in out]
-        return out[0] if single else out
+        roll = _band_taper(fb, fmin, fmax)
+        return _RIRPlan(fs, n, lm, fmin, fmax, nfft, fb, roll, dtype, channel_batch, source_directivity)
 
-    def _tails(self, s, arrs, fs, n, lm, t_join, fade, seed, at_mics=False):
-        """Diffuse tails [M_a, n] of the arrays for the source s (grid frame), as in rir."""
-        if t_join is None and not math.isfinite(lm):
+    def _early(self, s, arr, plan, components=False, paths=None):
+        if paths is None:
+            parts = self._array_transfer(s, arr, plan.freqs, plan.lmax, plan.dtype, plan.channel_batch,
+                                         plan.source_directivity)
+        elif len(plan.freqs):
+            parts = paths.transfer(plan.freqs, components=True, dtype=plan.dtype, channel_batch=plan.channel_batch,
+                                   source_directivity=plan.source_directivity)
+        else:
+            parts = {key: np.empty((len(arr), 0), complex) for key in self.model.components}
+        if components:
+            return {key: plan.inverse(values) for key, values in parts.items()}
+        return plan.inverse(sum(parts.values()))
+
+    def _tails(self, s, arrs, plan, t_join, fade, seed, at_mics=False):
+        if t_join is None and not math.isfinite(plan.lmax):
             raise ValueError("with lmax inf the tail needs t_join (by default lmax / c)")
-        tj = lm / C_SOUND if t_join is None else float(t_join)
+        tj = plan.lmax / self.sound_speed if t_join is None else float(t_join)
         return tail_ir(self.geometry.occ, self.cell, self.height, s[:2],
-                       [np.array([self.to_grid(p) for p in a.positions]) for a in arrs], self.xi, fs, n,
-                       t_join=tj, fade=fade, seed=seed, at_mics=at_mics)
+                       [self.to_grid(a.positions) for a in arrs], self.xi, plan.fs, plan.n,
+                       t_join=tj, fade=fade, seed=seed, at_mics=at_mics, band=(plan.fmin, plan.fmax),
+                       sound_speed=self.sound_speed)
 
     def rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
         """Impulse responses from each of several sources to each of several receivers, in the layout of gpuRIR.
@@ -1073,7 +1709,7 @@ class Room:
         duration : float, optional
             Length of the responses, s.
         **kwargs
-            Arguments of `rir` (tail, fmax, lmax, ...) but components. With an int seed each source draws the
+            Arguments of `rir` except components and return_paths. With an int seed each source draws the
             noise of its tails from its own stream (``numpy.random.SeedSequence(seed).spawn``).
 
         Returns
@@ -1084,41 +1720,85 @@ class Room:
         Raises
         ------
         ValueError
-            If components is given, sources is not [S, 3] with S >= 1, or as `rir`.
+            If components or return_paths is requested, sources is not [S, 3] with S >= 1, or as `rir`.
         """
-        if kwargs.get("components"):
+        if kwargs.pop("return_paths", False):
+            raise ValueError("use Room.rir to retain paths for a single source")
+        if kwargs.pop("components", False):
             raise ValueError("rirs returns the sum of the parts; rir gives them with components=True")
         tail, seed = kwargs.pop("tail", False), kwargs.pop("seed", None)
         t_join, fade = kwargs.pop("t_join", None), kwargs.pop("fade", 0.01)
-        if tail and self.xi is None:
-            raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
         src = np.atleast_2d(np.asarray(sources, float))
         if src.ndim != 2 or src.shape[1] != 3 or not len(src):
             raise ValueError("source positions must be an [S, 3] array of (x, y, z) in metres, S >= 1")
-        for s in src:
-            self._check(s, "source")
+        positions = [self._check(s, "source") for s in src]
         arr = MicArray(receivers)
-        _positive("fs", fs), _positive("duration", duration)
-        n = int(round(duration * fs))
-        if n < 2:
-            raise ValueError("duration * fs must be at least 2 samples")
-        lmax = kwargs.get("lmax")
-        lm = min(self.params["max_length"], C_SOUND * duration) if lmax is None else _positive("lmax", lmax, inf=True)
+        plan = self._rir_plan(fs, duration, tail, **kwargs)
         seeds = [seed] * len(src)
         if tail and not (seed is None or isinstance(seed, np.random.Generator)):
             ss = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
             seeds = ss.spawn(len(src))
-        out = np.zeros((len(src), len(arr), n))
-        for i, s in enumerate(src):
-            out[i] = self.rir(s, arr, fs=fs, duration=duration, **kwargs)
+        out = np.empty((len(src), len(arr), plan.n))
+        for i, s in enumerate(positions):
+            out[i] = self._early(s, arr, plan)
             if tail:
-                out[i] += self._tails(self._check(s, "source"), [arr], fs, n, lm, t_join, fade, seeds[i],
-                                      at_mics=True)[0]
+                out[i] += self._tails(s, [arr], plan, t_join, fade, seeds[i], at_mics=True)[0]
+        return out
+
+    def render(self, sources, receivers, signals, fs, duration=0.1, **kwargs):
+        """Convolve each stationary source signal with its room responses and mix at the microphones.
+
+        Parameters
+        ----------
+        sources : array_like, shape (3,) or (S, 3)
+            Source positions (x, y, z) in metres.
+        receivers : MicArray or array_like, shape (3,) or (M, 3)
+            Microphone positions in metres.
+        signals : array_like, shape (N,) or (S, N), or sequence of 1D arrays
+            One real mono signal per source, in source order. All signals start at sample zero.
+            Lengths may differ. N is the length of the longest signal in samples.
+        fs : float
+            Sampling rate of the signals and responses, Hz.
+        duration : float, optional
+            Length of each impulse response, s.
+        **kwargs
+            Options for `rirs`, including fmax, tail and seed.
+
+        Returns
+        -------
+        ndarray, shape (M, N + round(duration * fs) - 1)
+            Float64 microphone signals including the full decay, without normalization.
+
+        Raises
+        ------
+        ValueError
+            If signals are empty, nonfinite or not real, their shape does not match the sources,
+            or positions or response options are invalid as in `rirs`.
+        """
+        from scipy.signal import oaconvolve
+
+        src = np.atleast_2d(sources)
+        if isinstance(signals, (list, tuple)) and signals and np.ndim(signals[0]) > 0:
+            tracks = [np.asarray(signal) for signal in signals]
+        else:
+            x = np.asarray(signals)
+            tracks = x if x.ndim == 2 else [x]
+        if not len(tracks) or len(tracks) != len(src) or any(x.ndim != 1 or not x.size for x in tracks):
+            raise ValueError("signals must contain one nonempty mono signal per source")
+        if any(x.dtype.kind not in "iuf" or not np.isfinite(x).all() for x in tracks):
+            raise ValueError("signals must contain finite real samples")
+        positions = receivers.positions if isinstance(receivers, MicArray) else receivers
+        h = self.rirs(src, positions, fs=fs, duration=duration, **kwargs)
+        out = np.zeros((h.shape[1], max(map(len, tracks)) + h.shape[2] - 1))
+        for signal, responses in zip(tracks, h, strict=True):
+            signal = np.asarray(signal, float)
+            for channel, response in zip(out, responses, strict=True):
+                channel[:len(signal) + len(response) - 1] += oaconvolve(signal, response)
         return out
 
 
 class PreparedPaths:
-    """Paths for a fixed source and array, returned by Room.prepare."""
+    """Paths for a fixed source and array, returned by Room.prepare or Room.rir."""
 
     def __init__(self, room, source, mics, paths, lmax, seconds):
         self._room = room
@@ -1128,10 +1808,32 @@ class PreparedPaths:
         self._lmax = lmax
         self._seconds = seconds
 
-    def _group(self, limit, f=None, dtype=None):
-        return self._room._group_paths(self._source, self._mics, self._paths, self._lmax, limit, f, dtype)
+    def _group(self, limit, f=None, dtype=None, source_directivity=None):
+        return self._room._group_paths(self._source, self._mics, self._paths, self._lmax, limit, f, dtype,
+                                       source_directivity)
 
-    def path_transfers(self, freqs, *, limit=None, dtype=None):
+    def array_paths(self, *, limit=None):
+        """Recover array geometry without repeating the path search.
+
+        Parameters
+        ----------
+        limit : int, optional
+            Maximum number of paths after matching microphones.
+
+        Returns
+        -------
+        list of dict
+            Events, channel masks and 3D points in the order used by Room.array_paths.
+
+        Raises
+        ------
+        ValueError
+            If limit is not a positive integer.
+        """
+        self._room._check_limit(limit)
+        return self._group(limit)
+
+    def path_transfers(self, freqs, *, limit=None, dtype=None, source_directivity=None):
         """Resolve a frequency sweep into paths as in Room.path_transfers.
 
         Parameters
@@ -1142,6 +1844,8 @@ class PreparedPaths:
             Maximum number of paths to return.
         dtype : torch.dtype, optional
             Computation precision as in Room.transfer.
+        source_directivity : callable, optional
+            Directional pressure gain as in Room.transfer.
 
         Returns
         -------
@@ -1156,9 +1860,11 @@ class PreparedPaths:
         """
         f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
         self._room._check_limit(limit)
-        return self._group(limit, f, dtype)
+        _check_directivity(source_directivity)
+        return self._group(limit, f, dtype, source_directivity)
 
-    def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20):
+    def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20,
+                 channel_batch=1, source_directivity=None):
         """Evaluate the stored paths at new frequencies.
 
         Parameters
@@ -1176,7 +1882,11 @@ class PreparedPaths:
             Return the response and execution statistics as a pair.
         cache_bytes : int, optional
             Byte limit for binned edge responses and geometry keys shared across blocks
-            of one microphone. Defaults to 32 MiB. Zero disables reuse.
+            of one channel batch. Defaults to 32 MiB. Zero disables reuse.
+        channel_batch : int, optional
+            Maximum consecutive microphones at the same height per batch, as in Room.transfer.
+        source_directivity : callable, optional
+            Directional pressure gain as in Room.transfer. The pattern may change between sweeps.
 
         Returns
         -------
@@ -1188,10 +1898,12 @@ class PreparedPaths:
         Raises
         ------
         ValueError
-            If freqs is empty, multidimensional or nonfinite, block_size is invalid, cache_bytes is not a
-            nonnegative integer or the torch backend does not support dtype.
+            If freqs is empty, multidimensional or nonfinite, block_size or channel_batch is invalid,
+            cache_bytes is not a nonnegative integer or the torch backend does not support dtype.
         """
         f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
+        _check_directivity(source_directivity)
+        channel_batch = _batch_size(channel_batch)
         if block_size is None:
             block_size = len(f)
         if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or block_size < 1:
@@ -1206,7 +1918,7 @@ class PreparedPaths:
             token = _kernel_counts.set(counts)
             start = perf_counter()
         try:
-            result = self._evaluate(f, components, dtype, int(block_size), cache)
+            result = self._evaluate(f, components, dtype, int(block_size), cache, channel_batch, source_directivity)
         finally:
             if profile:
                 _kernel_counts.reset(token)
@@ -1216,6 +1928,7 @@ class PreparedPaths:
         model = self._room.model
         precision = "float64"
         if model.backend == "torch":
+            torch = require_torch()
             cpu = torch.device(model.device).type == "cpu"
             precision = str(dtype or (torch.float64 if cpu else torch.float32)).split(".")[-1]
         fallback = None
@@ -1229,12 +1942,15 @@ class PreparedPaths:
                             btm_blocks=counts, fallback=fallback, cache_hits=cache.hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
 
-    def _evaluate(self, f, components, dtype, block_size, cache):
+    def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity):
+        source_directivity = self._room._grid_pattern(source_directivity)
         shape = (len(self._mics), len(f))
-        keys = ("spec", "d1", "d2", "d3", "d4")
+        keys = self._room.model.components
         result = {k: np.empty(shape, complex) for k in keys} if components else np.empty(shape, complex)
         peak = f.max()
-        for i, (mic, paths) in enumerate(zip(self._mics, self._paths, strict=True)):
+        for i in _channel_groups(self._mics, channel_batch):
+            mic = self._mics[i.start]
+            paths = tuple(self._paths[i])
             if cache is not None:
                 cache.clear()
             for start in range(0, len(f), block_size):
@@ -1244,11 +1960,11 @@ class PreparedPaths:
                 if self._room.model.btm and block.max() < peak:
                     block = np.append(block, peak)
                 with self._room._lock:
-                    parts = self._room.model.transfer(block, self._source, mic, paths, lmax=self._lmax,
-                                                      dtype=dtype, cache=cache)
+                    parts = self._room.model._transfer_channels(block, self._source, mic[2], paths, self._lmax, dtype,
+                                                                cache=cache, source_directivity=source_directivity)
                 if components:
                     for k in keys:
-                        result[k][i, sl] = parts[k][:n]
+                        result[k][i, sl] = parts[k][..., :n]
                 else:
-                    result[i, sl] = sum(parts.values())[:n]
+                    result[i, sl] = sum(parts.values())[..., :n]
         return result
