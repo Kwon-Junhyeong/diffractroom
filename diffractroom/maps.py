@@ -2,6 +2,7 @@
 import math
 import os
 import re
+from bisect import bisect_left
 from itertools import combinations, islice
 
 import numpy as np
@@ -935,6 +936,64 @@ def _grid_centres(seg, cell, ext, origin_scale):
     return lo, xc, yc, eps
 
 
+def _grid_angle_offset(xy, cell, origin_scale):
+    """Refine an inferred grid angle within the uncertainty of the wall coordinates."""
+    cell = _size("cell", cell)
+    eps = np.finfo(float).eps
+    radius = np.hypot(*xy.T).max()
+    # Automatic yaw came from a wall direction. Estimate the angular uncertainty
+    # from endpoint roundoff on the longest edge parallel to a chosen axis.
+    delta = np.abs(xy[1::2] - xy[::2])
+    parallel = delta.min(axis=1) <= 8 * eps * radius
+    length = delta[parallel].max(initial=0.)
+    if not length:
+        return 0.
+    bound = min(2 * eps * origin_scale / length, ON_WALL / radius)
+    tol = 8 * eps * max(origin_scale, radius)
+    if bound * radius <= tol:
+        return 0.
+
+    # For a small change of yaw, dx = y dtheta and dy = -x dtheta. Use one
+    # correction for the whole plan to preserve the separation of close faces.
+    derivative = xy[:, ::-1] * [1., -1.]
+    gap = np.rint(xy / cell) * cell - xy
+    reach = np.abs(derivative) * bound
+    near = (reach > tol) & (np.abs(gap) <= reach)
+    if not near.any():
+        return 0.
+    # The weighted median minimizes the sum of absolute distances to grid lines.
+    offsets = gap[near] / derivative[near]
+    order = np.argsort(offsets)
+    weights = np.cumsum(np.abs(derivative[near][order]))
+    return float(offsets[order[np.searchsorted(weights, .5 * weights[-1])]])
+
+
+def _odd_spans(lines, active, low, high, tol):
+    """Cancel coincident edges between two vertex heights, including split copies."""
+    spans = []
+    for index in active:
+        x, y, slope = lines[index]
+        # Height errors move a shallow edge's intersection by |dx/dy| times as much.
+        limit = tol * (1. + abs(slope))
+        spans.append((x + slope * (low - y), x + slope * (high - y), limit, index))
+    if len(spans) == 2:
+        (a, b, u, i), (c, d, v, j) = spans
+        return [] if max(abs(a - c), abs(b - d)) <= max(u, v) else [lines[i], lines[j]]
+    spans.sort()
+    width = max(s[2] for s in spans)
+    remaining = []
+    for a, b, limit, index in spans:
+        # The same line evaluated from different endpoints can differ by a few ulps.
+        for j in range(bisect_left(remaining, (a - width,)), len(remaining)):
+            c, d, error, _ = remaining[j]
+            if max(a - c, abs(b - d)) <= max(limit, error):
+                remaining.pop(j)
+                break
+        else:
+            remaining.append((a, b, limit, index))
+    return [lines[index] for _, _, _, index in remaining]
+
+
 def _cover_outline(occ, edges, lo, cell, origin_scale):
     """Fill the cells with a positive area inside one solid, including nested loops."""
     # Work in cell units. Rotation or subtracting the world origin can move
@@ -942,9 +1001,9 @@ def _cover_outline(occ, edges, lo, cell, origin_scale):
     scale = max(origin_scale, *np.abs(lo), cell * max(occ.shape))
     tol = 8 * np.finfo(float).eps * scale / cell
 
-    def snap(x):
+    def snap(x, limit=tol):
         nearest = round(x)
-        return nearest if abs(x - nearest) <= tol else x
+        return nearest if abs(x - nearest) <= limit else x
 
     points = (edges.reshape(-1, 2) - lo) / cell
     lines = []
@@ -959,8 +1018,7 @@ def _cover_outline(occ, edges, lo, cell, origin_scale):
         events.setdefault(y1, []).append(len(lines))
         lines.append((x0, y0, (x1 - x0) / (y1 - y0)))
 
-    # The active edges change at vertex heights. Vertical edges alone give
-    # the same intervals in every row between two consecutive heights.
+    # The active edges change at vertex heights.
     levels = sorted(events)
     active = set()
     filled = False
@@ -968,23 +1026,32 @@ def _cover_outline(occ, edges, lo, cell, origin_scale):
         active.symmetric_difference_update(events[low])
         if not active:
             continue
-        spans = [lines[index] for index in active]
         first, stop = math.floor(low), math.ceil(high)
-        step = 1 if any(slope for _, _, slope in spans) else stop - first
-        for row in range(first, stop, step):
-            bottom, top = max(row, low), min(row + step, high)
-            crossings = set()
+        if not any(lines[i][2] for i in active):
+            # Vertical edges give the same intervals in every row of the strip.
+            xs = sorted(lines[i][0] for i in active)
+            for a, b in zip(xs[::2], xs[1::2], strict=True):
+                if a < b:
+                    occ[first:stop, math.floor(a):math.ceil(b)] = 1
+                    filled = True
+            continue
+        spans = _odd_spans(lines, active, low, high, tol)
+        if not spans:
+            continue
+        for row in range(first, stop):
+            bottom, top = max(row, low), min(row + 1, high)
+            crossings = []
             for x, y, slope in spans:
-                ends = (x + slope * (bottom - y), x + slope * (top - y))
-                crossings.symmetric_difference_update([ends])
+                limit = tol * (1. + abs(slope))
+                crossings.append((snap(x + slope * (bottom - y), limit), snap(x + slope * (top - y), limit)))
             # Pair crossings at mid-height for the interior. The projection
             # of each edge also bounds solid area, even if edges cross in the row.
             pairs = sorted(crossings, key=sum)
             for (a, b), (c, d) in zip(pairs[::2], pairs[1::2], strict=True):
-                left = math.floor(snap(min(a, b, c, d)))
-                right = math.ceil(snap(max(a, b, c, d)))
+                left = math.floor(min(a, b, c, d))
+                right = math.ceil(max(a, b, c, d))
                 if left < right:
-                    occ[row:row + step, left:right] = 1
+                    occ[row, left:right] = 1
                     filled = True
     return filled
 

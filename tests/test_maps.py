@@ -914,6 +914,23 @@ def test_conservative_outlines_doorway(half_width, clearance):
     assert room.line_of_sight(*path) == (clearance > 0)
 
 
+@pytest.mark.parametrize("width, cells", [(0., 64), (.04, 68), (1e-7, 68)])
+def test_conservative_outlines_auto_yaw_at_distant_door(width, cells):
+    walls = [_rectangle_edges(x, y - .2, 1.6, .4) for x in (-2., .4) for y in (0., 50.)]
+    if width:
+        walls.append(_rectangle_edges(-width / 2, 49.8, width, .4))
+    angle = -.332
+    anchor = np.array([500000., 9000000.])
+    rotation = np.array([[np.cos(angle), np.sin(angle)], [-np.sin(angle), np.cos(angle)]])
+    moved = [(w.reshape(-1, 2) @ rotation + anchor).reshape(-1, 4) for w in walls]
+    path = np.array([[0., 49.5], [0., 50.5]]) @ rotation + anchor
+    for yaw in (angle, "auto"):
+        room = Room.from_wall_outlines(moved, cell=.2, margin=1., fill_outside=False, origin=anchor, yaw=yaw,
+                                       conservative=True, backend="numpy", double_diffraction="utd")
+        assert room.geometry.occ[1:-1, 1:-1].sum() == cells
+        assert room.route_clearance(path)[0] == pytest.approx(0. if width else .4)
+
+
 def test_conservative_outlines_exclude_edge_and_vertex_contact():
     xy = np.array([[0., 0.], [.6, .6], [0., .6]])
     triangle = np.column_stack((xy, np.roll(xy, -1, axis=0)))
@@ -942,6 +959,38 @@ def test_conservative_outlines_crossing_loops():
         assert not room.is_free((.05, .05))
     assert single.is_free((.65, .45))
     assert not separate.is_free((.65, .45))
+
+
+def test_conservative_outlines_coincident_edges_with_different_endpoints():
+    def edges(p):
+        return np.column_stack((p, np.roll(p, -1, axis=0)))
+
+    opts = dict(cell=1., margin=1., fill_outside=False, conservative=True, backend="numpy", double_diffraction="utd")
+    a = edges([(0, 0), (2, 6), (2, 0)])
+    b = edges([(0, 0), (1, 3), (2, 6), (2, 0)])
+    c = _rectangle_edges(-1., -1., 1., 1.)
+    room = Room.from_wall_outlines([np.vstack((a, b, c))], **opts)
+    assert room.geometry.occ[1:-1, 1:-1].sum() == 1
+    assert not room.is_free((-.5, -.5))
+
+    a = edges([(0, 0), (3, 9), (3, 0)])
+    b = edges([(1, 3), (3, 9), (3, 3)])
+    room = Room.from_wall_outlines([np.vstack((a, b))], **opts)
+    expected = np.zeros((11, 5), np.uint8)
+    expected[1:4, 1:4] = 1
+    np.testing.assert_array_equal(room.geometry.occ[1:-1, 1:-1], expected)
+
+
+@pytest.mark.parametrize("shift, first", [(0., 5), (1e-9, 4), (-1e-9, 5)])
+def test_conservative_outlines_shallow_edge_at_vertex(shift, first):
+    xy = np.array([[0., .99895 + shift], [10., 1.00105 + shift], [10., 0.], [0., 0.]])
+    outline = np.column_stack((xy, np.roll(xy, -1, axis=0)))
+    room = Room.from_wall_outlines([outline], cell=1., margin=1., fill_outside=False, conservative=True,
+                                   backend="numpy", double_diffraction="utd")
+    expected = np.zeros((4, 12), np.uint8)
+    expected[1, 1:11] = 1
+    expected[2, first + 1:11] = 1
+    np.testing.assert_array_equal(room.geometry.occ[1:-1, 1:-1], expected)
 
 
 def test_wall_outlines_oblique():

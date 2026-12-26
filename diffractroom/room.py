@@ -16,9 +16,9 @@ from . import presets as _presets
 from .diffraction import _BinCache, _kernel_counts, require_torch
 from .floorplan import CELL, _whole, random_floorplan
 from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
-from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _positions, _region_changes,
-                   _rasterize_outlines, _rasterize_segments, _routes, _wall_yaw, coarsen, fit_grid,
-                   load_floorplan_image, load_ros_map)
+from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
+                   _positions, _rasterize_outlines, _rasterize_segments, _region_changes, _routes, _wall_yaw,
+                   coarsen, fit_grid, load_floorplan_image, load_ros_map)
 from .model import Model
 from .tail import _band_taper, tail_ir
 
@@ -606,9 +606,14 @@ class Room:
             if auto:
                 yaw = _wall_yaw(segments)
                 rotation = _rotation(yaw)
-            xy = segments[:, :4].reshape(-1, 2) - anchor
-            if rotation is not None:
-                xy = xy @ rotation
+            relative = segments[:, :4].reshape(-1, 2) - anchor
+            xy = relative if rotation is None else relative @ rotation
+            if auto and conservative and rotation is not None and anchor.any():
+                offset = _grid_angle_offset(xy, cell, np.abs(anchor).max())
+                if offset:
+                    yaw += offset
+                    rotation = _rotation(yaw)
+                    xy = relative if rotation is None else relative @ rotation
             segments[:, :4] = xy.reshape(-1, 4)
         scale = np.abs(anchor).max()
         if sizes is None:
