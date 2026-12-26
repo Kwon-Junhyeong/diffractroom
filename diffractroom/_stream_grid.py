@@ -79,6 +79,20 @@ def _same_coordinate(a, b, precision, error):
     return equal
 
 
+def _segment_fraction(direction, target, error):
+    """Closest point on the segment within the rounding bounds on all three axes."""
+    moving = direction != 0
+    if np.any(np.abs(target[~moving]) > error[~moving]):
+        return None
+    t = target[moving] / direction[moving]
+    radius = error[moving] / np.abs(direction[moving])
+    lo = (t - radius).max(initial=0.)
+    hi = (t + radius).min(initial=1.)
+    if lo <= hi:
+        return np.clip((target @ direction) / (direction @ direction), lo, hi)
+    return None
+
+
 class _Scattered:
     """Linear interpolation in the line, plane or volume spanned by the microphones."""
 
@@ -186,8 +200,18 @@ class _Scattered:
             centre = np.broadcast_to(q, (len(idx), self.basis.shape[1]))[check]
             delta = np.einsum("ij,ijk->ik", kept, vertices - centre[:, None, :]) @ self.basis.T
             bounds = np.broadcast_to(error, (len(idx), 3))[check] * kept.sum(axis=1, keepdims=True)
-            preserve = check[np.any(np.abs(delta) > bounds + self.tol, axis=1)]
-            small[preserve] = weights[preserve] <= self.tol
+            mismatch = np.any(np.abs(delta) > bounds + self.tol, axis=1)
+            for j in np.flatnonzero(mismatch):
+                row = check[j]
+                active = np.flatnonzero(kept[j])
+                if len(active) == 2:
+                    a, b = vertices[j, active]
+                    t = _segment_fraction((b - a) @ self.basis.T, (centre[j] - a) @ self.basis.T,
+                                          bounds[j] / kept[j].sum() + self.tol)
+                    if t is not None:
+                        weights[row, active] = 1. - t, t
+                        continue
+                small[row] = weights[row] <= self.tol
         weights[small] = 0.
         return weights, valid
 

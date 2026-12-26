@@ -2026,6 +2026,16 @@ def test_scattered_height_between_recordings(side):
     np.testing.assert_allclose(h, p + [0., 0., 1e-9], rtol=0, atol=2e-15)
 
 
+def test_scattered_float32_midpoint_on_a_tilted_edge():
+    p = np.array([[1.2141421, 2.27, 1.41], [1.1858579, 2.29, 1.43],
+                  [1.2341422, 2.3041422, 1.4041421]], np.float32)
+    q = (p[0] + p[2]) / 2
+    grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.021)
+    np.testing.assert_allclose(grid.sample(q), [.5, 0., .5], rtol=0, atol=4e-6)
+    with pytest.raises(ValueError, match="max_distance"):
+        grid.sample(q * .99 + p[1] * .01)
+
+
 def test_scattered_distance_near_a_vertex():
     t = [1.125, 2., 1.5] + .125 * np.array([[0, 0, 0], [1, 0, 1], [0, 1, 1], [-1, -1, 1]])
     q = MicArray.circle([1., 2., 1.5 + 1e-9], np.float32(.125), 1)
