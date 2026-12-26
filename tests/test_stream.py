@@ -1807,6 +1807,19 @@ def test_response_grid_aligned_batch(offset):
     np.testing.assert_array_equal(result[::5], h[::55][:len(q[::5])])
 
 
+@pytest.mark.parametrize("method", ["linear", "quintic"])
+def test_response_grid_single_arrivals_at_recording_ends(method):
+    p = np.array([[.04 * i, .2, 1.4] for i in range(90)], dtype=np.float32)
+    h = np.random.default_rng(451).normal(size=(len(p), 192)).astype(np.float32)[:, ::2]
+    grid = ResponseGrid(p, h)
+    # Target windows can clip either end or miss the recording while a neighbour still overlaps.
+    q = np.array([[x, .2, 1.4] for x in [.15, .75, 1.67, 2.73, 3.35]])
+    kw = dict(source=[0., .2, 1.4], fs=16000, sound_speed=320., time_offset=-.0025, method=method)
+    batch = grid.sample_aligned(q, **kw)
+    single = np.stack([grid.sample_aligned(mic, **kw) for mic in q])
+    np.testing.assert_allclose(single, batch, rtol=1e-14, atol=1e-14)
+
+
 def test_response_grid_aligns_around_a_pillar():
     occ = np.zeros((16, 16), np.uint8)
     occ[6, 5] = 1

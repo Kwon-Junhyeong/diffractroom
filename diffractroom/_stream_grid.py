@@ -12,6 +12,7 @@ from .room import Room, _positive
 _Grid = namedtuple("_Grid", "x y z h token method kernel fixed moving_source progress seconds",
                    defaults=(None, 0.))
 _MAX_ROUNDING = 1e-3  # Fraction of the local distance.
+_POINT_NEIGHBOURS = 8  # Corners of a trilinear cell.
 
 
 def _check_method(method):
@@ -403,6 +404,12 @@ class ResponseGrid:
 
 def _mix_rows(h, rows, weights, out):
     """Limit temporary storage for long recordings and dense grids."""
+    if len(out) == 1 and 1 < rows.shape[1] <= _POINT_NEIGHBOURS and h.shape[1] > 1 and out.nbytes <= 1 << 20:
+        y = out[0]
+        y.fill(0.)
+        for i, gain in zip(rows[0], weights[0]):
+            y += np.multiply(h[i], gain, dtype=float)
+        return
     width = (1 << 20) // (rows.shape[1] * h.itemsize)
     batch = max(1, width // h.shape[1])
     for start in range(0, len(out), batch):
@@ -416,7 +423,8 @@ def _mix_rows(h, rows, weights, out):
 
 
 def _arrival_window(t, radius):
-    return .5 + .5 * np.cos(np.pi * np.clip(2 * (np.abs(t) / radius) - 1., 0., 1.))
+    phase = 2 * (np.abs(t) / radius) - 1.
+    return .5 + .5 * np.cos(np.pi * np.minimum(1., np.maximum(0., phase)))
 
 
 def _windows(centres, radius, n):
@@ -428,7 +436,25 @@ def _windows(centres, radius, n):
     return first, rows, offsets, cols, _arrival_window(cols - centres[rows], radius)
 
 
+def _align_point(out, h, ids, weights, shifts, centre, radius):
+    """Use contiguous slices for the recorded and target windows of one microphone."""
+    def window(c):
+        first = int(np.ceil(max(0, min(len(out), c - radius))))
+        stop = int(np.floor(max(-1, min(len(out) - 1, c + radius)))) + 1
+        return slice(first, stop), _arrival_window(np.arange(first, stop) - c, radius)
+
+    for i, gain, time in zip(ids, weights, centre + shifts):
+        cols, fade = window(time)
+        out[cols] -= gain * fade * h[i, cols]
+    cols, fade = window(centre)
+    if len(fade):
+        moved = _shift_rows(h, ids, weights, shifts, cols.start, len(fade))
+        out[cols] += fade * np.add.reduceat(moved, [0], axis=0)[0]
+
+
 def _align_batch(out, h, query, ids, weights, shifts, centres, radius):
+    if len(out) == 1 and len(ids) <= _POINT_NEIGHBOURS:
+        return _align_point(out[0], h, ids, weights, shifts, centres[0], radius)
     # Remove each contribution at its recorded time before adding it at the target time.
     n = h.shape[1]
     _, rows, _, cols, fade = _windows(centres[query] + shifts, radius, n)
@@ -481,21 +507,29 @@ def _travel_samples(source, scale, room):
 _TAPS = np.arange(-16, 17)
 
 
+def _delay_block(h, ids, starts, width):
+    """Read one zero-extended segment per row, including both ends of the delay filter."""
+    samples = starts[:, None] + np.arange(_TAPS[0], width + _TAPS[-1])
+    outside = (samples < 0) | (samples >= h.shape[1])
+    samples.clip(0, h.shape[1] - 1, out=samples)
+    block = h[ids[:, None], samples]
+    block[outside] = 0.
+    return block
+
+
 def _shift_rows(h, ids, weights, shifts, starts, width):
     """Apply fractional delays with a windowed sinc and zero extension at both ends."""
     if not np.isfinite(shifts).all():
         raise ValueError("arrival times must be finite")
     limit = h.shape[1] + len(_TAPS)
-    shifts = np.clip(shifts, -limit, limit)
+    shifts = np.minimum(limit, np.maximum(-limit, shifts))
     whole = np.rint(shifts).astype(np.intp)
+    block = _delay_block(h, ids, whole + starts, width).astype(float, copy=False)
     distance = _TAPS - (shifts - whole)[:, None]
     inside = 1 - (distance / _TAPS[-1]) ** 2
     window = i0(8.6 * np.sqrt(np.maximum(0., inside)))
     kernel = np.where(inside > 0, np.sinc(distance) * window, 0.)
     kernel *= (weights / kernel.sum(axis=1))[:, None]
-    samples = (whole + starts)[:, None] + np.arange(_TAPS[0], width + _TAPS[-1])
-    block = h[ids[:, None], samples.clip(0, h.shape[1] - 1)]
-    block[(samples < 0) | (samples >= h.shape[1])] = 0.
     frames = np.lib.stride_tricks.sliding_window_view(block, len(_TAPS), axis=1)
     return np.einsum("ij,ikj->ik", kernel, frames)
 
