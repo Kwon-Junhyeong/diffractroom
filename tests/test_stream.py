@@ -1699,6 +1699,98 @@ def test_scattered_rounded_line_through_origin():
         grid.sample(q + [0., .00001, 0.])
 
 
+@pytest.mark.parametrize("align", [False, True])
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_play_measured_responses(layout, align):
+    p = np.array([[1., .5, 1.1], [1.04, .5, 1.1]])
+    h = np.random.default_rng(325).normal(size=(2, 80))
+    grid = ResponseGrid(p, h, layout=layout)
+    source = [.2, .5, 1.1]
+    signal = np.random.default_rng(578).normal(size=103)
+    target = np.vstack((p.mean(axis=0), p[0]))
+    with Auralizer(fs=FS, duration=.01, background=True) as player:
+        player.add_measured_source("a", source, signal, grid, align=align, loop=False)
+        player.set_array(p)
+        player.preload()
+        first = player.step(37)
+        player.set_array(target)
+        second = player.step(41)
+        third = player.step(132)
+        assert player.computed == 0
+        assert player.response("a")["position_error"] == 0
+    y = np.array([np.convolve(signal, impulse) for impulse in h])
+    moved = grid.sample_aligned(target, source, FS) if align else grid.sample(target)
+    z = np.array([np.convolve(signal, impulse) for impulse in moved])
+    expected = np.pad(z, ((0, 0), (0, 28)))
+    expected[:, :37] = y[:, :37]
+    fade = (np.arange(41) + .5) / 41
+    expected[:, 37:78] = y[:, 37:78] * (1 - fade) + z[:, 37:78] * fade
+    np.testing.assert_allclose(np.hstack((first, second, third)), expected, atol=1e-12)
+
+
+def test_measured_sources_have_separate_caches_and_retry_failed_blocks():
+    h = np.eye(2, 16)
+    grid = ResponseGrid([[1., 1., 1.], [2., 1., 1.]], h)
+    narrow = ResponseGrid([[1., 1., 1.], [1.5, 1., 1.]], h * 3)
+    source = [.2, 1., 1.]
+    signal = np.arange(100, dtype=float)
+    with Auralizer(fs=FS, duration=.002) as player:
+        player.set_array([1., 1., 1.])
+        player.add_measured_source("left", source, signal, grid)
+        player.add_measured_source("right", source, signal, narrow)
+        player.preload()
+        np.testing.assert_allclose(player.step(13)[0], 4 * signal[:13], atol=1e-12)
+        player.set_array([2., 1., 1.])
+        with pytest.raises(ValueError, match="within"):
+            player.step(7)
+        player.set_array([1., 1., 1.])
+        np.testing.assert_allclose(player.step(7)[0], 4 * signal[13:20], atol=1e-12)
+        with pytest.raises(ValueError, match="fixed position"):
+            player.move_source("left", [1., 0., 0.])
+        player.add_measured_source("right", source, signal, grid)
+        np.testing.assert_allclose(player.step(5)[0], signal[20:25] + signal[:5], atol=1e-12)
+
+
+def test_measured_source_configuration():
+    p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
+    grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")
+    with Auralizer(fs=FS, duration=.002, interpolate=True) as player:
+        args = ("s", [.1, .2, 1.], [1., 2.])
+        player.add_measured_source(*args, grid)
+        player.set_array(p.astype(np.float32))
+        with pytest.raises(ValueError, match="16 samples"):
+            player.add_measured_source(*args, ResponseGrid(p, np.eye(2, 15)))
+        with pytest.raises(ValueError, match="linear"):
+            player.add_measured_source(*args, grid, method="cubic")
+        with pytest.raises(ValueError, match="room"):
+            player.add_source(*args)
+        with pytest.raises(ValueError, match="room"):
+            player.labels()
+        with pytest.raises(ValueError, match="measured"):
+            player.preload_grid("s", [1.], [1.], 1.)
+        with pytest.raises(ValueError, match="fixed position"):
+            player.preload_source_route("s", p)
+        with pytest.raises(ValueError, match="simulated"):
+            player.preload_route(p)
+        np.testing.assert_allclose(player.step(4), [[1., 2., 1., 2.], [0., 1., 2., 1.]], atol=1e-12)
+
+
+@pytest.mark.parametrize("align", [False, True])
+def test_measured_playback_wall(align):
+    occ = np.zeros((10, 10))
+    occ[:7, 5] = 1
+    r = Room(occ, cell=.1, backend="numpy", double_diffraction="utd")
+    p = np.array([[.25, .45, 1.], [.75, .45, 1.]])
+    grid = ResponseGrid(p, np.eye(2, 80))
+    with Auralizer(r, fs=FS, duration=.01) as player:
+        player.add_measured_source("s", [.1, .45, 1.], [1.], grid, align=align)
+        player.set_array([.35, .45, 1.])
+        with pytest.raises(ValueError, match="through a wall"):
+            player.step(16)
+        player.set_array(p[0])
+        np.testing.assert_allclose(player.step(16), 1., atol=1e-12)
+
+
 def test_scattered_rounded_edge():
     p = np.array([[1., 1.2, 1.], [1.2, 1.2, 1.], [1., 2.2, 1.]])
     grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.101)
@@ -1939,7 +2031,8 @@ def test_response_grid_reuses_horizontal_paths_across_heights(monkeypatch):
     seen = []
 
     def record(a, b):
-        seen.extend(b[:, :2].tolist())
+        if np.array_equal(a, src):
+            seen.extend(b[:, :2].tolist())
         return original(a, b)
 
     monkeypatch.setattr(r, "line_of_sight", record)

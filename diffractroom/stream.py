@@ -3,13 +3,15 @@ import threading
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from concurrent.futures import Future
+from functools import partial
 from time import perf_counter
 
 import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft
 
-from ._stream_grid import (_Grid, _GridProgress, _GridWindow, _check_method, _copy_overlap, _covers, _grid_axis,
-                           _grid_sample, _grid_weights, _in_grid, _near_first, _shared_indices)
+from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _check_method, _copy_overlap,
+                           _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _measurement, _near_first,
+                           _shared_indices)
 from .floorplan import _whole
 from .room import MicArray, _batch_size, _positive
 
@@ -229,8 +231,8 @@ class Auralizer:
 
     Parameters
     ----------
-    room : Room
-        The room.
+    room : Room, optional
+        Simulated room. Omit it to use only recorded responses with add_measured_source.
     fs : int, optional
         Sampling rate, Hz.
     duration : float, optional
@@ -260,7 +262,7 @@ class Auralizer:
     Attributes
     ----------
     computed : int
-        Number of response sets computed so far. A microphone grid counts calls to
+        Number of simulated response sets computed so far. A microphone grid counts calls to
         Room.rir, a source grid counts newly computed positions.
 
     Raises
@@ -278,7 +280,7 @@ class Auralizer:
     Exiting a context manager waits for the running calculation to finish.
     """
 
-    def __init__(self, room, fs=16000, duration=0.25, tol=0.1, cache=128, background=False, track_paths=False,
+    def __init__(self, room=None, fs=16000, duration=0.25, tol=0.1, cache=128, background=False, track_paths=False,
                  interpolate=False, **rir_kw):
         if not 0 < tol < np.inf:
             raise ValueError("tol must be a finite positive number")
@@ -293,7 +295,7 @@ class Auralizer:
         if interpolate and (cache < 2 or rir_kw.get("tail")):
             raise ValueError("interpolation requires cache >= 2 and tail=False")
         self.interpolate = bool(interpolate)
-        if self.interpolate:
+        if self.interpolate and room is not None:
             corners = room.geometry._cpos
             if room.geometry._pinched:
                 # Diagonally touching rooms have no diffraction edge at the contact.
@@ -345,12 +347,14 @@ class Auralizer:
             If the positions are not an (M, 3) array of finite numbers or a single (x, y, z), or if the number of
             microphones changes.
         """
-        p = positions.positions if isinstance(positions, MicArray) else np.atleast_2d(np.asarray(positions, float))
+        raw = positions.positions if isinstance(positions, MicArray) else _measurement(positions, "microphone positions")
+        p = np.atleast_2d(np.asarray(raw, float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p) or not np.all(np.isfinite(p)):
             raise ValueError("microphone positions must be an [M, 3] array of finite numbers")
         if self._mics is not None and p.shape != self._mics.shape:
             raise ValueError("the number of microphones cannot change")
         self._mics = p.copy()
+        self._mic_dtype = raw.dtype if raw.dtype.kind == "f" and raw.dtype.itemsize < 8 else self._mics.dtype
 
     def add_source(self, name, position, signal, loop=True):
         """Add a source playing a signal.
@@ -377,7 +381,61 @@ class Auralizer:
         ValueError
             If the signal is not a nonempty 1D array of finite samples or the position is not three finite numbers.
         """
-        sig = np.asarray(signal, float)
+        if self.room is None:
+            raise ValueError("add_source requires a room. Use add_measured_source for recordings")
+        self._add(name, position, signal, loop)
+
+    def add_measured_source(self, name, position, signal, grid, *, loop=True, method="linear", align=False,
+                            sound_speed=None, time_offset=0., half_width=.002):
+        """Play a signal through recordings made with a fixed source.
+
+        Parameters
+        ----------
+        name : hashable
+            Source name.
+        position : array_like of shape (3,)
+            Fixed source coordinates in metres, in the frame of the recordings.
+        signal : array_like of shape (N,)
+            Mono input sampled at fs.
+        grid : ResponseGrid
+            Recorded impulse responses at fs, each of length round(duration * fs).
+        loop : bool, optional
+            Repeat the signal or play once followed by silence.
+        method : {"linear", "cubic", "quintic"}, optional
+            Interpolation method for the microphone positions.
+        align : bool, optional
+            Align the initial arrivals before mixing. Requires a common time reference.
+        sound_speed, time_offset, half_width : float, optional
+            Propagation speed in m/s, recording offset and window radius in seconds.
+            Used only with align=True, as in ResponseGrid.sample_aligned.
+
+        Notes
+        -----
+        Sampling runs synchronously at each new array position. Positions outside the
+        grid raise an error. The renderer never fills a missing recording with a simulation.
+        """
+        if not isinstance(grid, ResponseGrid):
+            raise TypeError("grid must be a ResponseGrid")
+        if grid._h.shape[1] != self.n_rir:
+            raise ValueError(f"recorded responses must have {self.n_rir} samples at {self.fs} Hz")
+        if not isinstance(align, (bool, np.bool_)):
+            raise ValueError("align must be a boolean")
+        pos = _position(_measurement(position, "source"))
+        if self.room is not None:
+            self.room._check(pos, "source")
+        if align:
+            sample = partial(grid.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
+                             sound_speed=sound_speed, time_offset=time_offset, half_width=half_width)
+        else:
+            sample = partial(grid.sample, method=method, room=self.room)
+        sample(np.empty((0, 3)))
+        self._add(name, pos, signal, loop, sample)
+
+    def _add(self, name, position, signal, loop, sample=None):
+        sig = _measurement(signal, "signal")
+        if sig.dtype.kind not in "fiu":
+            raise ValueError("the signal must contain real samples")
+        sig = np.asarray(sig, float)
         if sig.ndim != 1 or not len(sig) or not np.isfinite(sig).all():
             raise ValueError("the signal must be a nonempty 1D array of finite samples")
         pos = _position(position)
@@ -385,7 +443,7 @@ class Auralizer:
         window = None
         segments = None
         if name in self._src:
-            if np.array_equal(self._src[name]["pos"], pos):
+            if sample is None and np.array_equal(self._src[name]["pos"], pos):
                 grid = _current_grid(self._src[name], self._mics)
                 window = self._src[name].get("window")
                 segments = self._src[name].get("segments")
@@ -393,6 +451,8 @@ class Auralizer:
         self._src[name] = dict(pos=pos, sig=sig.copy(), loop=bool(loop), i=0,
                                hist=np.zeros(self.n_rir - 1), active=None, previous=None, running=None,
                                pending=None, grid=grid, segments=segments)
+        if sample is not None:
+            self._src[name]["measured"] = sample, object()
         if window is not None:
             self._src[name]["window"] = window
 
@@ -417,7 +477,11 @@ class Auralizer:
         ValueError
             If the position does not contain three finite coordinates.
         """
-        self._src[name]["pos"] = _position(position)
+        source = self._src[name]
+        pos = _position(position)
+        if "measured" in source and not np.array_equal(pos, source["pos"]):
+            raise ValueError("a measured source has a fixed position")
+        source["pos"] = pos
 
     def remove_source(self, name):
         """Remove a source from playback.
@@ -462,6 +526,9 @@ class Auralizer:
         if not self.cache_size:
             raise ValueError("preload requires a positive cache size")
         for s in self._src.values():
+            if "measured" in s:
+                self._recording(s)
+                continue
             pos = s["pos"]
             response = self._get(pos.copy(), self._mics.copy())
             self._check_reuse(pos, response.source, response.microphones)
@@ -604,6 +671,8 @@ class Auralizer:
         if not wait and self._pool is None:
             raise ValueError("wait=False requires background=True and an open worker")
         s = self._src[name]
+        if "measured" in s:
+            raise ValueError("a measured source already has a response grid")
         fixed = self._mics if moving_source else s["pos"]
         if fixed is None:
             raise ValueError("set_array first")
@@ -880,8 +949,11 @@ class Auralizer:
         """
         if not self.interpolate or not self._src:
             raise ValueError("preload_route requires interpolate=True and at least one source")
+        simulated = [s for s in self._src.values() if "measured" not in s]
+        if not simulated:
+            raise ValueError("preload_route requires a simulated source")
         poses = self._array_poses(positions)
-        sources = {s["pos"].tobytes(): s["pos"] for s in self._src.values()}
+        sources = {s["pos"].tobytes(): s["pos"] for s in simulated}
         for pos in sources.values():
             self.room._check(pos, "source")
             if np.any(np.all(poses == pos, axis=-1)):
@@ -891,7 +963,7 @@ class Auralizer:
         for key, pos in sources.items():
             tokens = {i: self._get(pos.copy(), poses[i].copy()).token for i in indices}
             routes[key] = _route_links(tokens, segments) if split_on_visibility else None
-        for source in self._src.values():
+        for source in simulated:
             source["segments"] = routes[source["pos"].tobytes()]
         return len(indices)
 
@@ -931,6 +1003,8 @@ class Auralizer:
         """
         if name not in self._src:
             raise KeyError(name)
+        if "measured" in self._src[name]:
+            raise ValueError("a measured source has a fixed position")
         if not self.interpolate or (microphones is None and self._mics is None):
             raise ValueError("preload_source_route requires interpolate=True and set_array or microphones")
         points = np.asarray(positions, float)
@@ -1045,6 +1119,8 @@ class Auralizer:
         """
         if self._mics is None:
             raise ValueError("set_array first")
+        if self.room is None:
+            raise ValueError("geometric labels require a room")
         labels = {}
         for name, s in self._src.items():
             if applied and s["active"] is None:
@@ -1090,14 +1166,18 @@ class Auralizer:
             return out
         updates, requests = [], []
         for s in self._src.values():
-            active, distance, running, pending = self._responses(s)
-            current, pending = self._update(s, requests, active, distance, running, pending)
-            if current is not None:
-                self._check_reuse(s["pos"], current.response.source, current.response.microphones)
-            elif pending is not None:
-                self._check_reuse(s["pos"], pending[1], pending[2])
+            if "measured" in s:
+                current = self._recording(s)
+                running = pending = None
             else:
-                self._check_pose(s["pos"])
+                active, distance, running, pending = self._responses(s)
+                current, pending = self._update(s, requests, active, distance, running, pending)
+                if current is not None:
+                    self._check_reuse(s["pos"], current.response.source, current.response.microphones)
+                elif pending is not None:
+                    self._check_reuse(s["pos"], pending[1], pending[2])
+                else:
+                    self._check_pose(s["pos"])
             old = s["active"]
             previous = old if current is not old else None
             samples, cursor = self._take(s, n)
@@ -1361,6 +1441,21 @@ class Auralizer:
                 return _Response(h, pos.copy(), self._mics.copy(), None, interpolated=True)
         return None
 
+    def _recording(self, s):
+        sample, token = s["measured"]
+        active = s["active"]
+        if active is not None and np.array_equal(active.response.microphones, self._mics):
+            return active
+        key = token, self._mic_dtype, self._mics.tobytes()
+        response = self._cached(key)
+        if response is None:
+            if self.room is not None:
+                self._check_pose(s["pos"])
+            h = sample(self._mics.astype(self._mic_dtype, copy=False))
+            response = _Response(h, s["pos"], self._mics, None, interpolated=True)
+            self._store(key, response)
+        return _Active(response, self._sample, self._sample)
+
     def _responses(self, s):
         """Keep completed responses available until all sources have rendered the block."""
         active = s["active"]
@@ -1511,9 +1606,11 @@ class Auralizer:
             delays = self._arrival_delays(pos, mics, h) if self.interpolate else None
             response = _Response(np.asarray(h, float), pos, mics, paths, delays, token=object())
             self.computed += 1
-            key = self._key(pos, mics)
-            with self._cache_lock:
-                self._cache[key] = response
-                while len(self._cache) > self.cache_size:
-                    self._cache.popitem(last=False)
+            self._store(self._key(pos, mics), response)
             return response
+
+    def _store(self, key, response):
+        with self._cache_lock:
+            self._cache[key] = response
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)

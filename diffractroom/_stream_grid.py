@@ -238,7 +238,7 @@ class ResponseGrid:
         self._axes = axes
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
-    def sample(self, positions, *, method="linear"):
+    def sample(self, positions, *, method="linear", room=None):
         """Return an impulse response at each requested position.
 
         Parameters
@@ -248,13 +248,18 @@ class ResponseGrid:
         method : {"linear", "cubic", "quintic"}, optional
             Use the same interpolation rules as Auralizer.preload_grid.
             Higher orders require equally spaced neighbours on a grid.
+        room : Room, optional
+            Require a clear path between each requested position and every
+            contributing microphone.
 
         Returns
         -------
         ndarray of shape (L,) or (M, L)
             Interpolated samples, in the order requested.
         """
-        return self._sample(positions, method)
+        if room is not None and not isinstance(room, Room):
+            raise TypeError("room must be a Room")
+        return self._sample(positions, method, room=room)
 
     def sample_aligned(self, positions, source, fs, *, method="linear", sound_speed=None,
                        time_offset=0., half_width=.002, room=None):
@@ -285,9 +290,8 @@ class ResponseGrid:
             Use the shortest path around walls for each arrival. Without a
             room the sampler assumes clear paths. Keep separate grids across
             walls. Points unreachable from the source use ordinary interpolation
-            and cannot be mixed with reachable points. For scattered positions,
-            the room must also give a clear path from each query to every
-            microphone used in the interpolation.
+            and cannot be mixed with reachable points. Each query needs a
+            clear path to every microphone used in the interpolation.
 
         Returns
         -------
@@ -327,7 +331,7 @@ class ResponseGrid:
         if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
             precision = p.dtype
         points = points.astype(float)
-        requested = points.copy() if self._limit is not None else points
+        requested = points.copy() if self._limit is not None or room is not None else points
         if self._scattered is not None:
             rows, weights = self._scattered.neighbours(points, precision)
             batches = [(slice(None), rows, weights)]
@@ -346,8 +350,7 @@ class ResponseGrid:
                 raise ValueError("arrival times and window size must be finite")
         out = np.empty((len(points), self._h.shape[1]))
         for sl, rows, weights in batches:
-            check_walls = self._scattered is not None and room is not None
-            if self._limit is not None or check_walls:
+            if self._limit is not None or room is not None:
                 i, j = np.nonzero(weights)
                 a, b = requested[sl][i], self._positions[rows[i, j]]
                 if self._limit is not None:
@@ -356,8 +359,14 @@ class ResponseGrid:
                     lower = np.maximum(np.abs(a - b) - np.minimum(error, _MAX_ROUNDING * self._limit), 0.)
                     if np.any(np.linalg.norm(lower, axis=1) > self._limit):
                         raise ValueError("a contributing microphone exceeds max_distance")
-                if check_walls and not np.all(room.line_of_sight(a, b)):
-                    raise ValueError("cannot interpolate through a wall. Use separate grids")
+                if room is not None:
+                    if alignment is None:
+                        for coordinates in (requested[sl], b):
+                            invalid = np.flatnonzero(~room._free_mask(room.to_grid(coordinates)))
+                            if len(invalid):
+                                room._check(coordinates[invalid[0]], "microphone")
+                    if not np.all(room.line_of_sight(a, b)):
+                        raise ValueError("cannot interpolate through a wall. Use separate grids")
             _mix_rows(self._h, rows, weights, out[sl])
             if alignment is not None and rows.shape[1] > 1:
                 self._align(out[sl], rows, weights, travel, times[sl], centres[sl], radius)
