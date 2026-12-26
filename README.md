@@ -14,8 +14,11 @@ a receiver when a wall blocks the direct path.
 The left panel shows the Image Source Method (ISM). On the right, diffractroom also models
 diffraction at the edges of the doorway. The pulse reaches the microphone in the next room.
 
-[Examples](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md) | [Acoustic model](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md) | [Validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md) |
-[Benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md) | [PyPI](https://pypi.org/project/diffractroom/)
+[Examples](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md) &emsp;
+[Acoustic model](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/method.md) &emsp;
+[Validation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md) &emsp;
+[Benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md) &emsp;
+[PyPI](https://pypi.org/project/diffractroom/)
 
 ## Install
 

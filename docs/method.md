@@ -17,9 +17,9 @@ eight units in the last place at the larger of the room coordinate scale and the
 The minimum separation between a point source and a microphone is the grazing
 tolerance (0.1 µm) plus the coordinate rounding allowance.
 
-[Path search](#paths) | [Single diffraction](#single-diffraction-utd) |
-[Double diffraction](#double-diffraction) | [Diffuse tail](#diffuse-tail) |
-[Impulse responses](#impulse-responses) | [Moving sources and microphones](#moving-sources-and-microphones)
+[Path search](#paths) &emsp; [Single diffraction](#single-diffraction-utd) &emsp;
+[Double diffraction](#double-diffraction) &emsp; [Diffuse tail](#diffuse-tail) &emsp;
+[Impulse responses](#impulse-responses) &emsp; [Moving sources and microphones](#moving-sources-and-microphones)
 
 ## Geometry
 
