@@ -9,9 +9,110 @@ The saved results in `results/` are from version 0.1.0.
 | --- | --- |
 | [`corner.py`](corner.py) | Compare arrival times and peak responses at three positions across the shadow boundary of a corner. |
 | [`door.py`](door.py) | Compare early specular and diffracted energy at three arrays across a 1 m doorway. |
-| [`moving_array.py`](moving_array.py) | Compare geometric first-arrival directions with SRP-PHAT estimates as an array moves past a doorway. See [recorded results](results/moving_array.json). |
-| [`ablation.py`](ablation.py) | Compare early sound levels and silent array counts with different diffraction orders. |
+| [`moving_array.py`](moving_array.py) | Compare geometric first-arrival directions with SRP-PHAT estimates as an array moves past a doorway. Pass `--interpolate` to preload the trajectory. See [recorded results](results/moving_array.json). |
+| [`ablation.py`](ablation.py) | Compare early sound levels and silent array counts with different diffraction orders. See [recorded results](results/ablation.json). |
 | [`ssl_data.py`](ssl_data.py) | Generate four-channel signals and labels for source direction, first arrival and visibility. |
+
+## Moving sources and arrays
+
+`Auralizer` takes one signal per source and returns one row per microphone from `step`.
+With `background=True`, playback uses the previous responses until the new ones are ready.
+Call `preload()` at known poses before playback to fill the response cache.
+`labels(applied=True)` uses the positions of the active responses. During a crossfade,
+`response(name)` describes the incoming response and `response(name, previous=True)` the outgoing one.
+Set `track_paths=True` to keep the corresponding paths in each cache entry.
+A source is silent until its first responses arrive. A context manager waits for the current calculation on exit.
+Use `close(wait=True)` for the same behaviour outside a context manager.
+
+### Known route
+
+Set `interpolate=True`. Use `preload_route(positions)` for a moving array or
+`preload_source_route(name, positions)` for a moving source. The renderer caches responses at turns
+and on either side of wall extensions. Between cached poses, each
+microphone's two responses are aligned by first arrival before mixing. Set `tol` in metres to limit
+the distance between poses used for interpolation. A finer spacing can help near a shadow boundary.
+The cache must hold the selected poses for all sources. This option requires `tail=False`.
+`response(name)["interpolated"]` marks a blend, which has no single set of paths.
+
+For a moving source and a moving array, pass `microphones=arrays` to `preload_source_route`.
+Pair each source position with the microphone coordinates at the same time. For M microphones,
+each array pose has shape `(M, 3)`. Call `move_source` and `set_array` before each `step`.
+Include poses at turns and when one device stops while the other keeps moving.
+For a joint route or a route split on visibility, only neighbours on the most
+recently prepared route for that source can be blended. Replacing the signal at
+the same source position preserves the route.
+
+Near a doorway, a direct or reflected path can appear between two cached positions.
+Pass `split_on_visibility=True` to either route method to keep both samples at a change.
+This checks direct sound and wall reflections at each supplied position. It can increase preparation
+time and cache use. Compare the number of cached positions returned by the route method and the
+error against `Room.rir` near the doorway before choosing a spacing. The search misses changes
+confined to diffracted paths, floor images or ceiling images.
+
+### Response grids
+
+When the route is unknown, supply the coordinates of the region in which the source or array can move.
+Set `interpolate=True` and leave `tail=False`. Keep the grid spacing at or below `tol` and the room cell size.
+Set the array before calling `preload_source_grid`. Use a single coordinate for any fixed source axis.
+A replacement grid reuses points with identical coordinates, storage precision and fixed positions.
+For a microphone grid, pass one height for a plane or several heights for a volume.
+Moving the fixed source or array suspends its grid until it returns to the original position.
+
+Interpolation is linear by default. `method="cubic"` uses four samples per axis where spacing permits.
+For smooth changes along a row, `method="quintic"` uses the nearest three samples on each side
+of the query when all six are equally spaced. It falls back to the cubic rules near the ends
+or while the outer samples are loading. Neither option adds grid points.
+
+Compare interpolated responses with `Room.rir` between grid points at the highest frequency
+of interest. Check both sides of a doorway where the direct path can appear or disappear.
+Each grid is limited to 256 MiB by default. `storage_dtype=np.float32`
+halves the storage. Outside the grid or across invalid samples, the usual update rules apply.
+
+### Moving window
+
+For a long corridor or a large map, give the grid method the full range of coordinates and set
+`window` to the maximum number of points along each axis. For example, a source moving along x
+at a fixed y and z needs only one row. With `background=True` and the array already set, call
+`preload_source_grid(name, x, y, z, window=(7, 1, 1))` once. If x has more than seven points,
+the first call computes seven positions around the source. During playback, keep calling
+`move_source` and `step`. The renderer reuses overlapping positions as the window moves.
+
+If you know the initial direction and speed, pass `lookahead=(dx, dy, dz)` to either grid
+method. Each component is an expected displacement in metres. Multiply the initial velocity
+by the time you expect to wait for new responses. The first window must contain both the
+current and expected positions. Leave `lookahead` unset when the direction is uncertain.
+Reserving more of the window ahead leaves less room to reverse.
+
+For a moving array, use `preload_grid` and choose a window large enough to contain every microphone.
+Count the extra samples near wall extensions when sizing the window. The initial call waits for
+the first window. Later updates run in the background and can keep two windows in memory.
+`max_bytes` limits each window separately.
+
+For a source moving along one row, divide the grid spacing by the speed. This gives the
+time available to compute each new response during steady motion. If `Room.rir` takes longer,
+the source can outrun the window even with the correct initial direction. Preload the full row
+when it fits in memory.
+
+After each block, check `position_error` in `response(name)` once a response is available.
+A growing distance means that playback is falling behind. If the distance stays at zero,
+check the [interpolation error](../docs/method.md#moving-sources-and-microphones) separately.
+
+### Manual grid updates
+
+To control the update time yourself, omit `window` and pass `wait=False` to either grid method
+with `background=True`. Call `result()` on the
+returned future to get the storage size in bytes or raise a calculation error. Both grids occupy memory
+during an update. A newer request for the same source cancels a pending update.
+
+When extending a grid, include some of the old coordinates. The renderer copies overlapping samples
+and computes new ones from the old boundary outwards. It keeps using the old grid where possible.
+Beyond that boundary, playback can use the new grid as soon as all samples needed for interpolation
+are ready. Until then the requested and applied positions can differ. Check `response(name)` to
+see whether the grid update kept up with the motion.
+
+Measure how long an update takes on your device. Multiply this time by the speed of the moving
+source or array to estimate how far ahead to request the next grid. Allow extra time for playback
+and changes in path count. A block can finish on time while still using an earlier position.
 
 ## Paths and fields
 
@@ -23,10 +124,15 @@ On the right, darker blue indicates higher sound pressure at 500 Hz.
 The plots use Matplotlib 3.6 or later.
 
 - [path_geometry.py](path_geometry.py) traces paths in plan view and plots their height profiles.
+- [path_view.py](path_view.py) saves a path and draws a plan and a cutaway from the same file.
 - [array_field.py](array_field.py) compares the sound field with and without diffraction across a microphone array.
 - [path_transfers.py](path_transfers.py) isolates the contribution of one door jamb at each microphone.
 
 ## Isaac Sim and ROS 2
+
+Isaac Sim builds a room from USD collision geometry and renders one block per physics step.
+Use `z_range` to exclude low objects that would otherwise become full-height walls.
+The ROS 2 example publishes microphone blocks as `Float32MultiArray` messages.
 
 | Script | Description |
 | --- | --- |
@@ -39,6 +145,20 @@ and the adjacent `rclpy` directory to `PYTHONPATH`. Set `ROS_DISTRO=humble`,
 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` and `ROS_LOCALHOST_ONLY=1` for local communication.
 
 ## Timing
+
+With `paths = room.prepare(source, array)`, use `response, stats = paths.transfer(freqs, profile=True)`
+to measure a sweep. Set `block_size` to limit the number of frequencies per block.
+The highest frequency sets the edge grid for the entire sweep. Blocks share up to 32 MiB of binned
+edge responses and geometry keys per channel batch. The cache is cleared between batches and calls.
+Set `cache_bytes=0` to disable reuse. For sweeps that fit in memory, omit `block_size` to evaluate all
+frequencies together.
+
+On a GPU, try `channel_batch=4` to evaluate up to four consecutive microphones at the same height
+together. Larger batches use more memory. The default is one. This option also applies to
+`Room.transfer`, `Room.rir` and `Room.transfer_grid`. In `Room.transfer_grid`, each batch stays within one row.
+
+`stats` includes timings, output size, second-order kernel counts, `cache_hits` and `peak_cache_bytes`.
+Prepare new paths after changing the room, source, array or length limit.
 
 | Script | Description |
 | --- | --- |
