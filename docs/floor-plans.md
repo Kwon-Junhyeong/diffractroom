@@ -56,6 +56,11 @@ arrows mark six doorways. At `z = 2.5 m`, the cut crosses the wall above each do
 (orange), closing all six passages in the plan. Both sections use only the walls.
 Check doors and windows separately before treating a gap as open.
 
+At 5 cm resolution the default centre test keeps the five 1.50 m openings at
+their original width and represents the 1.72 m opening as 1.70 m. With
+`conservative=True` the same openings measure 1.45 m and 1.65 m. These widths
+refer to clear paths perpendicular to the walls, without door leaves or frames.
+
 Model and sections adapted from [Nuno Abreu et al., *Indoor point cloud dataset for BIM related applications*](https://doi.org/10.5281/zenodo.7948116)
 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
