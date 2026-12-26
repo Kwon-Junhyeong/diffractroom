@@ -8,11 +8,12 @@ import numpy as np
 from scipy.special import wofz
 
 from . import impedance
-from .diffraction import _btm_kernel
-from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, torch, utd_D
-from .geometry import C_SOUND
-from .paths import PathFinder
+from .diffraction import _btm_kernel, _sum_rows
+from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, utd_D
+from .geometry import C_SOUND, _sound_speed
+from .paths import Leg, PathFinder
 
+_COMPONENTS = ("spec", "d1", "d2", "d3", "d4")
 FC_WEIGHT = 550.0                     # Face weighting frequency (Hz)
 BTM_SB_FADE = math.radians(10.0)      # Shadow boundary fade (rad)
 
@@ -36,6 +37,38 @@ def z_images(zs, H, mz):
         out.append((2 * m * H + zs, 2 * abs(m)))
         out.append((2 * m * H - zs, abs(2 * m - 1)))
     return out
+
+
+def _departure_vectors(group, source):
+    """Unfold the horizontal path along its first outgoing leg."""
+    vectors = np.zeros((len(group), 2))
+    for i, path in enumerate(group):
+        if isinstance(path, Leg):
+            legs = (path,)
+        elif isinstance(path[-1], Leg):
+            legs = path[len(path) // 2:]
+        else:
+            legs = path[2]
+        first = legs[0]
+        if first.length:
+            vectors[i] = (first.virt_b - source[:2]) * (sum(leg.length for leg in legs) / first.length)
+    return vectors
+
+
+def _source_gains(pattern, xy, rise, freqs):
+    """Pressure gain for each path image at its stationary departure direction."""
+    directions = np.column_stack((xy, rise))
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    gain = np.asarray(pattern(directions, freqs.copy()))
+    if gain.ndim == 1:
+        gain = gain[:, None]
+    n, nf = len(directions), len(freqs)
+    if gain.ndim > 2 or (gain.ndim and (gain.shape[0] not in (1, n) or gain.shape[1] not in (1, nf))):
+        raise ValueError("source_directivity must return a scalar or pressure gains of shape "
+                         "(N,), (N, 1), (1, F) or (N, F)")
+    if not np.issubdtype(gain.dtype, np.number) or not np.isfinite(gain).all():
+        raise ValueError("source_directivity must return finite pressure gains")
+    return np.ascontiguousarray(gain, dtype=complex)
 
 
 class Model:
@@ -96,6 +129,10 @@ class Model:
     btm_kernel : {"torch", "numba", "triton"}, optional
         Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
         on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
+    sound_speed : float, optional
+        Speed of sound in m/s, default 343.
+    shortest_fifth : bool, optional
+        Include the shortest path when it has five bends. Requires BTM.
 
     Raises
     ------
@@ -108,7 +145,8 @@ class Model:
     def __init__(self, geo, H, max_order=6, max_order_diff=3, max_len=16.0, mz=4, xi=None, btm=True,
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
-                 btm_kernel="torch"):
+                 btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False):
+        self.sound_speed = _sound_speed(sound_speed)
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
@@ -116,31 +154,35 @@ class Model:
         self.btm_ppw, self.btm_margin = btm_ppw, btm_margin
         self.order3, self.mod3, self.d3_far = bool(order3), mod3, d3_far
         self.order4, self.triples = bool(order4), bool(triples)
+        if shortest_fifth and not self.btm:
+            raise ValueError("shortest_fifth requires BTM")
+        self.shortest_fifth = shortest_fifth
+        self.components = _COMPONENTS + ("d5",) if shortest_fifth else _COMPONENTS
         if pairs not in ("face", "close"):
             raise ValueError("pairs (third_order_pairs) must be 'face' or 'close'")
         self.pairs = pairs
         self._to_c, self._mids = {}, {}       # Source and corner leg caches
-        if self.btm:
-            require_torch()
         if backend is None:
-            backend = "torch" if torch is not None else "numpy"
+            backend = "torch" if self.btm or require_torch(optional=True) is not None else "numpy"
         if backend not in ("torch", "numpy"):
             raise ValueError("backend must be 'torch' or 'numpy'")
         if backend == "torch":
-            require_torch()
-        elif self.btm:
-            raise ValueError("the numpy backend computes UTD diffraction only: pass double_diffraction='utd', or "
-                             "backend='torch' for the BTM terms")
-        self.backend = backend
-        if backend == "torch":
+            torch = require_torch()
             self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         else:
+            if self.btm:
+                raise ValueError("the numpy backend computes UTD only. Set double_diffraction='utd' "
+                                 "or backend='torch' for BTM")
             self.device = "cpu"
+        self.backend = backend
 
         if btm_kernel != "torch" and not self.btm:
             raise ValueError("btm_kernel requires double_diffraction='btm' or 'hybrid'")
         self.btm_kernel = btm_kernel
         self._accumulate = _btm_kernel(btm_kernel, self.device)
+        if backend == "torch" and device is not None and torch.device(device).type == "cuda":
+            if not torch.cuda.is_available():
+                raise ValueError("CUDA is unavailable. Use the CPU or install PyTorch with CUDA support.")
 
     def _mid_legs(self, ca, cb, Lp):
         """Return cached legs from ca to cb up to Lp (m), extending the search if needed."""
@@ -162,15 +204,17 @@ class Model:
         A, B = self.g.corners[ca], self.g.corners[cb]
         return bool(not lg.walls and A.faces & B.faces)
 
-    def _pairs(self, Lp):
+    def _pairs(self, Lp, active):
         """Return (ca, cb, leg) for pairs on a shared face and, in close mode, other direct links below d3_far."""
-        nC = len(self.g.corners)
-        out = [(ca, cb, lm) for ca in range(nC) for cb in range(nC)
-               if ca != cb and self.g.corners[ca].faces & self.g.corners[cb].faces
-               for lm in self._mid_legs(ca, cb, Lp) if not lm.walls]
+        faces = {}
+        for c in active:
+            for face in self.g.corners[c].faces:
+                faces.setdefault(face, []).append(c)
+        shared = {(a, b) for ends in faces.values() for a in ends for b in ends if a != b}
+        out = [(ca, cb, lm) for ca, cb in sorted(shared) for lm in self._mid_legs(ca, cb, Lp) if not lm.walls]
         if self.pairs == "close":
             have = {(ca, cb, id(lm)) for ca, cb, lm in out}
-            out += [(ca, cb, lm) for ca, links in enumerate(self._close_links(Lp)) for cb, lm in links
+            out += [(ca, cb, lm) for ca, links in enumerate(self._close_links(Lp, active)) for cb, lm in links
                     if (ca, cb, id(lm)) not in have]
         return out
 
@@ -178,12 +222,11 @@ class Model:
         """1/2 for a pair whose middle leg runs along the face both corners share, else 1."""
         return 0.5 if self._along(ca, cb, lm) else 1.0
 
-    def _paths3(self, to_c, from_c, Lp):
+    def _paths3(self, to_c, from_c, Lp, pairs):
         """Third-order paths: (1, (c0, ca, cb), (l0, l1, lm, l3)) = S -> c0 (far, UTD) -> ca -> cb (close pair, see
         _pairs) -> R, and (2, (ca, cb, c2), (l0, lm, l2, l3)) = S -> ca -> cb -> c2 (far) -> R."""
         nC = len(self.g.corners)
         short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
-        pairs = self._pairs(Lp)
         out = []
         for ca, cb, lm in pairs:
             for c0 in range(nC):
@@ -215,25 +258,27 @@ class Model:
     D4_ANCHOR = {"PP": 0, "PCC": 0, "CPC": 1, "CCP": 2}     # First BTM corner index
     D4_FAR = {"PCC": (2, 3), "CPC": (0, 3), "CCP": (0, 1)}  # UTD corner indices
 
-    def _paths4(self, to_c, from_c, Lp, L4, src2, rec2):
-        """Find fourth-order paths up to L4 (m) with close pairs P and far corners C.
-
-        Each entry holds the pattern (PP, PCC, CPC or CCP), four corner indices and five legs.
-        """
+    def _corner_bounds(self, src2, rec2):
+        """Lower bounds on distance to, from and between corners for one source and receiver."""
         g = self.g
-        nC = len(g.corners)
-        if not nC:
-            return []
         P = g._cpos
         skey = (float(src2[0]), float(src2[1]))
         if getattr(self, "_ds_key", None) != skey:
             self._ds_key, self._ds = skey, g.corner_distances(src2)
         DS, DR = self._ds, g.corner_distances(rec2)
         dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
+        return DS, DR, dist
+
+    def _paths4(self, to_c, from_c, Lp, L4, pairs, bounds):
+        """Find fourth-order paths up to L4 (m) with close pairs P and far corners C.
+
+        Each entry holds the pattern (PP, PCC, CPC or CCP), four corner indices and five legs.
+        """
+        nC = len(self.g.corners)
+        DS, DR, dist = bounds
         short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
         far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and lg.length >= self.d3_far]
         mid = lambda a, b: self._mid_legs(a, b, Lp)
-        pairs = self._pairs(Lp)
         has_to = np.array([bool(to_c[c]) for c in range(nC)])
         has_from = np.array([bool(from_c[c]) for c in range(nC)])
         out = []
@@ -300,40 +345,32 @@ class Model:
         pair_links = {"PP": (1, 3), "PCC": (1,), "CPC": (2,), "CCP": (3,)}
         return _once(out, lambda pat, legs: sum(legs[i].length for i in pair_links[pat]))
 
-    def _close_links(self, Lp):
+    def _close_links(self, Lp, active):
         """Per corner the (corner, leg) pairs it reaches by a free leg shorter than d3_far (and up to Lp)."""
-        key = (Lp if Lp < self.d3_far else math.inf, self.mod, self.d3_far)
+        key = (Lp if Lp < self.d3_far else math.inf, self.mod, self.d3_far, tuple(active))
         if getattr(self, "_close_key", None) != key:
-            P = self.g._cpos
-            nC = len(self.g.corners)
-            dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1]) if nC else np.zeros((0, 0))
-            close = [[] for _ in range(nC)]
-            for ca in range(nC):
-                for cb in np.flatnonzero(dist[ca] < self.d3_far):
+            P = self.g._cpos[active]
+            close = [[] for _ in self.g.corners]
+            for ca, (x, y) in zip(active, P):
+                dist = np.hypot(P[:, 0] - x, P[:, 1] - y)
+                for j in np.flatnonzero(dist < self.d3_far):
+                    cb = active[j]
                     if cb != ca:
-                        close[ca] += [(int(cb), lg) for lg in self._mid_legs(ca, int(cb), Lp)
+                        close[ca] += [(cb, lg) for lg in self._mid_legs(ca, cb, Lp)
                                       if not lg.walls and lg.length < self.d3_far]
             self._close_key, self._close = key, close
         return self._close
 
-    def _paths_triples(self, to_c, from_c, Lp, L4, src2, rec2):
+    def _paths_triples(self, to_c, from_c, Lp, L4, bounds, active):
         """Return third- and fourth-order paths through three corners linked by direct legs shorter than d3_far.
 
         Fourth-order paths add a far corner before (CT) or after (TC) the triple.
         """
-        g = self.g
-        nC = len(g.corners)
-        if not nC:
-            return [], []
-        P = g._cpos
-        skey = (float(src2[0]), float(src2[1]))
-        if getattr(self, "_ds_key", None) != skey:
-            self._ds_key, self._ds = skey, g.corner_distances(src2)
-        DS, DR = self._ds, g.corner_distances(rec2)
-        dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
+        nC = len(self.g.corners)
+        DS, DR, dist = bounds
         short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
         far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and lg.length >= self.d3_far]
-        close = self._close_links(Lp)
+        close = self._close_links(Lp, active)
         t3, t4 = [], []
         for ca in range(nC):
             for cb, l1 in close[ca]:
@@ -385,8 +422,27 @@ class Model:
         A, B = self.g.corners[ca], self.g.corners[cb]
         return bool(not lm.walls and A.faces & B.faces)
 
+    def _shortest_fifth(self, src, rec, limit):
+        length, chain = self.g.shortest_path(src, rec)
+        if chain is None or len(chain) != 5 or length > limit:
+            return []
+        points = [src, *(self.g.corners[i].pos for i in chain), rec]
+        legs = []
+        for a, b in zip(points, points[1:]):
+            direct = self.pf.legs(a, b, max_order=0, max_len=limit)
+            if not direct or not direct[0].length:
+                return []
+            legs.append(direct[0])
+        return [(5, tuple(chain), tuple(legs))]
+
+    def _active_corners(self, src, rec, limit):
+        """A path through a corner is at least the sum of its two straight distances."""
+        x, y = self.g._cpos.T
+        lower = np.hypot(x - src[0], y - src[1]) + np.hypot(x - rec[0], y - rec[1])
+        return np.flatnonzero(lower <= limit + 1e-9).tolist()
+
     def paths(self, src2, rec2, near=None, slack=0.1, lmax=None, max_len=None):
-        """Group plan paths by diffraction order (spec, d1 to d4) for two grid positions in metres.
+        """Group plan paths by diffraction order for two grid positions in metres.
 
         max_len bounds plan length. lmax bounds 3D length for fourth-order paths.
         Receivers within slack of near can share image trees.
@@ -396,25 +452,35 @@ class Model:
         Lp = pf.max_len if max_len is None else float(max_len)
         out = {"spec": [], "d1": [], "d2": []}
         out["spec"] = pf.legs(src2, rec2, near=near, slack=slack, max_len=Lp)
+        active = self._active_corners(src2, rec2, Lp)
         skey = (float(src2[0]), float(src2[1]), self.mod)
         if skey not in self._to_c or self._to_c[skey][0] < Lp:
-            self._to_c = {skey: (Lp, {ci: pf.legs(src2, cn.pos, self.mod, exclude_last=cn.faces, max_len=Lp)
-                                      for ci, cn in enumerate(g.corners)})}
-        Ls, to_c = self._to_c[skey]
-        if Ls > Lp:
-            to_c = {ci: [lg for lg in legs if lg.length <= Lp] for ci, legs in to_c.items()}
-        from_c = {}
-        for ci, cn in enumerate(g.corners):
+            self._to_c = {skey: (Lp, {})}
+        Ls, cache = self._to_c[skey]
+        to_c, from_c = [()] * len(g.corners), [()] * len(g.corners)
+        for ci in active:
+            cn = g.corners[ci]
+            if ci not in cache:
+                cache[ci] = pf.legs(src2, cn.pos, self.mod, exclude_last=cn.faces, max_len=Ls)
+            to_c[ci] = cache[ci] if Ls == Lp else [lg for lg in cache[ci] if lg.length <= Lp]
             from_c[ci] = pf.legs(cn.pos, rec2, self.mod, exclude_first=cn.faces, near=near, slack=slack, max_len=Lp)
             for l1 in to_c[ci]:
                 for l2 in from_c[ci]:
                     if l1.length + l2.length <= Lp:
                         out["d1"].append((ci, l1, l2))
-        for ca, A in enumerate(g.corners):
+        receivers = [ci for ci in active if from_c[ci]]
+        end_pos = g._cpos[receivers]
+        last = np.array([min(leg.length for leg in from_c[ci]) for ci in receivers])
+        for ca in active:
             if not to_c[ca]:
                 continue
-            for cb, B in enumerate(g.corners):
-                if not from_c[cb]:
+            # Bound the middle leg before searching for images between the two corners.
+            x, y = g._cpos[ca]
+            first = min(leg.length for leg in to_c[ca])
+            lower = first + np.hypot(end_pos[:, 0] - x, end_pos[:, 1] - y) + last
+            for index in np.flatnonzero(lower <= Lp + 1e-9):
+                cb = receivers[index]
+                if ca == cb and self.mod == 0:
                     continue
                 for lm in self._mid_legs(ca, cb, Lp):
                     if ca == cb and not lm.walls:
@@ -425,28 +491,41 @@ class Model:
                         for l3 in from_c[cb]:
                             if l1.length + lm.length + l3.length <= Lp:
                                 out["d2"].append((ca, cb, l1, lm, l3))
-        L4 = Lp if lmax is None else min(Lp, lmax)
-        if self.order3 and self.btm:
-            out["d3"] = self._paths3(to_c, from_c, Lp)
-        if self.order4 and self.btm:
-            out["d4"] = self._paths4(to_c, from_c, Lp, L4, src2, rec2)
-        if self.triples and self.order3 and self.btm:
-            t3, t4 = self._paths_triples(to_c, from_c, Lp, L4, src2, rec2)
-            out["d3"] += t3
+        if self.shortest_fifth:
+            out["d5"] = self._shortest_fifth(src2, rec2, Lp if lmax is None else min(Lp, lmax))
+        if not self.btm or not (self.order3 or self.order4):
+            return out
+        pairs = self._pairs(Lp, active) if len(active) >= 3 else []
+        if len(active) < 3 or (not pairs and not self.triples):
+            if self.order3:
+                out["d3"] = []
             if self.order4:
-                out["d4"] += t4
+                out["d4"] = []
+            return out
+
+        if self.order3:
+            out["d3"] = self._paths3(to_c, from_c, Lp, pairs)
+        if self.order4 or self.triples:
+            L4 = Lp if lmax is None else min(Lp, lmax)
+            bounds = self._corner_bounds(src2, rec2)
+            if self.order4:
+                out["d4"] = self._paths4(to_c, from_c, Lp, L4, pairs, bounds)
+            if self.triples and self.order3:
+                t3, t4 = self._paths_triples(to_c, from_c, Lp, L4, bounds, active)
+                out["d3"] += t3
+                if self.order4:
+                    out["d4"] += t4
         return out
 
     @staticmethod
     def first_length(src, rec, paths):
         """Shortest 3D length (m) of the paths, source at its own height (no floor or ceiling reflection)."""
-        dz = rec[2] - src[2]
-        Ls = [math.hypot(lg.length, dz) for lg in paths["spec"]]
-        Ls += [math.hypot(l1.length + l2.length, dz) for _, l1, l2 in paths["d1"]]
-        Ls += [math.hypot(l1.length + lm.length + l3.length, dz) for _, _, l1, lm, l3 in paths["d2"]]
-        for kind in ("d3", "d4"):
-            Ls += [math.hypot(sum(lg.length for lg in legs), dz) for _, _, legs in paths.get(kind, [])]
-        return min(Ls) if Ls else math.inf
+        lengths = [lg.length for lg in paths["spec"]]
+        lengths += [l1.length + l2.length for _, l1, l2 in paths["d1"]]
+        lengths += [l1.length + lm.length + l3.length for _, _, l1, lm, l3 in paths["d2"]]
+        for kind in ("d3", "d4", "d5"):
+            lengths += [sum(lg.length for lg in legs) for _, _, legs in paths.get(kind, [])]
+        return float(np.hypot(min(lengths), rec[2] - src[2])) if lengths else math.inf
 
     def _refl_np(self, c):
         """Plane-wave reflection coefficient (xi c - 1) / (xi c + 1) at incidence cosines c."""
@@ -484,7 +563,7 @@ class Model:
 
     def face_W(self, c, d):
         """Return the face weight in [0, 1] at FC_WEIGHT for incidence cosine c and distance d (m)."""
-        k = 2 * np.pi * FC_WEIGHT / C_SOUND
+        k = 2 * np.pi * FC_WEIGHT / self.sound_speed
         w = np.sqrt(1j * k * np.asarray(d, float) / 2) * (np.asarray(c, float) + 1.0 / self.xi)
         F = 1 + 1j * np.sqrt(np.pi) * w * wofz(w)
         return np.clip(np.abs(1 - F), 0.0, 1.0)
@@ -592,14 +671,85 @@ class Model:
                           fA0, fAn, fB0, fBn, fC0, fCn], 1)
         return items, sinb, P_
 
+    def _fifth_images(self, row, f, k, zi, zr, nzr, lmax, cache):
+        """Approximate one five-bend path, retaining a row per admissible height image."""
+        torch = require_torch()
+        _, ids, legs = row
+        corners = [self.g.corners[i] for i in ids]
+        incoming = [c.phi(*leg.virt_a) for c, leg in zip(corners, legs[:-1], strict=True)]
+        outgoing = [c.phi(*leg.virt_b) for c, leg in zip(corners, legs[1:], strict=True)]
+        h = [leg.length for leg in legs]
+        total = math.fsum(h)
+        length = np.hypot(total, zr - zi)
+        keep = length <= lmax
+        if not keep.any():
+            return None
+        length, zi = length[keep], zi[keep]
+        sb = total / length
+        weight = math.prod(leg.weight for leg in legs)
+        for j in range(1, 5):
+            weight *= self._pair_weight(ids[j - 1], ids[j], legs[j])
+        rise = np.abs(zr - zi)
+        refl = self._refl_np(rise / length) ** nzr[keep]
+
+        def tensor(values):
+            return torch.as_tensor(values, device=k.device, dtype=k.dtype)
+
+        def column(value):
+            return np.full(len(zi), value)
+
+        field = tensor(weight * refl / length)[:, None] * torch.exp(-1j * tensor(length)[:, None] * k)
+
+        def propagate(steps, indices, src, rec):
+            # Minimize the sum of the two within-pair distances. Average ties.
+            costs = (steps[2] + steps[4], steps[1] + steps[4], steps[1] + steps[3])
+            terms = []
+            for cost, layout in zip(costs, ((1, 2, 2), (2, 1, 2), (2, 2, 1)), strict=True):
+                if cost > min(costs) + 1e-9:
+                    continue
+                values = field
+                i = 0
+                for width in layout:
+                    a, b = math.fsum(steps[:i + 1]), steps[i + 1]
+                    ph, php, ci = column(rec[i]), column(src[i]), column(indices[i])
+                    if width == 1:
+                        left, right = a / sb, b / sb
+                        R0, Rn, dl = self.utd_faces(ph, php, sb, ci, left, right)
+                        L = left * right / (left + right) * sb ** 2
+                        D = utd_D(torch, k, ph, php, L, sb, tensor(R0), tensor(Rn), delta=tensor(dl))
+                        relative = D * tensor(np.sqrt((left + right) / (left * right)))[:, None]
+                    else:
+                        c = steps[i + 2]
+                        # In the unfolded room each pair depends only on the height difference.
+                        far = rise * ((a + b + c) / total)
+                        second = column(src[i + 1])
+                        angles = (php, self._btm_out(php, ph), second, self._btm_out(second, column(rec[i + 1])))
+                        faces = self.btm_faces(*angles, sb, ci, column(indices[i + 1]), a / sb, b / sb, c / sb)
+                        items = np.stack([column(a), column(b), column(c), column(0.), far, *angles,
+                                          column(1.), *faces], axis=1)
+                        G = btm2_each(items, f, self.btm_span, k.device, dtype=k.dtype, ppw=self.btm_ppw,
+                                      kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed)
+                        # Divide out the free field already present in the accumulated path.
+                        distance = tensor((a + b + c) / sb)[:, None]
+                        relative = G * distance * torch.exp(1j * distance * k)
+                    values = values * relative
+                    i += width
+                terms.append(values)
+            return sum(terms) / len(terms)
+
+        forward = propagate(h, ids, incoming, outgoing)
+        reverse = propagate(h[::-1], ids[::-1], outgoing[::-1], incoming[::-1])
+        return (forward + reverse) * 0.5, keep
+
     def _check_dtype(self, dtype):
         if self.backend != "torch" or dtype is None:
             return
+        torch = require_torch()
         if dtype is not torch.float32 and dtype is not torch.float64:
             raise ValueError("dtype must be torch.float32 or torch.float64")
 
     def transfer(self, f, src, rec, paths, lmax=np.inf, dtype=None, chunk_elems=1.5e6, collect=None,
-                 cache=None):
+                 cache=None, source_directivity=None):
         """Return complex transfer functions [F] by path kind for two 3D grid positions (m).
 
         lmax limits path length. The BTM integration extends to lmax + btm_margin.
@@ -610,9 +760,15 @@ class Model:
         ValueError
             If the torch backend receives a dtype other than torch.float32 or torch.float64.
         """
+        return self._transfer_channels(f, src, rec[2], (paths,), lmax, dtype, chunk_elems, collect, cache,
+                                       source_directivity)
+
+    def _transfer_channels(self, f, source, zr, channels, lmax, dtype, chunk_elems=1.5e6, collect=None, cache=None,
+                           source_directivity=None):
+        """Sum paths for receivers at one height, keeping each channel separate."""
         self._check_dtype(dtype)
         if self.backend == "torch":
-            xp = torch
+            xp = torch = require_torch()
             dev = torch.device(self.device)
             dt = dtype or (torch.float64 if dev.type == "cpu" else torch.float32)
             ct = torch.complex128 if dt == torch.float64 else torch.complex64
@@ -628,38 +784,56 @@ class Model:
             to_np = lambda v: np.asarray(v, complex)
         fa = np.asarray(f, float)
         nf = len(fa)
+        shape = (len(channels), nf) if len(channels) > 1 else nf
         if not nf or fa.max() < 1.0:
-            return {key: np.zeros(nf, complex) for key in ("spec", "d1", "d2", "d3", "d4")}
-        k = T(np.maximum(2 * np.pi * fa / C_SOUND, 1e-6))
+            return {key: np.zeros(shape, complex) for key in self.components}
+        k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
         rows = max(1, int(chunk_elems // max(nf, 1)))
-        zs, zr = src[2], rec[2]
-        Z = np.array(z_images(zs, self.H, self.mz), float)
+        Z = np.array(z_images(source[2], self.H, self.mz), float)
         zi, nzr = Z[:, 0], Z[:, 1]
         dzv = zr - zi
-        parts = {key: zeros(nf) for key in ("spec", "d1", "d2", "d3", "d4")}
+        if source_directivity is not None:
+            # Odd reflection counts reverse the vertical direction at the source.
+            rise = np.where(nzr % 2, -dzv, dzv)
+        parts = {key: zeros(shape) for key in self.components}
         g = self.g
         lc = lmax + self.btm_margin if np.isfinite(lmax) else None
 
         def zfac(frac):
             return self._refl_np(np.sqrt(np.clip(1 - frac ** 2, 0, None))) ** nzr[None, :]
 
-        def recorder(group, mask, keep=None):
-            if collect is None:
-                return None
+        def select(kind, labels=None):
+            groups = [p.get(kind, ()) for p in channels]
+            if labels is not None:
+                groups = [[p for p in group if p[0] in labels] for group in groups]
+            if len(groups) == 1:
+                return groups[0], None
+            return [p for group in groups for p in group], np.cumsum([len(group) for group in groups])
+
+        def reduction(group, ends, mask, keep=None):
+            if collect is None and ends is None and source_directivity is None:
+                return {}
             # Rows index (path, height image) in mask order.
-            ids = np.nonzero(mask)[0]
+            ids, images = np.nonzero(mask)
             if keep is not None:
-                ids = ids[keep]
+                ids, images = ids[keep], images[keep]
+            options = {} if ends is None else dict(channel_ends=np.searchsorted(ids, ends))
+            if source_directivity is not None:
+                xy = _departure_vectors(group, source)
 
             def add(sl, matrix):
-                for i, values in zip(ids[sl], to_np(matrix), strict=True):
-                    collect(group[i], values)
+                if source_directivity is not None:
+                    matrix *= TC(_source_gains(source_directivity, xy[ids[sl]], rise[images[sl]], fa))
+                if collect is not None:
+                    for i, values in zip(ids[sl], to_np(matrix), strict=True):
+                        collect(group[i], values)
 
-            return add
+            if collect is not None or source_directivity is not None:
+                options["record"] = add
+            return options
 
-        def phase_sum(amp, L, record, extra=None):
-            """sum over rows of amp e^{-jkL} (times extra(rows) [n, F] if given) -> [F]."""
-            out = zeros(nf)
+        def phase_sum(amp, L, extra=None, record=None, channel_ends=None):
+            out = zeros(shape)
             for s0 in range(0, len(amp), rows):
                 a = T(amp[s0:s0 + rows])
                 Lc = T(L[s0:s0 + rows])
@@ -668,7 +842,7 @@ class Model:
                     term = term * extra(slice(s0, s0 + rows))
                 if record is not None:
                     record(slice(s0, s0 + rows), term)
-                out += term.sum(0)
+                _sum_rows(out, slice(s0, s0 + rows), term, channel_ends)
             return out
 
         def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
@@ -676,7 +850,7 @@ class Model:
                          delta=T(dlp[sl]))
 
         Pz = np.broadcast_to
-        sp = paths["spec"]
+        sp, ends = select("spec")
         if sp:
             lp = np.array([lg.length for lg in sp])
             C, w, _ = self._legs_arrays([(lg,) for lg in sp])
@@ -684,8 +858,8 @@ class Model:
             frac = lp[:, None] / L
             m = L <= lmax
             amp = w[:, None] * self._refl_prod(C, frac) * zfac(frac) / L
-            parts["spec"] += phase_sum(amp[m], L[m], recorder(sp, m))
-        d1 = paths["d1"]
+            parts["spec"] += phase_sum(amp[m], L[m], **reduction(sp, ends, m))
+        d1, ends = select("d1")
         if d1:
             ds = np.array([l1.length for _, l1, _ in d1])
             dr = np.array([l2.length for _, _, l2 in d1])
@@ -703,9 +877,10 @@ class Model:
             sb, Lum = sinb0[m], Lu[m]
             cim = Pz(np.array([ci for ci, _, _ in d1])[:, None], m.shape)[m]
             R0, Rn, dl = self.utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
-            parts["d1"] += phase_sum(amp[m], (sv + spv)[m], recorder(d1, m),
-                                     lambda sl: utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl))
-        d2 = paths["d2"]
+            parts["d1"] += phase_sum(amp[m], (sv + spv)[m],
+                                     lambda sl: utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl),
+                                     **reduction(d1, ends, m))
+        d2, ends = select("d2")
         btm_rows = []
         if d2:
             kinds = np.array([self.pair_kind(ca, cb, lm) for ca, cb, _, lm, _ in d2])
@@ -739,7 +914,7 @@ class Model:
                 DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
                                  * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb))
                 half = np.where(Pz(along[:, None], m.shape)[mu], 0.5, 1.0)
-                parts["d2"] += phase_sum(half * r[mu] * spread, (s1 + s2 + s3)[mu], recorder(d2, mu), DD)
+                parts["d2"] += phase_sum(half * r[mu] * spread, (s1 + s2 + s3)[mu], DD, **reduction(d2, ends, mu))
             mb = m & (kd > 0)
             if mb.any():
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
@@ -759,11 +934,13 @@ class Model:
                 keep = btm_rows[:, 14] == flag
                 sub = btm_rows[keep, :14]
                 if len(sub):
-                    G = btm2_batch(sub, fa, self.btm_span, dev, dtype=dt, lcut=lc,
-                                   record=recorder(d2, mb, keep),
-                                   ppw=self.btm_ppw, kernel=self._accumulate, cache=cache)
-                    parts["d2"] += TC(G)
-        d3 = [p for p in paths.get("d3", []) if p[0] in (1, 2)] if (self.order3 and self.btm) else []
+                    options = dict(dtype=dt, lcut=lc, ppw=self.btm_ppw, kernel=self._accumulate,
+                                   cache=cache, sound_speed=self.sound_speed, **reduction(d2, ends, mb, keep))
+                    if ends is None:
+                        parts["d2"] += TC(btm2_batch(sub, fa, self.btm_span, dev, **options))
+                    else:
+                        parts["d2"] += btm2_weighted(sub, fa, self.btm_span, dev, None, **options)
+        d3, ends = select("d3", (1, 2)) if self.order3 and self.btm else ([], None)
         if d3 and np.any(np.hypot(np.array([sum(lg.length for lg in legs) for _, _, legs in d3])[:, None],
                                   dzv[None, :]) <= lmax):
             hs = np.array([[lg.length for lg in legs] for _, _, legs in d3])          # plan lengths [P, 4]
@@ -812,11 +989,13 @@ class Model:
                               *self.btm_faces(P3(tS), P3(tA), P3(tB), P3(tR), sb, P3(cpa).astype(int),
                                               P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
-            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc, record=recorder(d3, m),
-                                        ppw=self.btm_ppw, kernel=self._accumulate, cache=cache).to(ct)
-        d4 = paths.get("d4", []) if (self.order4 and self.btm) else []
+            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
+                                        ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
+                                        sound_speed=self.sound_speed, **reduction(d3, ends, m)).to(ct)
         for group in (("PP",), ("PCC", "CPC", "CCP")):
-            sel = [p for p in d4 if p[0] in group]
+            if not (self.order4 and self.btm):
+                break
+            sel, ends = select("d4", group)
             if not sel:
                 continue
             hs = np.array([[lg.length for lg in gs] for _, _, gs in sel])               # plan legs [P, 5]
@@ -868,7 +1047,8 @@ class Model:
                                 *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
                                                 P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
                 G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
-                               kernel=self._accumulate, cache=cache)
+                               kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed,
+                               channel_ends=None if ends is None else np.searchsorted(np.nonzero(m)[0], ends))
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
                 Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
                 fac = lambda sl: Hrel[sl]
@@ -893,10 +1073,10 @@ class Model:
                         out_ = t if out_ is None else out_ * t
                     return out_
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                                      record=recorder(sel, m), ppw=self.btm_ppw,
-                                                      kernel=self._accumulate, cache=cache).to(ct)
-        for kind, sel, anchor in (("d3", [p for p in paths.get("d3", []) if p[0] == 3], 0),
-                                  ("d4", [p for p in paths.get("d4", []) if p[0] in ("CT", "TC")], None)):
+                                                      ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
+                                                      sound_speed=self.sound_speed, **reduction(sel, ends, m)).to(ct)
+        for kind, labels, anchor in (("d3", (3,), 0), ("d4", ("CT", "TC"), None)):
+            sel, ends = select(kind, labels)
             if not (sel and self.triples and self.btm):
                 continue
             hs = np.array([[lg.length for lg in gs] for _, _, gs in sel])
@@ -926,8 +1106,25 @@ class Model:
                 def fac(sl, ph_=ph_, php_=php_, Lu=Lu, sb=sb, R0=R0, Rn=Rn, dl=dl, corr=corr):
                     return T(corr[sl])[:, None] * utd_t(ph_, php_, Lu, sb, sl, R0, Rn, dl)
             parts[kind] = parts[kind] + btm3_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                                      record=recorder(sel, m), ppw=self.btm_ppw,
-                                                      cache=cache).to(ct)
+                                                      ppw=self.btm_ppw, cache=cache,
+                                                      sound_speed=self.sound_speed, **reduction(sel, ends, m)).to(ct)
+        if self.shortest_fifth:
+            for i, paths in enumerate(channels):
+                for row in paths.get("d5", ()):
+                    result = self._fifth_images(row, fa, k, zi, zr, nzr, lmax, cache)
+                    if result is None:
+                        continue
+                    values, keep = result
+                    if collect is not None or source_directivity is not None:
+                        reduction([row], None, keep[None, :])["record"](slice(None), values)
+                    if len(channels) > 1:
+                        parts["d5"][i] += values.sum(0)
+                    else:
+                        parts["d5"] += values.sum(0)
+        if len(channels) > 1:
+            values = to_np(xp.stack(list(parts.values())))
+            values[..., fa < 1.0] = 0
+            return dict(zip(parts, values, strict=True))
         out = {}
         for key, v in parts.items():
             v = to_np(v)

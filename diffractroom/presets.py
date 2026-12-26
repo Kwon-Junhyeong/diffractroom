@@ -11,11 +11,12 @@ PARAMETERS = {
                           "PyTorch needed)",
     "btm_near": "hybrid: corner pairs with a middle leg shorter than this (m) use BTM",
     "third_order": "third-order diffraction through a close corner pair and a far corner",
-    "third_order_reflections": "wall reflections per leg of a third-order path",
+    "third_order_reflections": "additional limit on wall reflections per leg of third- and fourth-order paths",
     "third_order_far": "shortest leg (m) to the far corner of a third-order path (and between the units of a "
                        "fourth-order path)",
     "fourth_order": "fourth-order diffraction: chains of a close pair with a second close pair (two doors) or with "
                     "two far corners (reflections per leg and spacing as for third order)",
+    "shortest_fifth": "include the shortest path if it bends at five corners (two BTM pairs and one UTD corner)",
     "third_order_pairs": "close pairs of third and fourth order: 'face' (two corners sharing a face, a wall end or "
                          "door jamb) or 'close' (also two corners closer than third_order_far with a free leg between "
                          "them, e.g. the two jambs of a door)",
@@ -32,15 +33,15 @@ PRESETS = {
     "fast": dict(max_reflections=4, diffraction_reflections=3, floor_ceiling_order=2, double_diffraction="hybrid",
                  btm_near=3.0, third_order=True, third_order_reflections=1, third_order_far=1.5, fourth_order=True,
                  third_order_pairs="close", close_triples=False, btm_span=2.0, btm_ppw=8.5, btm_margin=3.0,
-                 max_length=16.0),
+                 max_length=16.0, shortest_fifth=False),
     "quick": dict(max_reflections=4, diffraction_reflections=3, floor_ceiling_order=2, double_diffraction="hybrid",
                   btm_near=3.0, third_order=True, third_order_reflections=1, third_order_far=3.0, fourth_order=False,
                   third_order_pairs="face", close_triples=False, btm_span=2.0, btm_ppw=8.5, btm_margin=3.0,
-                  max_length=16.0),
+                  max_length=16.0, shortest_fifth=False),
     "accurate": dict(max_reflections=6, diffraction_reflections=3, floor_ceiling_order=4, double_diffraction="btm",
                      btm_near=3.0, third_order=True, third_order_reflections=1, third_order_far=1.5,
                      fourth_order=True, third_order_pairs="close", close_triples=False, btm_span=4.0, btm_ppw=8.5,
-                     btm_margin=3.0, max_length=16.0),
+                     btm_margin=3.0, max_length=16.0, shortest_fifth=False),
 }
 
 
@@ -56,6 +57,10 @@ def resolve(preset="fast", **overrides):
         raise ValueError("double_diffraction must be 'btm', 'hybrid' or 'utd'")
     if p["third_order_pairs"] not in ("face", "close"):
         raise ValueError("third_order_pairs must be 'face' or 'close'")
+    if not isinstance(p["shortest_fifth"], bool):
+        raise ValueError("shortest_fifth must be a boolean")
+    if p["shortest_fifth"] and p["double_diffraction"] == "utd":
+        raise ValueError("shortest_fifth requires double_diffraction='btm' or 'hybrid'")
     for k in ("max_reflections", "diffraction_reflections", "floor_ceiling_order", "third_order_reflections"):
         if not (_number(k, p[k]) >= 0 and float(p[k]).is_integer()):
             raise ValueError("%s must be a whole number, 0 or more" % k)
@@ -83,4 +88,5 @@ def model_kwargs(p):
                 btm_near=math.inf if mode == "btm" else float(p["btm_near"]), btm_span=float(p["btm_span"]),
                 btm_ppw=float(p["btm_ppw"]), btm_margin=float(p["btm_margin"]), order3=bool(p["third_order"]),
                 mod3=int(p["third_order_reflections"]), d3_far=float(p["third_order_far"]),
-                order4=bool(p["fourth_order"]), triples=bool(p["close_triples"]), pairs=p["third_order_pairs"])
+                order4=bool(p["fourth_order"]), triples=bool(p["close_triples"]), pairs=p["third_order_pairs"],
+                shortest_fifth=p["shortest_fifth"])
