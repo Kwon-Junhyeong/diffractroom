@@ -19,7 +19,7 @@ def _beta(coeff, e):
 
 
 @triton.jit
-def _bin(coeffs, u, tap, vv, da, db, weight, t0, ir, N, M, bins, dz, dtb, cut,
+def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb, cut,
          REFINE: tl.constexpr, SPEED: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     q = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -35,7 +35,7 @@ def _bin(coeffs, u, tap, vv, da, db, weight, t0, ir, N, M, bins, dz, dtb, cut,
     gain = tl.load(ptr + 5)
     z1 = tl.load(u + i, mask, 0.)
     if REFINE:
-        ix = row * N * M + q
+        ix = tl.load(index + row) * N * M + q
         z2 = tl.load(vv + ix, mask, 0.)
         diff_a = tl.load(da + ix, mask, 0.)
         diff_b = tl.load(db + ix, mask, 0.)
@@ -73,12 +73,12 @@ def _bin(coeffs, u, tap, vv, da, db, weight, t0, ir, N, M, bins, dz, dtb, cut,
 def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     n, bins = ir.shape
     if grid is None:
-        v = da = db = w = u
+        v = da = db = w = index = u
         width = len(u)
     else:
-        v, da, db, w = (x.contiguous() for x in grid)
+        v, da, db, w, index = (x.contiguous() for x in grid)
         width = v.size(-1)
     with torch.cuda.device(u.device):
         launch = (n, triton.cdiv(len(u) * width, 256))
-        _bin[launch](p, u, tap, v, da, db, w, t0, ir, len(u), width, bins, dz, dtb, float(cut),
+        _bin[launch](p, u, tap, v, da, db, w, index, t0, ir, len(u), width, bins, dz, dtb, float(cut),
                      grid is not None, speed, 256, enable_fp_fusion=False)
