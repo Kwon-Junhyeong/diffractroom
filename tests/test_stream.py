@@ -1791,6 +1791,42 @@ def test_measured_playback_wall(align):
         np.testing.assert_allclose(player.step(16), 1., atol=1e-12)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_lanczos_weights_and_limits(dtype):
+    x = 1. + .04 * np.arange(12)
+    p = np.column_stack((x, np.ones((len(x), 2))))
+    grid = ResponseGrid(p.astype(dtype), np.eye(len(p)))
+    q = np.vstack((p, p[0] * .75 + p[1] * .25, p[5] * .625 + p[6] * .375))
+    out = grid.sample(q, method="lanczos")
+    np.testing.assert_array_equal(out[:len(p)], np.eye(len(p)))
+    np.testing.assert_allclose(out[-2, :2], [.75, .25], atol=5e-6)
+    d = (q[-1, 0] - x) / .04
+    weights = np.where(abs(d) < 4, np.sinc(d) * np.sinc(d / 4), 0.)
+    np.testing.assert_allclose(out[-1], weights / weights.sum(), atol=5e-6)
+    np.testing.assert_allclose(out.sum(axis=1), 1., atol=1e-14)
+    with pytest.raises(ValueError, match="max_distance"):
+        ResponseGrid(p, np.eye(len(p)), max_distance=.1).sample(q, method="lanczos")
+    with pytest.raises(ValueError, match="equally spaced"):
+        ResponseGrid(p[1:] ** 2, np.eye(len(p) - 1)).sample(q[-1], method="lanczos")
+
+
+def test_lanczos_oblique_wave():
+    x = np.arange(8) * .04
+    p = np.array(np.meshgrid(x, x, x)).reshape(3, -1).T
+    k = 2 * np.pi * 2400 / 343
+    direction = np.array([.6, 0., .8])
+
+    def wave(points):
+        phase = k * (points @ direction)
+        return np.column_stack((np.sin(phase), np.cos(phase)))
+
+    q = np.array([[.14, .14, .14], [.123, .137, .14]])
+    grid = ResponseGrid(p, wave(p))
+    out = grid.sample(q, method="lanczos")
+    np.testing.assert_allclose(out, wave(q), atol=.02)
+    assert np.linalg.norm(out - wave(q)) < np.linalg.norm(grid.sample(q) - wave(q))
+
+
 def test_scattered_rounded_edge():
     p = np.array([[1., 1.2, 1.], [1.2, 1.2, 1.], [1., 2.2, 1.]])
     grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.101)

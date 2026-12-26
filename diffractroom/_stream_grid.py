@@ -15,9 +15,10 @@ _MAX_ROUNDING = 1e-3  # Fraction of the local distance.
 _POINT_NEIGHBOURS = 8  # Corners of a trilinear cell.
 
 
-def _check_method(method):
-    if not isinstance(method, str) or method not in ("linear", "cubic", "quintic"):
-        raise ValueError("method must be 'linear', 'cubic' or 'quintic'")
+def _check_method(method, *, measured=False):
+    choices = ("linear", "cubic", "quintic", "lanczos") if measured else ("linear", "cubic", "quintic")
+    if not isinstance(method, str) or method not in choices:
+        raise ValueError("method must be one of " + ", ".join(choices))
 
 
 def _finite_rows(h):
@@ -245,9 +246,10 @@ class ResponseGrid:
         ----------
         positions : array_like of shape (3,) or (M, 3)
             Microphone positions inside the grid, in metres.
-        method : {"linear", "cubic", "quintic"}, optional
-            Use the same interpolation rules as Auralizer.preload_grid.
-            Higher orders require equally spaced neighbours on a grid.
+        method : {"linear", "cubic", "quintic", "lanczos"}, optional
+            On a regular grid, Lanczos interpolation uses up to eight positions
+            per axis and reduces to linear interpolation at the ends.
+            Scattered measurements support only linear interpolation.
         room : Room, optional
             Require a clear path between each requested position and every
             contributing microphone.
@@ -276,7 +278,7 @@ class ResponseGrid:
             Fixed source position in the same coordinate frame, in metres.
         fs : float
             Sampling rate in Hz.
-        method : {"linear", "cubic", "quintic"}, optional
+        method : {"linear", "cubic", "quintic", "lanczos"}, optional
             Spatial interpolation rule, as in sample.
         sound_speed : float, optional
             Propagation speed in metres per second. Defaults to the room's
@@ -317,7 +319,7 @@ class ResponseGrid:
         return self._sample(positions, method, (travel, fs * time_offset, radius), room)
 
     def _sample(self, positions, method, alignment=None, room=None):
-        _check_method(method)
+        _check_method(method, measured=True)
         if self._scattered is not None and method != "linear":
             raise ValueError("scattered positions support only linear interpolation")
         p = _measurement(positions, "positions")
@@ -378,8 +380,13 @@ class ResponseGrid:
         for axis, coords, query in zip(self._axes, self._coords, points.T):
             if axis is not coords:
                 query[:] = np.interp(query, axis, coords)
-        (i, u), (j, v), (k, w) = [_grid_weights(axis, query, method != "linear", quintic=method == "quintic")
-                                  for axis, query in zip(self._coords, points.T)]
+
+        def weights(axis, query):
+            if method == "lanczos":
+                return _lanczos_weights(axis, query)
+            return _grid_weights(axis, query, method != "linear", quintic=method == "quintic")
+
+        (i, u), (j, v), (k, w) = [weights(axis, query) for axis, query in zip(self._coords, points.T)]
         count = i.shape[1] * j.shape[1] * k.shape[1]
         batch = max(1, 4096 // count)
         for start in range(0, len(points), batch):
@@ -751,6 +758,36 @@ def _copy_overlap(old, h, iz, iy, ix, progress):
         if progress is not None:
             progress.mark(*dest)
     return populated
+
+
+def _lanczos_weights(axis, query):
+    """Normalized Lanczos interpolation with up to four points on either side."""
+    if len(axis) < 4:
+        return _grid_weights(axis, query, False)
+    hi = axis.searchsorted(query)
+    exact = axis[hi] == query
+    if exact.all():
+        return hi[:, None], np.ones((len(hi), 1))
+    step = (axis[-1] - axis[0]) / (len(axis) - 1)
+    if np.any(np.abs(np.diff(axis) - step) > 1e-9 * step):
+        raise ValueError("lanczos requires equally spaced measurements along each interpolated axis")
+    lo = np.maximum(hi - 1, 0)
+    radius = np.minimum(4, np.minimum(lo + 1, len(axis) - lo - 1))
+    width = radius.max()
+    offset = np.arange(1 - width, width + 1)
+    ids = np.clip(lo[:, None] + offset, 0, len(axis) - 1)
+    t = (query - axis[lo]) / (axis[lo + 1] - axis[lo])
+    d = t[:, None] - offset
+    u = d / radius[:, None]
+    w = np.where(np.abs(u) < 1., np.sinc(d) * np.sinc(u), 0.)
+    # Use the two bracketing measurements at the ends. Preserve measured samples exactly.
+    edge = radius == 1
+    w[edge, width - 1] = 1. - t[edge]
+    w[edge, width] = t[edge]
+    w[exact] = 0.
+    w[exact, width - 1] = 1.
+    ids[exact, width - 1] = hi[exact]
+    return ids, w / w.sum(axis=1, keepdims=True)
 
 
 def _grid_weights(axis, coords, cubic, previous=None, *, quintic=False):

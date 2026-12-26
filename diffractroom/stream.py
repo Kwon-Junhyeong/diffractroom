@@ -401,7 +401,7 @@ class Auralizer:
             Recorded impulse responses at fs, each of length round(duration * fs).
         loop : bool, optional
             Repeat the signal or play once followed by silence.
-        method : {"linear", "cubic", "quintic"}, optional
+        method : {"linear", "cubic", "quintic", "lanczos"}, optional
             Interpolation method for the microphone positions.
         align : bool, optional
             Align the initial arrivals before mixing. Requires a common time reference.
