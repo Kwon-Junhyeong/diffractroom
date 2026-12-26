@@ -14,26 +14,63 @@ N_W = 2 * PHI / math.pi
 TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "utd_imp_table.npz")
 ETAS = np.concatenate([np.linspace(0, 0.1, 11)[1:], np.linspace(0.12, 0.3, 10), np.linspace(0.35, 0.95, 13)])
 
+_ANGLES = np.linspace(0, math.pi / 2, 2001)[:-1]
+_COS = np.cos(_ANGLES)
+_WEIGHT = 4 * _COS * np.sin(2 * _ANGLES)
+_trapz = getattr(np, "trapezoid", None) or np.trapz
+
+
+def _material_values(name, values):
+    x = np.asarray(values)
+    if x.dtype.kind not in "iuf":
+        raise ValueError(f"{name} must contain real numbers")
+    with np.errstate(over="ignore", under="ignore"):
+        x = x.astype(float, copy=False)
+    if not np.all(np.isfinite(x)):
+        raise ValueError(f"{name} must be finite")
+    return x
+
+
+def _absorption(xi):
+    """Integrate over the last axis for a scalar or a block of impedances."""
+    # Scale 4 xi cos(theta) / (1 + xi cos(theta))^2 before integration to retain both low-loss limits.
+    with np.errstate(under="ignore"):
+        lo = np.minimum(xi, 1.)
+        hi = np.maximum(xi, 1.)
+        den = 1. / hi[..., None] + lo[..., None] * _COS
+        return _trapz(_WEIGHT / den ** 2, _ANGLES) * lo / hi
+
 
 def random_incidence_absorption(xi):
     """Random-incidence (Paris) absorption coefficient of a locally reacting surface.
 
     Parameters
     ----------
-    xi : float
-        Real specific impedance Z / (rho c).
+    xi : float or array_like
+        Finite positive real specific impedance Z / (rho c).
 
     Returns
     -------
-    float
+    float or ndarray
         The absorption coefficient, the integral of 1 - R(theta)^2 weighted by sin(2 theta) over the angle of
-        incidence.
+        incidence. Arrays retain the shape of xi.
+
+    Raises
+    ------
+    ValueError
+        If an impedance is nonpositive, nonfinite or not real.
     """
-    th = np.linspace(0, math.pi / 2, 2001)[:-1]
-    c = np.cos(th)
-    R = (xi * c - 1) / (xi * c + 1)
-    trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-    return float(trapz((1 - R ** 2) * np.sin(2 * th), th))
+    x = _material_values("xi", xi)
+    if np.any(x <= 0):
+        raise ValueError("xi must be positive")
+    if not x.ndim:
+        return float(_absorption(x))
+    flat = x.ravel()
+    out = np.empty(flat.size)
+    # Limit each temporary array of angular samples to about 1 MiB.
+    for start in range(0, flat.size, 64):
+        out[start:start + 64] = _absorption(flat[start:start + 64])
+    return out.reshape(x.shape)
 
 
 def xi_from_absorption(alpha):
@@ -41,26 +78,30 @@ def xi_from_absorption(alpha):
 
     Parameters
     ----------
-    alpha : float
-        Random-incidence absorption coefficient, below 0.95 and above about 1e-5 (xi up to 1e6).
+    alpha : float or array_like
+        Random-incidence absorption coefficient, from random_incidence_absorption(1e6) up to but excluding 0.95.
 
     Returns
     -------
-    float
+    float or ndarray
         xi, the root above 1.567, where the absorption falls with xi (the largest absorption of a real impedance is
-        about 0.951).
+        about 0.951). Arrays retain the shape of alpha.
 
     Raises
     ------
     ValueError
-        If alpha is outside (0, 0.95) or so small that xi would exceed 1e6.
+        If a coefficient is not real, is outside (0, 0.95) or is so small that xi would exceed 1e6.
     """
     from scipy.optimize import brentq
-    if not 0 < alpha < 0.95:
+    a = _material_values("alpha", alpha)
+    if np.any((a <= 0) | (a >= 0.95)):
         raise ValueError("alpha must lie in (0, 0.95)")
-    if alpha < random_incidence_absorption(1e6):
-        raise ValueError("alpha %g is so small that xi would exceed 1e6" % alpha)
-    return float(brentq(lambda x: random_incidence_absorption(x) - alpha, 1.5672, 1e6, xtol=1e-10))
+    if np.any(a < _absorption(1e6)):
+        raise ValueError("alpha is so small that xi would exceed 1e6")
+    out = np.empty(a.shape)
+    for i, value in enumerate(a.flat):
+        out.flat[i] = brentq(lambda x: _absorption(x) - value, 1.5672, 1e6, xtol=1e-10)
+    return out if a.ndim else out.item()
 
 
 def _lnpsi_strip(z):
@@ -200,16 +241,17 @@ def tpm_T(phi, phip, eta0, etan):
 def _table():
     global _TAB
     if _TAB is None:
-        z = np.load(TABLE)
-        etas, ph, pp = z["etas"], z["phi"], z["phip"]
+        with np.load(TABLE) as z:
+            etas, ph, pp = z["etas"], z["phi"], z["phip"]
+            g1 = z["dp1"].astype(np.float64)
+            correction = z["delta"].astype(np.float64)
         # Remove the pole at the face 0 reflection boundary for combinations 0 and 1.
-        g1 = z["dp1"].astype(np.float64)
         bp = ph[:, None] + pp[None, :]
         crb = _cot(math.pi - bp) * _rb_window(bp)
         for ie, e in enumerate(etas):
             R0 = (np.abs(np.sin(pp)) - e) / (np.abs(np.sin(pp)) + e)
             g1[:2, ie] -= (R0[None, :] - 1) * crb
-        _TAB = ({"delta": z["delta"].astype(np.float64), "g1": g1}, etas, ph, pp)
+        _TAB = ({"delta": correction, "g1": g1}, etas, ph, pp)
     return _TAB
 
 
