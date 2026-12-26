@@ -25,12 +25,14 @@ def main():
         src = room.random_source(rng)
         for c in room.random_points(src, 2, rng):
             centre = tuple(c)
-            fa = room.first_arrival(src, centre)
+            fa = room.first_arrival(src, centre, check_model=False)
             if fa is None:
                 continue
+            lmax = fa["length"] + EXTRA
+            fa = room.first_arrival(src, centre, lmax=lmax)
             mics = MicArray.circle(centre, RADIUS, 4)
             h = room.rirs(src, mics.positions, fs=FS, duration=DURATION, fmax=FMAX, tail=True, seed=rng,
-                          lmax=fa["length"] + EXTRA)[0]                       # [M, n]
+                          lmax=lmax)[0]                                      # [M, n]
             dry = rng.standard_normal(int(SIGNAL_S * FS))
             x = np.stack([fftconvolve(dry, hm)[:len(dry)] for hm in h])
             x += rng.standard_normal(x.shape) * np.sqrt(np.mean(x ** 2) / 10 ** (SNR_DB / 10))

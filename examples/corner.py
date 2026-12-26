@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-from diffractroom import C_SOUND, MicArray, Model, Room
+from diffractroom import MicArray, Model, Room
 from scenes import MIC_Z, SRC_Z, corner_grid
 
 FS, DURATION, FMAX = 16000, 0.05, 4000.0
@@ -15,7 +15,7 @@ def first_arrivals(room, src, mic):
     p = room.paths(src, mic)
     dz = mic[2] - src[2]
     spec = min((math.hypot(lg.length, dz) for lg in p["spec"]), default=math.inf)
-    return Model.first_length(src, mic, p) / C_SOUND * 1e3, spec / C_SOUND * 1e3
+    return Model.first_length(src, mic, p) / room.sound_speed * 1e3, spec / room.sound_speed * 1e3
 
 
 def main():
