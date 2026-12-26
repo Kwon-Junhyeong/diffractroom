@@ -296,6 +296,10 @@ class Room:
         max_reflections as the limit. The reflected terms at the edge count as one
         additional reflection. Higher diffraction orders still use diffraction_reflections
         per leg. The default uses the per-leg limit for all diffraction orders.
+    reflected_triples : bool, optional
+        Include third-order diffraction at two ends of a wall face when a reflection
+        returns to one of the edges. Both links must be shorter than third_order_far.
+        Requires third-order BTM and at least one permitted reflection per leg.
     origin : (float, float), optional
         World (x, y) of the grid corner (0, 0), m.
     yaw : float, optional
@@ -347,7 +351,7 @@ class Room:
 
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
                  backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
-                 wall_reflection="plane", match_reflection_order=False, **params):
+                 wall_reflection="plane", match_reflection_order=False, reflected_triples=False, **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -378,7 +382,8 @@ class Room:
                           "Check narrow passages before reducing the grid resolution.", stacklevel=2)
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
                            btm_kernel=btm_kernel, sound_speed=sound_speed, wall_reflection=wall_reflection,
-                           match_reflection_order=match_reflection_order, **_presets.model_kwargs(self.params))
+                           match_reflection_order=match_reflection_order, reflected_triples=reflected_triples,
+                           **_presets.model_kwargs(self.params))
         self._lock = threading.RLock()
 
     def __getstate__(self):

@@ -119,6 +119,8 @@ class Model:
     triples : bool, optional
         Chains through three close corners (both links free and shorter than d3_far) by third-order BTM, alone and,
         with order4, with a far corner (`_paths_triples`); needs btm and order3.
+    reflected_triples : bool, optional
+        Include a single reflection back to one edge before or after diffraction at its neighbour.
     pairs : {"face", "close"}, optional
         Close pairs of third and fourth order: two corners sharing a face, or also two corners joined by a free leg
         shorter than d3_far, e.g. the two jambs of a door (`_pairs`).
@@ -148,7 +150,7 @@ class Model:
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
                  btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane",
-                 match_reflection_order=False):
+                 match_reflection_order=False, reflected_triples=False):
         if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
             raise ValueError("wall_reflection must be 'plane' or 'spherical'")
         self.wall_reflection = wall_reflection
@@ -163,6 +165,11 @@ class Model:
         self.btm_ppw, self.btm_margin = btm_ppw, btm_margin
         self.order3, self.mod3, self.d3_far = bool(order3), mod3, d3_far
         self.order4, self.triples = bool(order4), bool(triples)
+        if not isinstance(reflected_triples, (bool, np.bool_)):
+            raise ValueError("reflected_triples must be a boolean")
+        if reflected_triples and not (self.btm and self.order3 and self.mod and self.mod3):
+            raise ValueError("reflected_triples requires third-order BTM and at least one reflection per leg")
+        self.reflected_triples = bool(reflected_triples)
         if shortest_fifth and not self.btm:
             raise ValueError("shortest_fifth requires BTM")
         self.shortest_fifth = shortest_fifth
@@ -417,6 +424,31 @@ class Model:
                                        if h + l4.length <= L4]
         return t3, t4
 
+    def _reflected_triples(self, to_c, from_c, pairs, limit):
+        """A wall reflection connects two visits to one end of a shared face."""
+        out = []
+        for a, b, middle in pairs:
+            if not self._along(a, b, middle) or middle.length >= self.d3_far:
+                continue
+            if not to_c[a] or not from_c[b]:
+                continue
+            for corner in (a, b):
+                for loop in self._mid_legs(corner, corner, limit):
+                    if len(loop.walls) != 1 or loop.length >= self.d3_far:
+                        continue
+                    if corner == a:
+                        chain, links = (a, a, b), (loop, middle)
+                    else:
+                        chain, links = (a, b, b), (middle, loop)
+                    for start in to_c[a]:
+                        length = start.length + middle.length + loop.length
+                        if length > limit or len(start.walls) > self.mod3:
+                            continue
+                        for end in from_c[b]:
+                            if length + end.length <= limit and len(end.walls) <= self.mod3:
+                                out.append((3, chain, (start, *links, end)))
+        return out
+
     def pair_kind(self, ca, cb, lm):
         """0: UTD; 1: BTM (middle leg, unfolded, shorter than btm_near: close corners, or a corner and the image of
         a close corner in a wall between them); 2: BTM with the middle leg along the shared face (factor 1/2)."""
@@ -510,16 +542,17 @@ class Model:
             out["d5"] = self._shortest_fifth(src2, rec2, Lp if lmax is None else min(Lp, lmax))
         if not self.btm or not (self.order3 or self.order4):
             return out
-        pairs = self._pairs(Lp, active) if len(active) >= 3 else []
+        pairs = self._pairs(Lp, active) if len(active) >= 3 or self.reflected_triples else []
+        returns = self._reflected_triples(to_c, from_c, pairs, Lp) if self.reflected_triples else []
         if len(active) < 3 or (not pairs and not self.triples):
             if self.order3:
-                out["d3"] = []
+                out["d3"] = returns
             if self.order4:
                 out["d4"] = []
             return out
 
         if self.order3:
-            out["d3"] = self._paths3(to_c, from_c, Lp, pairs)
+            out["d3"] = self._paths3(to_c, from_c, Lp, pairs) + returns
         if self.order4 or self.triples:
             L4 = Lp if lmax is None else min(Lp, lmax)
             bounds = self._corner_bounds(src2, rec2)
@@ -1160,7 +1193,7 @@ class Model:
                                                       sound_speed=self.sound_speed, **reduction(sel, ends, m)).to(ct)
         for kind, labels, anchor in (("d3", (3,), 0), ("d4", ("CT", "TC"), None)):
             sel, ends = select(kind, labels)
-            if not (sel and self.triples and self.btm):
+            if not (sel and (self.triples or self.reflected_triples) and self.btm):
                 continue
             hs = np.array([[lg.length for lg in gs] for _, _, gs in sel])
             Ht = hs.sum(1)[:, None]

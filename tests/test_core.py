@@ -957,6 +957,42 @@ def slit_room():
     return occ
 
 
+def test_reflected_triples_at_a_wall_step():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    src = [.425, .68, 1.25]
+    mics = np.array([[1.175, .84 + dy, 1.25] for dy in [-1e-6, 0., 1e-6]])
+    f = np.arange(500., 1501., 250.)
+    options = dict(cell=.02, btm_span=.65, btm_ppw=6, device="cpu", max_length=1.31)
+    ref = Room(occ, **options)
+    room = Room(occ, reflected_triples=True, **options)
+    a, b = (r.transfer(src, mics, f, components=True, channel_batch=3) for r in (ref, room))
+    for name in ("spec", "d1", "d2", "d4"):
+        np.testing.assert_array_equal(a[name], b[name])
+    before, after = sum(a.values()), sum(b.values())
+    assert np.linalg.norm(after[2] - after[0]) < .15 * np.linalg.norm(before[2] - before[0])
+    paths = room.paths(src, mics[0])["d3"]
+    assert sorted(row[1] for row in paths) == [(0, 0, 1), (0, 0, 1), (1, 0, 0)]
+    for _, corners, legs in paths:
+        i = 1 if corners[0] == corners[1] else 2
+        assert len(legs[i].walls) == 1 and not legs[3 - i].walls
+    reverse = room.transfer(mics[0], src, f, components=True)
+    np.testing.assert_allclose(reverse["d3"][0], b["d3"][0], atol=1e-12)
+    rows = room.path_transfers(src, [mics[0]], f)
+    parts = sum(row["transfer"] for row in rows if row["kind"] == "d3")
+    np.testing.assert_allclose(parts, b["d3"][:1], atol=1e-12)
+    assert not Room(occ, reflected_triples=True, third_order_far=.08, **options).paths(src, mics[0])["d3"]
+
+
+def test_reflected_triples_require_reflections_and_btm():
+    for kw in (dict(double_diffraction="utd"), dict(third_order=False), dict(third_order_reflections=0),
+               dict(diffraction_reflections=0)):
+        with pytest.raises(ValueError, match="reflected_triples"):
+            Room(l_room(), reflected_triples=True, **kw)
+
+
 def test_close_triples_slit():
     pytest.importorskip("torch")
     src, rec = (5.0, 4.2, 1.4), (8.0, 1.6, 0.2)
