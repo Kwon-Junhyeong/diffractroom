@@ -297,10 +297,9 @@ class Room:
         and paths with one diffracting edge. The default is "plane". Floor and ceiling images
         and higher diffraction orders retain their usual coefficients.
     match_reflection_order : bool, optional
-        For single-edge diffraction, count reflections on both legs together and use
-        max_reflections as the limit. The reflected terms at the edge count as one
-        additional reflection. Higher diffraction orders still use diffraction_reflections
-        per leg. The default uses the per-leg limit for all diffraction orders.
+        For one or two edges, use max_reflections for the whole path. Each
+        reflected term at an edge counts as one additional reflection. Higher
+        orders retain the per-leg limit. By default all orders use per-leg limits.
     reflected_triples : bool, optional
         Include third-order diffraction at two ends of a wall face when a reflection
         returns to one of the edges. Both links must be shorter than third_order_far.

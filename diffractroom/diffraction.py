@@ -143,15 +143,18 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
     return xp.where(near[:, None], _cast(xp, nearv, far), far)
 
 
-def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
+def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False):
     """Return the Kouyoumjian-Pathak wedge coefficient [P, F] for wavenumbers k [F].
 
     phi and phip are receiver and source angles from face 0 (rad). L and sinb0 have shape [P].
     R0 and Rn are reflection factors [P] or [P, F]. delta is the impedance correction [P].
+    With split=True, return the direct and reflected terms separately.
     """
     phi, phip, L, sinb0 = (np.asarray(v, float) for v in (phi, phip, L, sinb0))
     terms = 0
     for idx, beta in enumerate((phi - phip, phi + phip)):
+        if split and idx == 1:
+            direct, terms = terms, 0
         for sgn in (+1, -1):
             c = _cot_F(xp, k, L, L / sinb0, beta, n, sgn)
             if idx == 0:
@@ -159,10 +162,17 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None):
             else:
                 Rf = Rn if sgn > 0 else R0
                 terms = terms + (Rf if Rf.ndim == 2 else Rf[:, None]) * c
-    if delta is not None:
-        terms = terms + (delta if delta.ndim == 2 else delta[:, None])
     sb = xp.as_tensor(sinb0, dtype=k.dtype, device=k.device) if _is_torch(xp) else sinb0
-    return -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sb[:, None]) * terms
+    scale = -_E_M4 / (2 * n * xp.sqrt(2 * math.pi * k)[None, :] * sb[:, None])
+    if delta is not None:
+        correction = delta if delta.ndim == 2 else delta[:, None]
+        if split:
+            direct = direct + correction
+        else:
+            terms = terms + correction
+    if split:
+        return scale * direct, scale * terms
+    return scale * terms
 
 
 BTM_RATIO = 1.15                          # Refinement step ratio
@@ -329,10 +339,11 @@ def _sum_rows(total, sl, values, ends):
 
 
 def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
-                  record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND):
+                  record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None):
     """Sum second-order BTM responses with frequency weights into a complex tensor [F].
 
     Each item has the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
+    face_order limits the number of reflected edge terms per item.
     channel_ends gives cumulative row counts for separate sums and refinement depths.
     record(slice, values) receives each weighted block before summation.
     """
@@ -341,7 +352,8 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     shape = len(f) if channel_ends is None else (len(channel_ends), len(f))
     total = torch.zeros(shape, dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends, sound_speed):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends,
+                             sound_speed, face_order):
         values = G if factor is None else factor(sl) * G
         if record is not None:
             record(sl, values)
@@ -363,7 +375,7 @@ def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None
 
 
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
-                sound_speed=C_SOUND):
+                sound_speed=C_SOUND, face_order=None):
     """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
     torch = require_torch()
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
@@ -383,6 +395,11 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     nloc = int(np.max(t1 - t0, where=active, initial=0.0) / dtb) + 3
     nA, cA, wA = _beta_terms(it[:, 5], it[:, 6], it[:, 0], it[:, 1], it[:, 10], it[:, 11])
     nB, cB, wB = _beta_terms(it[:, 7], it[:, 8], it[:, 1], it[:, 2], it[:, 12], it[:, 13])
+    if face_order is not None:
+        # The first and last beta terms contain the sum of the two angles.
+        no_reflection = np.flatnonzero(face_order == 0)
+        for num in (nA, nB):
+            num[np.ix_(no_reflection, [0, 3])] = 0.
     wA = wA * (it[:, 0] + it[:, 1]) / it[:, 0]                   # for fixed z1, along z2
     # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
     wA[~active] = wB[~active] = np.inf
@@ -421,11 +438,24 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             rows = it[g]
             ir = None
             if cache is not None:
-                key = (rows.tobytes(), 2, depth, dz, dtb, span, lc, nloc, dt, device, kernel, sound_speed)
+                order = None if face_order is None else face_order[g].tobytes()
+                key = (rows.tobytes(), 2, depth, dz, dtb, span, lc, nloc, dt, device, kernel, sound_speed, order)
                 ir = cache.get(key)
             if ir is None:
                 ir = block(rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
                            depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed)
+                if face_order is not None and ir is not None:
+                    # With one reflection left, exclude only the product of two reflected terms.
+                    one = np.flatnonzero(face_order[g] == 1)
+                    if len(one):
+                        ids = g[one]
+                        left, right = nA[ids], nB[ids]
+                        left[:, 1:3] = right[:, 1:3] = 0.
+                        both = block(it[ids], (left, cA[ids], right, cB[ids]), (aA[ids], aB[ids]),
+                                     (onA[ids], onB[ids]), depth, u, tap, dz, dtb, span, lc, nloc,
+                                     t0t[ids], sound_speed)
+                        if both is not None:
+                            ir[torch.as_tensor(one, device=device)] -= both
                 if cache is not None and ir is not None:
                     cache.put(key, ir)
             if ir is not None:

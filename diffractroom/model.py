@@ -201,15 +201,16 @@ class Model:
             if not torch.cuda.is_available():
                 raise ValueError("CUDA is unavailable. Use the CPU or install PyTorch with CUDA support.")
 
-    def _mid_legs(self, ca, cb, Lp):
+    def _mid_legs(self, ca, cb, Lp, order=None):
         """Return cached legs from ca to cb up to Lp (m), extending the search if needed."""
-        key = (ca, cb, self.mod)
+        order = self.mod if order is None else order
+        key = (ca, cb, order)
         got = self._mids.get(key)
         if got is None or got[0] < Lp:
             A, B = self.g.corners[ca], self.g.corners[cb]
             if got is not None:
                 self._close_key = None
-            got = self._mids[key] = (Lp, self.pf.legs(A.pos, B.pos, self.mod, exclude_first=A.faces,
+            got = self._mids[key] = (Lp, self.pf.legs(A.pos, B.pos, order, exclude_first=A.faces,
                                                        exclude_last=B.faces, max_len=Lp))
         return got[1] if got[0] == Lp else [lg for lg in got[1] if lg.length <= Lp]
 
@@ -513,9 +514,7 @@ class Model:
                         continue
                     if l1.length + l2.length <= Lp:
                         out["d1"].append((ci, l1, l2))
-            if order > self.mod:
-                to_c[ci] = [leg for leg in to_c[ci] if len(leg.walls) <= self.mod]
-                from_c[ci] = [leg for leg in from_c[ci] if len(leg.walls) <= self.mod]
+        pair_order = pf.max_order if self.match_reflection_order else self.mod
         receivers = [ci for ci in active if from_c[ci]]
         end_pos = g._cpos[receivers]
         last = np.array([min(leg.length for leg in from_c[ci]) for ci in receivers])
@@ -528,17 +527,27 @@ class Model:
             lower = first + np.hypot(end_pos[:, 0] - x, end_pos[:, 1] - y) + last
             for index in np.flatnonzero(lower <= Lp + 1e-9):
                 cb = receivers[index]
-                if ca == cb and self.mod == 0:
+                if ca == cb and pair_order == 0:
                     continue
-                for lm in self._mid_legs(ca, cb, Lp):
+                for lm in self._mid_legs(ca, cb, Lp, pair_order):
                     if ca == cb and not lm.walls:
                         continue
                     for l1 in to_c[ca]:
                         if l1.length + lm.length > Lp:
                             continue
+                        if self.match_reflection_order:
+                            remaining = pair_order - len(l1.walls) - len(lm.walls)
+                            if remaining < 0:
+                                continue
                         for l3 in from_c[cb]:
+                            if self.match_reflection_order and len(l3.walls) > remaining:
+                                continue
                             if l1.length + lm.length + l3.length <= Lp:
                                 out["d2"].append((ca, cb, l1, lm, l3))
+        if order > self.mod:
+            for ci in active:
+                to_c[ci] = [leg for leg in to_c[ci] if len(leg.walls) <= self.mod]
+                from_c[ci] = [leg for leg in from_c[ci] if len(leg.walls) <= self.mod]
         if self.shortest_fifth:
             out["d5"] = self._shortest_fifth(src2, rec2, Lp if lmax is None else min(Lp, lmax))
         if not self.btm or not (self.order3 or self.order4):
@@ -918,9 +927,9 @@ class Model:
                 _sum_rows(out, slice(s0, s0 + rows), term, channel_ends)
             return out
 
-        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
+        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp, split=False):
             return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
-                         delta=T(dlp[sl]))
+                         delta=T(dlp[sl]), split=split)
 
         sphere = None
         if self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
@@ -1019,6 +1028,10 @@ class Model:
             sinb = Hh / np.hypot(Hh, dzr)
             r = w[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
             kd = Pz(kinds[:, None], m.shape)
+            remaining = None
+            if self.match_reflection_order:
+                orders = np.array([len(a.walls) + len(b.walls) + len(c.walls) for _, _, a, b, c in d2])
+                remaining = Pz((self.pf.max_order - orders)[:, None], m.shape)
             mu = m & (kd == 0)
             if mu.any():
                 L1 = (s1 * s2 * sinb ** 2 / (s1 + s2))[mu]
@@ -1028,8 +1041,19 @@ class Model:
                 A_ = [Pz(x[:, None], m.shape)[mu] for x in (pa, pap, pb, pbp)]
                 Ra0, Ran, dla = self.utd_faces(A_[0], A_[1], sb, Pz(cA[:, None], m.shape)[mu], s1[mu], s2[mu])
                 Rb0, Rbn, dlb = self.utd_faces(A_[2], A_[3], sb, Pz(cB[:, None], m.shape)[mu], s2[mu], s3[mu])
-                DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
-                                 * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb))
+                if remaining is None or np.all(remaining[mu] >= 2):
+                    DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
+                                     * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb))
+                else:
+                    budget = remaining[mu]
+
+                    def DD(sl):
+                        a, ar = utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla, split=True)
+                        b, br = utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, split=True)
+                        one = T((budget[sl] >= 1).astype(float))[:, None]
+                        two = T((budget[sl] >= 2).astype(float))[:, None]
+                        return a * b + one * (a * br + ar * b) + two * ar * br
+
                 half = np.where(Pz(along[:, None], m.shape)[mu], 0.5, 1.0)
                 parts["d2"] += phase_sum(half * r[mu] * spread, (s1 + s2 + s3)[mu], DD, **reduction(d2, ends, mu))
             mb = m & (kd > 0)
@@ -1053,7 +1077,9 @@ class Model:
                 if len(sub):
                     options = dict(dtype=dt, lcut=lc, ppw=self.btm_ppw, kernel=self._accumulate,
                                    cache=cache, sound_speed=self.sound_speed, **reduction(d2, ends, mb, keep))
-                    if ends is None:
+                    if remaining is not None:
+                        options["face_order"] = remaining[mb][keep]
+                    if ends is None and remaining is None:
                         parts["d2"] += TC(btm2_batch(sub, fa, self.btm_span, dev, **options))
                     else:
                         parts["d2"] += btm2_weighted(sub, fa, self.btm_span, dev, None, **options)

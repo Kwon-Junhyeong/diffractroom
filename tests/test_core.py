@@ -841,7 +841,49 @@ def test_single_edge_order_at_shadow_and_reflection_boundaries(xi, order, per_le
     np.testing.assert_allclose((h[0] + h[2]) / 2, h[1], atol=2e-7)
 
 
-def test_matching_reflections_preserves_other_orders():
+@pytest.mark.parametrize("kernel", ["torch", "numba"])
+def test_btm2_reflected_terms(kernel):
+    torch = pytest.importorskip("torch")
+    if kernel == "numba":
+        pytest.importorskip("numba")
+    f = np.array([400., 800.])
+    # At zero incidence each direct term equals its reflected counterpart.
+    row = [1., .15, 1.2, 1.3, 1.4, 0., .7, 0., 1.3, 1.] + [1.] * 4
+    items = np.tile(row, (4, 1))
+    opts = dict(dtype=torch.float64, ppw=6, kernel=diffraction._btm_kernel(kernel, "cpu"))
+    full = diffraction.btm2_batch(items[:1], f, .5, "cpu", **opts)
+    assert np.linalg.norm(full) > 0
+    order = np.arange(4)
+    grouped = diffraction.btm2_weighted(items, f, .5, "cpu", None, face_order=order,
+                                         channel_ends=np.arange(1, 5), chunk=2, **opts)
+    np.testing.assert_allclose(grouped.numpy(), np.array([.25, .75, 1., 1.])[:, None] * full, atol=1e-12)
+
+
+def test_matched_order_at_two_edges():
+    torch = pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    occ[20:, 3:] = 1
+    occ[19:, 5:] = 1
+    s = [.24, 4.55, 1.7]
+    m = np.array([[1.4, 3.6 + dy, 1.7] for dy in (-1e-6, 0., 1e-6)])
+    f = np.arange(200., 1800., 100.)
+    opts = dict(cell=.2, height=3.4, max_length=2.1, max_reflections=1, device="cpu",
+                match_reflection_order=True, third_order=False)
+    values = []
+    for per_leg in (0, 1, 2):
+        room = Room(occ, diffraction_reflections=per_leg, **opts)
+        paths = room.paths(s, m[0])["d2"]
+        assert sorted(sum(len(x.walls) for x in row[2:]) for row in paths) == [0, 1]
+        h = room.transfer(s, m, f, channel_batch=3, dtype=torch.float64)
+        np.testing.assert_allclose(h, room.transfer(s, m, f), atol=1e-12)
+        assert np.linalg.norm(h[2] - h[0]) < .04 * np.linalg.norm(h[1])
+        values.append(h)
+    np.testing.assert_allclose(values[1:], [values[0]] * 2, atol=1e-12)
+    rows = room.path_transfers(s, m[:1], f)
+    np.testing.assert_allclose(sum(r["transfer"] for r in rows), h[:1], atol=1e-12)
+
+
+def test_matching_reflections_preserves_specular_paths():
     torch = pytest.importorskip("torch")
     occ = np.zeros((40, 20))
     occ[20:, 3] = occ[:14, 3] = 1
@@ -853,9 +895,12 @@ def test_matching_reflections_preserves_other_orders():
     baseline = Room(occ, backend="numpy", **opts).transfer(src, mics, f, components=True)
     r = Room(occ, backend="numpy", match_reflection_order=True, **opts)
     ref = r.transfer(src, mics, f, components=True)
-    for name in ("spec", "d2"):
-        assert np.any(baseline[name])
-        np.testing.assert_allclose(ref[name], baseline[name], atol=1e-12)
+    assert np.any(baseline["spec"])
+    np.testing.assert_allclose(ref["spec"], baseline["spec"], atol=1e-12)
+    assert np.any(ref["d2"] != baseline["d2"])
+    for mic in mics:
+        paths = r.paths(src, mic)["d2"]
+        assert paths and all(sum(len(leg.walls) for leg in x[2:]) <= 3 for x in paths)
     r = Room(occ, backend="torch", device="cpu", match_reflection_order=True, **opts)
     out = r.transfer(src, mics, f, channel_batch=2, dtype=torch.float64)
     np.testing.assert_allclose(out, sum(ref.values()), atol=1e-10)
