@@ -19,6 +19,8 @@ third digit does not.
 
 ### Fixed
 
+- Count a reflection at a wall end once, even at grazing incidence.
+- Match the diffraction limit to the path weight when a microphone is close to an edge.
 - Reject masked samples in lists and tuples of recordings.
 - Remove each early reflection at its recorded time before shifting it for interpolation.
 - Keep fractional delays continuous when the nearest sample changes.

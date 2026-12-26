@@ -201,8 +201,8 @@ N^± is the integer that most nearly satisfies 2πnN^± − β = ±π, and F is 
     F(X) = 2j √X e^{jX} ∫_{√X}^∞ e^{−jτ²} dτ,
 
 evaluated through Fresnel integrals (tabulated in log X for the vectorized code, relative error about 10⁻⁸).
-Where a cotangent argument lies within 10⁻⁶ of a multiple of π (a shadow or reflection boundary) the product takes
-its limit
+At a shadow or reflection boundary the product uses the expansion below when the cotangent
+argument is within 10⁻⁶ of a multiple of π or the ray is within 10⁻⁷ m of the edge.
 
     cot(x) F(kLa) → n [ sgn(δ) √(2πkL) − 4kLnδ e^{jπ/4} ] e^{jπ/4},      δ = x − mπ,
 
