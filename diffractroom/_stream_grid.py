@@ -116,6 +116,7 @@ class _Scattered:
                 raise ValueError("cannot triangulate the scattered positions") from None
             if self.mesh.coplanar.size:
                 raise ValueError("some scattered positions are too close to distinguish")
+            self.transform = self.mesh.transform
 
     def _resolution(self, magnitude, distance, precision):
         # Rounding occurs at the world coordinates, before translation to the grid origin.
@@ -166,7 +167,7 @@ class _Scattered:
         return rows, mix
 
     def _barycentric(self, idx, q, error):
-        transform = self.mesh.transform[idx]
+        transform = self.transform[idx]
         grad = transform[:, :-1]
         a = np.einsum("mij,mj->mi", grad, q - transform[:, -1])
         weights = np.column_stack((a, 1 - a.sum(axis=1)))
