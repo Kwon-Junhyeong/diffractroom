@@ -810,6 +810,20 @@ def test_grazing_reflection_counts_a_wall_end_once(compiled):
     np.testing.assert_allclose(h, np.broadcast_to(h[2], h.shape), atol=1e-6)
 
 
+@pytest.mark.parametrize("xi", [None, 18.])
+@pytest.mark.parametrize("x", [14.99, 15.01], ids=["reflection", "shadow"])
+def test_microphone_close_to_diffraction_edge(xi, x):
+    occ = np.zeros((30, 30))
+    occ[15:, 15:] = 1
+    r = Room(occ, cell=1., height=24., xi=xi, wall_reflection="spherical",
+             backend="numpy", double_diffraction="utd")
+    source = [14., 16., 4.]
+    mics = np.tile([x, 14.99, 4.], (7, 1))
+    mics[:, 0] += np.arange(-3, 4) * 5e-8
+    h = r.transfer(source, mics, np.arange(200., 1701., 25.), lmax=4., channel_batch=7)
+    assert np.max(np.linalg.norm(h - h[3], axis=1)) < 1e-5 * np.linalg.norm(h[3])
+
+
 def test_spherical_wall_reflection():
     from scipy.special import erfc
 

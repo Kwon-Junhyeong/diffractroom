@@ -131,8 +131,9 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
     """
     x = (math.pi + sgn * beta) / (2 * n)
     d = x - math.pi * np.round(x / math.pi)
-    near = np.abs(d) < 1e-6
-    s = np.where(2 * n * np.abs(d) * h < GRAZE, 0.0, np.sign(d))
+    grazing = 2 * n * np.abs(d) * h < GRAZE
+    near = (np.abs(d) < 1e-6) | grazing
+    s = np.where(grazing, 0.0, np.sign(d))
     T = lambda v: xp.as_tensor(v, dtype=k.dtype, device=k.device)[:, None] if _is_torch(xp) else v[:, None]
     kL = k[None, :] * T(L)
     far = F_t(xp, kL * T(a_pm(beta, n, sgn))) / T(np.where(near, 1.0, np.tan(x)))
