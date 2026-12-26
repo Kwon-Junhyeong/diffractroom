@@ -10,10 +10,10 @@ import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft
 
 from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _check_method, _copy_overlap,
-                           _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _measurement, _near_first,
+                           _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
                            _shared_indices)
 from .floorplan import _whole
-from .room import MicArray, _batch_size, _positive
+from .room import MicArray, _batch_size, _measurement, _positive
 
 _Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token",
                        defaults=(None, False, None, None))
@@ -131,7 +131,7 @@ def _drop(fut):
 
 
 def _position(p):
-    p = np.asarray(p, float)
+    p = np.asarray(_measurement(p, "source"), float)
     if p.shape != (3,) or not np.all(np.isfinite(p)):
         raise ValueError("a source position must be (x, y, z), three finite numbers")
     return p.copy()
@@ -348,14 +348,20 @@ class Auralizer:
             If the positions are not an (M, 3) array of finite numbers or a single (x, y, z), or if the number of
             microphones changes.
         """
-        raw = positions.positions if isinstance(positions, MicArray) else _measurement(positions, "microphone positions")
+        array = isinstance(positions, MicArray)
+        raw = _measurement(positions.positions if array else positions, "microphone positions")
+        dtype = getattr(positions, "_input_dtype", raw.dtype) if array else raw.dtype
+        if array and dtype.kind == "f" and dtype.itemsize < 8:
+            with np.errstate(over="ignore"):
+                if not np.array_equal(raw, raw.astype(dtype)):
+                    dtype = raw.dtype
         p = np.atleast_2d(np.asarray(raw, float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p) or not np.all(np.isfinite(p)):
             raise ValueError("microphone positions must be an [M, 3] array of finite numbers")
         if self._mics is not None and p.shape != self._mics.shape:
             raise ValueError("the number of microphones cannot change")
         self._mics = p.copy()
-        self._mic_dtype = raw.dtype if raw.dtype.kind == "f" and raw.dtype.itemsize < 8 else self._mics.dtype
+        self._mic_dtype = dtype if dtype.kind == "f" and dtype.itemsize < 8 else self._mics.dtype
 
     def add_source(self, name, position, signal, loop=True):
         """Add a source playing a signal.
@@ -421,7 +427,7 @@ class Auralizer:
             raise ValueError(f"recorded responses must have {self.n_rir} samples at {self.fs} Hz")
         if not isinstance(align, (bool, np.bool_)):
             raise ValueError("align must be a boolean")
-        pos = _position(_measurement(position, "source"))
+        pos = _position(position)
         if self.room is not None:
             self.room._check(pos, "source")
         if align:

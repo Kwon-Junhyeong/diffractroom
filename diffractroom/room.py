@@ -39,6 +39,21 @@ def _check_directivity(pattern):
         raise ValueError("source_directivity must be callable")
 
 
+def _has_mask(values):
+    if isinstance(values, (list, tuple)):
+        return any(_has_mask(row) for row in values)
+    return np.ma.is_masked(values)
+
+
+def _measurement(values, name):
+    if _has_mask(values):
+        raise ValueError(f"{name} contains masked values")
+    raw = np.asarray(values)
+    if np.iscomplexobj(raw):
+        raise ValueError(f"{name} must contain real values")
+    return raw
+
+
 def _array_centre(centre, height):
     c = np.asarray(centre, float)
     if c.shape not in ((2,), (3,)):
@@ -69,12 +84,14 @@ class MicArray:
     """
 
     def __init__(self, positions):
-        p = np.atleast_2d(np.asarray(positions, float))
+        raw = _measurement(positions, "microphone positions")
+        p = np.atleast_2d(np.asarray(raw, float))
         if p.ndim != 2 or p.shape[1] != 3 or not len(p):
             raise ValueError("microphone positions must be an [M, 3] array of (x, y, z) in metres, M >= 1")
         if not np.isfinite(p).all():
             raise ValueError("microphone coordinates must be finite")
         self.positions = p
+        self._input_dtype = raw.dtype
 
     @classmethod
     def square(cls, centre, side=0.0667, height=None):

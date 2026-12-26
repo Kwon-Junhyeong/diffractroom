@@ -1797,6 +1797,41 @@ def test_measured_playback_preserves_preloaded_route():
         assert player.computed == 2
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+@pytest.mark.parametrize("cache", [0, 2])
+def test_measured_playback_respects_query_precision(cache, layout):
+    p = np.array([[1.1, 1., 1.], [1.5, 1., 1.]])
+    q = p[0].astype(np.float32)
+    grid = ResponseGrid(p, np.eye(2, 16), layout=layout, max_distance=.1)
+    with Auralizer(fs=FS, duration=.002, cache=cache) as player:
+        player.add_measured_source("a", [.2, 1., 1.], [1.], grid)
+        array = MicArray(q)
+        for pose in (array, q):
+            player.set_array(pose)
+            np.testing.assert_allclose(player.step(16), 1., atol=1e-12)
+        array.positions[0, 0] += 1e-10
+        for pose in (q.astype(float), array):
+            player.set_array(pose)
+            with pytest.raises(ValueError, match="max_distance"):
+                player.step(16)
+
+
+def test_measured_playback_rejects_invalid_coordinates():
+    p = np.array([1., 1., 2.49999998])
+    r = Room(np.zeros((30, 30)), cell=.1, height=2.5)
+    grid = ResponseGrid([p], np.eye(1, 16))
+    with pytest.raises(ValueError):
+        grid.sample_aligned(p.astype(np.float32), [.1, .5, 1.], FS, room=r)
+    with Auralizer(fs=FS, duration=.002) as player:
+        for bad in (list(np.ma.masked_equal(p, 1.)), p + 1j):
+            with pytest.raises(ValueError, match="masked|real"):
+                MicArray(bad)
+            with pytest.raises(ValueError, match="masked|real"):
+                player.set_array(bad)
+            with pytest.raises(ValueError, match="masked|real"):
+                player.add_measured_source("s", bad, [1.], grid)
+
+
 def test_measured_source_configuration():
     p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
     grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")

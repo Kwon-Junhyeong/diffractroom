@@ -7,7 +7,7 @@ import numpy as np
 from scipy.special import i0
 
 from .geometry import C_SOUND
-from .room import Room, _positive
+from .room import Room, _measurement, _positive
 
 _Grid = namedtuple("_Grid", "x y z h token method kernel fixed moving_source progress seconds",
                    defaults=(None, 0.))
@@ -29,18 +29,6 @@ def _finite_rows(h):
     for start in range(0, len(h), batch):
         valid[start:start + batch] = np.isfinite(h[start:start + batch]).all(axis=1)
     return valid
-
-
-def _has_mask(values):
-    if isinstance(values, (list, tuple)):
-        return any(_has_mask(row) for row in values)
-    return np.ma.is_masked(values)
-
-
-def _measurement(values, name):
-    if _has_mask(values):
-        raise ValueError(f"{name} contains masked values")
-    return np.asarray(values)
 
 
 def _sample_axis(axis, precision):
@@ -346,6 +334,10 @@ class ResponseGrid:
             batches = self._neighbours(points, method)
         if alignment is not None:
             travel, offset, radius = alignment
+            if room is not None and precision is not None and not np.array_equal(points, requested):
+                invalid = np.flatnonzero(~room._free_mask(room.to_grid(requested)))
+                if len(invalid):
+                    room._check(requested[invalid[0]], "microphone")
             times = travel(points)
             centres = times + offset
             if not (np.isfinite(centres[np.isfinite(times)]).all() and np.isfinite(radius) and radius > 0):
