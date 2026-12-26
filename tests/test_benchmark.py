@@ -23,6 +23,25 @@ def free_field(mics, f):
     return np.exp(-2j * np.pi * f[None] * L[:, None] / ev.C) / L[:, None]
 
 
+def test_srp_five_degree_boundary():
+    xy = .03 * np.array([[1, 1], [1, -1], [-1, -1], [-1, 1]])
+    f = np.array([300., 500., 900., 1200.])
+    angles = []
+    for deg in range(360):
+        theta = np.radians(deg)
+        delay = -(xy @ [np.cos(theta), np.sin(theta)]) / ev.C
+        pressure = np.exp(-2j * np.pi * delay[:, None] * f)
+        angles.append(ev.srp_az(pressure, f, xy, np.zeros(2)))
+    np.testing.assert_array_equal(angles, np.arange(360))
+    assert np.all(np.abs(ev.wrap(np.roll(angles, -5) - angles)) <= 5)
+
+
+def test_summary_at_five_degrees():
+    row = dict(split="test", walls="rigid", los=False, silent=False, db=[0.], az_model_early=205.)
+    rows = [dict(row, az_fdtd_early=angle) for angle in (210.00000000000003, 210.001)]
+    assert ev.summary(rows).endswith("within 5 deg 1")
+
+
 def fake_bench(tmp_path):
     f = np.fft.rfftfreq(ev.NFFT, 1.0 / FS)
     Q = np.exp(-(f / 1000.0) ** 2)
@@ -52,8 +71,37 @@ def test_free_field_model_scores_no_error(tmp_path):
     assert len(rows) == 2
     for r in rows:
         assert not r["silent"] and np.max(np.abs(r["db"])) < 0.01 and r["ipd_deg"] < 0.1
-        assert r["az_model_early"] == r["az_fdtd_early"]
+        assert r["az_model_early"] == r["az_fdtd_early"] and abs(r["early_db"]) < 0.01
     assert "2 arrays: silent 0; level |err| median 0.00" in ev.summary(rows)
+
+
+def test_delayed_arrival_reduces_early_level(tmp_path):
+    def delayed(plan, walls, a, f, lmax):
+        response = free_field(plan["microphones"][4 * a:4 * a + 4], f)
+        return response * np.exp(-2j * np.pi * f * 0.005)
+
+    rows = ev.evaluate(fake_bench(tmp_path), delayed, splits=("val",), walls=("rigid",))
+    for row in rows:
+        assert row["early_db"] < -20
+        assert abs(row["db"][-1]) < 1
+
+
+def test_level_scales_with_pressure_in_both_windows(tmp_path):
+    def attenuated(plan, walls, a, f, lmax):
+        return 0.5 * free_field(plan["microphones"][4 * a:4 * a + 4], f)
+
+    rows = ev.evaluate(fake_bench(tmp_path), attenuated, splits=("val",), walls=("rigid",))
+    for row in rows:
+        np.testing.assert_allclose([row["early_db"], row["db"][-1]], 20 * np.log10(0.5), atol=0.01)
+
+
+def test_fifth_order_component(tmp_path):
+    pytest.importorskip("torch")
+    with pytest.raises(ValueError, match="shortest_fifth"):
+        ev.package_transfer(kinds=("d5",), shortest_fifth=False)
+    transfer = ev.package_transfer(kinds=("d5",), device="cpu")
+    rows = ev.evaluate(fake_bench(tmp_path), transfer, splits=("val",), walls=("rigid",), log=lambda line: None)
+    assert len(rows) == 2 and all(r["silent"] for r in rows)
 
 
 def test_silent_model_and_input_checks(tmp_path):
@@ -61,12 +109,24 @@ def test_silent_model_and_input_checks(tmp_path):
     rows = ev.evaluate(bench, lambda plan, walls, a, f, lmax: np.zeros((4, len(f)), complex), splits=("val",),
                        walls=("rigid",), log=lambda line: None)
     assert all(r["silent"] and r["db"] is None and r["az_model_early"] is None for r in rows)
+    assert all(r["early_db"] is None for r in rows)
     assert "2 arrays: silent 2" in ev.summary(rows)
     with pytest.raises(FileNotFoundError):
         ev.evaluate(os.path.join(bench, "plans"), None)
     for kw in (dict(walls=("xi_18",)), dict(splits=("tset",))):
         with pytest.raises(ValueError):
             ev.evaluate(bench, None, **kw)
+
+
+@pytest.mark.parametrize("shape,value", [
+    ((), 0.), ((1,), 0.), ((4,), np.nan), ((4,), np.inf), ((4,), "invalid"),
+])
+def test_invalid_transfer_is_not_silence(tmp_path, shape, value):
+    def transfer(plan, walls, array, freqs, lmax):
+        return np.full((*shape, len(freqs)), value)
+
+    with pytest.raises(ValueError, match="plan 7 rigid array 0"):
+        ev.evaluate(fake_bench(tmp_path), transfer, splits=("val",), walls=("rigid",))
 
 
 def test_command_line_on_the_package(tmp_path, monkeypatch, capsys):
