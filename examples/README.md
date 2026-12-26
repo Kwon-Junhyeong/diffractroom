@@ -157,7 +157,16 @@ On a GPU, try `channel_batch=4` to evaluate up to four consecutive microphones a
 together. Larger batches use more memory. The default is one. This option also applies to
 `Room.transfer`, `Room.rir` and `Room.transfer_grid`. In `Room.transfer_grid`, each batch stays within one row.
 
-`stats` includes timings, output size, second-order kernel counts, `cache_hits` and `peak_cache_bytes`.
+`paths.estimate(freqs, channel_batch=n)` counts integration points before a sweep.
+Use the same `channel_batch` in `transfer`. Compare the `integration` entries for
+`btm2` and `btm3` with those in `stats`. Each row counts one integral for one
+height image. `points` includes all candidates before the length cutoff.
+`max_block_points` gives the largest number processed together. Both depend on
+grid refinement near a shadow or reflection boundary.
+
+`output_bytes` covers the returned arrays. Working memory also depends on the
+kernel, precision and batch size. `stats` includes timings, second-order kernel
+counts, `cache_hits` and `peak_cache_bytes`.
 Prepare new paths after changing the room, source, array or length limit.
 
 | Script | Description |

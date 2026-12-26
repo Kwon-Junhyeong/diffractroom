@@ -8,6 +8,7 @@ third digit does not.
 
 ### Added
 
+- Estimate diffraction grid sizes and output bytes before a sweep with `PreparedPaths.estimate`.
 - Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.

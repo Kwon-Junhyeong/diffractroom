@@ -95,9 +95,15 @@ The [quick start](../README.md#quick-start) saves the paths returned by `room.ri
 Use `paths` to evaluate another frequency band or isolate a path without repeating the search.
 
 ```python
-response, stats = paths.transfer(np.arange(100, 2001), block_size=256, profile=True)
+freqs = np.arange(100, 2001)
+work = paths.estimate(freqs)
+response, stats = paths.transfer(freqs, block_size=256, profile=True)
 contributions = paths.path_transfers([250, 500, 1000, 2000])
 ```
+
+`work["integration"]` gives the grid sizes for the edge integrals before the sweep.
+Compare with `stats["integration"]` to see how much work the frequency blocks repeated.
+Raising the highest frequency refines the grids even if the frequency count stays fixed.
 
 Call `room.prepare(source, array, lmax=6)` to prepare paths without computing an impulse response.
 For a plan or cutaway, use [PathView](../examples/path_view.py). For memory limits and timing,
