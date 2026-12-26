@@ -1,13 +1,9 @@
 """Test occupancy grid reconstruction from free cell centres."""
-import os
-import sys
-
 import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
-from diffractroom.isaac import grid_from_cells  # noqa: E402
-from scenes import door_grid  # noqa: E402
+from diffractroom.isaac import grid_from_cells
+from examples.scenes import door_grid
 
 
 def centres_of(free, lo, cell):
