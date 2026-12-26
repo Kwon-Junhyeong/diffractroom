@@ -93,6 +93,30 @@ def _segment_fraction(direction, target, error):
     return None
 
 
+def _face_weights(vertices, target, error):
+    """Find a point on a triangle within the coordinate rounding bounds."""
+    edges = vertices[1:] - vertices[0]
+    normal = np.cross(*edges)
+    gap = normal @ (vertices[0] - target)
+    limit = np.abs(normal) @ error
+    if not limit or abs(gap) > limit:
+        return None
+    shift = normal * (gap / (normal @ normal))
+    if np.any(np.abs(shift) > error):
+        shift = (gap / limit) * np.sign(normal) * error
+    uv = np.linalg.lstsq(edges.T, target - vertices[0] + shift, rcond=None)[0]
+    weights = np.r_[1 - uv.sum(), uv]
+    if weights.min() >= 0:
+        return weights
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        t = _segment_fraction(vertices[b] - vertices[a], target - vertices[a], error)
+        if t is not None:
+            weights.fill(0.)
+            weights[a], weights[b] = 1. - t, t
+            return weights
+    return None
+
+
 class _Scattered:
     """Linear interpolation in the line, plane or volume spanned by the microphones."""
 
@@ -204,10 +228,15 @@ class _Scattered:
             for j in np.flatnonzero(mismatch):
                 row = check[j]
                 active = np.flatnonzero(kept[j])
+                allowed = bounds[j] / kept[j].sum() + self.tol
+                if len(active) == 3:
+                    w = _face_weights(vertices[j, active] @ self.basis.T, centre[j] @ self.basis.T, allowed)
+                    if w is not None:
+                        weights[row, active] = w
+                        continue
                 if len(active) == 2:
                     a, b = vertices[j, active]
-                    t = _segment_fraction((b - a) @ self.basis.T, (centre[j] - a) @ self.basis.T,
-                                          bounds[j] / kept[j].sum() + self.tol)
+                    t = _segment_fraction((b - a) @ self.basis.T, (centre[j] - a) @ self.basis.T, allowed)
                     if t is not None:
                         weights[row, active] = 1. - t, t
                         continue
@@ -477,8 +506,14 @@ class ResponseGrid:
                     if self._offset_error is not None:
                         error += self._offset_error[rows[i, j]]
                     lower = np.maximum(np.abs(a - b) - np.minimum(error, _MAX_ROUNDING * self._limit), 0.)
-                    if np.any(np.linalg.norm(lower, axis=1) > self._limit):
-                        raise ValueError("a contributing microphone exceeds max_distance")
+                    outside = np.flatnonzero(np.linalg.norm(lower, axis=1) > self._limit)
+                    if len(outside):
+                        k = outside[0]
+                        channel = (sl.start or 0) + i[k]
+                        recording = rows[i[k], j[k]]
+                        distance = np.linalg.norm(a[k] - b[k])
+                        raise ValueError(f"microphone {channel} is {distance:.9g} m from recording {recording}, "
+                                         f"exceeding max_distance={self._limit:.9g} m")
                 if room is not None:
                     if alignment is None:
                         for coordinates in (requested[sl], b):

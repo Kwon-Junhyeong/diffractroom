@@ -2036,6 +2036,18 @@ def test_scattered_float32_midpoint_on_a_tilted_edge():
         grid.sample(q * .99 + p[1] * .01)
 
 
+def test_scattered_float32_point_on_a_tilted_face():
+    p = np.float32([[1.2, 2.3, 1.4], [1.1653501, 2.294594, 1.3807604],
+                    [1.1823784, 2.2900999, 1.4345176], [1.1383017, 2.3230708, 1.4214724]])
+    q = .5 * (p[0] + .5 * (p[1] + p[2]))
+    grid = ResponseGrid(p, np.eye(4), layout="scattered", max_distance=.032)
+    h, row = grid.sample(q, return_indices=True)
+    np.testing.assert_allclose(h, [.5, .25, .25, 0.], rtol=0, atol=5e-6)
+    assert row == -1 and h[3] == 0.
+    with pytest.raises(ValueError, match=r"microphone 1 is .* m from recording 3, exceeding max_distance=0.032 m"):
+        grid.sample(np.stack([p[0], q * .99 + p[3] * .01]))
+
+
 def test_scattered_distance_near_a_vertex():
     t = [1.125, 2., 1.5] + .125 * np.array([[0, 0, 0], [1, 0, 1], [0, 1, 1], [-1, -1, 1]])
     q = MicArray.circle([1., 2., 1.5 + 1e-9], np.float32(.125), 1)
