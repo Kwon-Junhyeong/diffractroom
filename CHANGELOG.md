@@ -10,6 +10,7 @@ third digit does not.
 
 - Interpolate irregular microphone measurements with `ResponseGrid(layout="scattered")`.
   Set `max_distance` to limit how far the sampler can reach across gaps.
+- Preserve thin partitions with `Room.from_wall_outlines(outlines, conservative=True)`.
 
 ### Changed
 

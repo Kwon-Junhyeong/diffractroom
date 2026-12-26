@@ -38,7 +38,16 @@ When the source and microphone share a height, cut the mesh there with
 pass the closed sections to `Room.from_wall_outlines`. For walls drawn as single
 surfaces, use `Room.from_segments` and specify the thickness. Both methods extend
 walls from floor to ceiling. The cut height determines which objects and openings
-appear in the plan. For example, a cut above a table omits it.
+appear in the plan. A cut above a table omits it.
+
+`Room.from_wall_outlines` tests the centre of each cell by default. A thin
+partition between two rows of centres can disappear. Set `conservative=True`
+to mark every cell that overlaps the solid interior. Contact along a cell edge
+or at a corner alone leaves the cell open. Use separate outlines for overlapping
+solids and group the outer and inner loops of a hollow section in one array.
+
+This option can narrow a doorway or close a small gap. Check the passage with
+`room.route_clearance` and reduce `cell` if it no longer fits the equipment.
 
 <img src="fig/lab_section.png" width="850" alt="Six orange doors in the Porto laboratory model correspond to openings in the 1.4 m wall section. The 2.5 m section crosses the wall above all six doors.">
 
