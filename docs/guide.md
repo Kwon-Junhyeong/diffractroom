@@ -270,6 +270,12 @@ For diffracted paths, `diffraction_reflections` limits wall reflections per leg.
 Third- and fourth-order paths also obey `third_order_reflections`. All presets
 set these limits to three and one, respectively.
 
+With `match_reflection_order=True`, one- and two-edge paths share the same total
+reflection limit as specular paths. Each reflected term at an edge counts as one
+bounce. Paths through three or more edges keep their per-leg limits. This option
+can reduce jumps where reflections disappear at a corner. Check both sides of
+the boundary when several corners are close together.
+
 Set the same length limit (`lmax`, in metres) in `first_arrival` and synthesis.
 Both include paths at the limit.
 The response duration must also exceed the arrival delay.
@@ -278,6 +284,12 @@ The search covers selected chains of three or four corners. If `first_arrival` r
 the first model path arrives. Both delays are in seconds. A `model_delay` of `None` means
 no model path fits within the length limit. For three nearby corners, `close_triples=True`
 adds a third-order edge integral.
+
+At a step in a wall, `reflected_triples=True` includes a reflection back to the
+same edge before or after diffraction at the opposite end of the face. Both
+intermediate paths must be shorter than `third_order_far`. This adds a third-order
+integral for each qualifying path and can substantially increase runtime. The
+effect depends on the step depth. This option is off by default.
 
 If the shortest path bends at five corners, set `shortest_fifth=True` when creating
 the room or pass `--shortest-fifth` with `--arrivals` or `--output`. This adds a `d5`

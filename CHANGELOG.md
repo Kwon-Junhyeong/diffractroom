@@ -13,10 +13,12 @@ third digit does not.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.
 - Compile interpolation and arrival alignment with `ResponseGrid(use_numba=True)`.
+- Include third-order diffraction with a reflection back to the same edge using `reflected_triples=True`.
 - Interpolate irregular microphone measurements with `ResponseGrid(layout="scattered")`.
   Set `max_distance` to limit how far the sampler can reach across gaps.
 - Preserve thin partitions with `Room.from_wall_outlines(outlines, conservative=True)`.
 - Model spherical reflections from vertical walls with `Room(wall_reflection="spherical")`.
+- Apply `max_reflections` across one- and two-edge paths with `match_reflection_order=True`.
 
 ### Changed
 
@@ -28,6 +30,7 @@ third digit does not.
 
 - Keep prepared responses available after a rejected source or microphone position.
 - Preserve microphone coordinate precision when sampling at recorded positions.
+- Use consistent distance limits for path lists and synthesis.
 - Count a reflection at a wall end once, even at grazing incidence.
 - Match the diffraction limit to the path weight when a microphone is close to an edge.
 - Reject masked samples in lists and tuples of recordings.
