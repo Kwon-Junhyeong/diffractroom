@@ -1601,6 +1601,22 @@ def test_response_grid_aligned_fractional_delay(method):
     np.testing.assert_array_equal(aligned[outside], ordinary[outside])
 
 
+@pytest.mark.parametrize("offset", [-.003, 0., .007])
+def test_response_grid_aligned_batch(offset):
+    p = np.indices((8, 8, 8)).reshape(3, -1).T * .04
+    rng = np.random.default_rng(321)
+    h = rng.normal(size=(len(p), 128)).astype(np.float32)
+    grid = ResponseGrid(p, h)
+    q = rng.uniform(.08, .18, (47, 3))
+    q[::5] = p[::55][:len(q[::5])]
+    q[1::5, :2] = [.04, .08]
+    kw = dict(source=[.4, .1, .3], fs=16000, time_offset=offset, method="quintic")
+    expected = np.stack([grid.sample_aligned(mic, **kw) for mic in q])
+    result = grid.sample_aligned(q, **kw)
+    np.testing.assert_allclose(result, expected, atol=5e-14)
+    np.testing.assert_array_equal(result[::5], h[::55][:len(q[::5])])
+
+
 def test_response_grid_aligns_around_a_pillar():
     occ = np.zeros((16, 16), np.uint8)
     occ[6, 5] = 1

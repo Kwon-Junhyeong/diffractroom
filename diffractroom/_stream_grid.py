@@ -89,7 +89,8 @@ class ResponseGrid:
             raise ValueError("positions must contain finite (x, y, z) coordinates")
         if h.ndim != 2 or len(h) != len(points) or not h.shape[1] or h.dtype.kind not in "fiu":
             raise ValueError("responses must contain one real impulse response per position")
-        axes, indices = zip(*(np.unique(v, return_inverse=True) for v in points.astype(float).T))
+        self._positions = points.astype(float)
+        axes, indices = zip(*(np.unique(v, return_inverse=True) for v in self._positions.T))
         nx, ny, nz = map(len, axes)
         if nx * ny * nz != len(points):
             raise ValueError("positions must form a complete grid with no duplicates")
@@ -99,11 +100,11 @@ class ResponseGrid:
             raise ValueError("positions must form a complete grid with no duplicates")
         if not _finite_rows(h).all():
             raise ValueError("responses must contain only finite samples")
+        self._h = h
         self._rows = rows
         self._axes = axes
         self._precision = points.dtype if points.dtype.kind == "f" and points.itemsize < 8 else None
-        coords = [_sample_axis(axis, self._precision) for axis in axes]
-        self._grid = _Grid(*coords, h, None, "linear", None, None, False)
+        self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
     def sample(self, positions, *, method="linear"):
         """Return an impulse response at each requested position.
@@ -185,7 +186,7 @@ class ResponseGrid:
                 or p.dtype.kind not in "fiu" or not np.isfinite(p).all()):
             raise ValueError("positions must contain finite (x, y, z) coordinates")
         if not len(points):
-            return np.empty((0, self._grid.h.shape[-1]))
+            return np.empty((0, self._h.shape[-1]))
         precision = self._precision
         if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
             precision = p.dtype
@@ -201,62 +202,91 @@ class ResponseGrid:
             centres = times + offset
             if not (np.isfinite(centres[np.isfinite(times)]).all() and np.isfinite(radius) and radius > 0):
                 raise ValueError("arrival times and window size must be finite")
-        for axis, coords, query in zip(self._axes, self._grid[:3], points.T):
+        out = np.empty((len(points), self._h.shape[1]))
+        for sl, rows, weights in self._neighbours(points, method):
+            _mix_rows(self._h, rows, weights, out[sl])
+            if alignment is not None and rows.shape[1] > 1:
+                self._align(out[sl], rows, weights, travel, times[sl], centres[sl], radius)
+        if not _finite_rows(out).all():
+            raise FloatingPointError("interpolation produced nonfinite samples")
+        return out[0] if p.ndim == 1 else out
+
+    def _neighbours(self, points, method):
+        for axis, coords, query in zip(self._axes, self._coords, points.T):
             if axis is not coords:
                 query[:] = np.interp(query, axis, coords)
-        h = _grid_sample(self._grid._replace(method=method), points, rows=self._rows)
-        if h is None:
-            raise FloatingPointError("interpolation produced nonfinite samples")
-        if alignment is not None:
-            weights = [_grid_weights(axis, query, method != "linear", quintic=method == "quintic")
-                       for axis, query in zip(self._grid[:3], points.T)]
-            for i, row in enumerate(h):
-                self._align(row, [(j[i], w[i]) for j, w in weights], travel, times[i], centres[i], radius)
-            if not _finite_rows(h).all():
-                raise FloatingPointError("alignment produced nonfinite samples")
-        return h[0] if p.ndim == 1 else h
+        (i, u), (j, v), (k, w) = [_grid_weights(axis, query, method != "linear", quintic=method == "quintic")
+                                  for axis, query in zip(self._coords, points.T)]
+        count = i.shape[1] * j.shape[1] * k.shape[1]
+        batch = max(1, 4096 // count)
+        for start in range(0, len(points), batch):
+            sl = slice(start, start + batch)
+            mix = w[sl, :, None, None] * v[sl, None, :, None] * u[sl, None, None, :]
+            rows = self._rows[k[sl, :, None, None], j[sl, None, :, None], i[sl, None, None, :]]
+            yield sl, rows.reshape(-1, count), mix.reshape(-1, count)
 
-    def _align(self, row, weights, travel, target, centre, radius):
-        (x, u), (y, v), (z, w) = weights
-        mix = w[:, None, None] * v[None, :, None] * u[None, None, :]
-        k, j, i = np.nonzero(mix)
-        if len(i) == 1:
+    def _align(self, out, rows, weights, travel, target, centres, radius):
+        active = np.count_nonzero(weights, axis=1) > 1
+        query, slot = np.nonzero(active[:, None] & (weights != 0))
+        if not len(query):
             return
-        index = (x[i], y[j], z[k])
-        xyz = np.column_stack([axis[a] for axis, a in zip(self._axes, index)])
-        times = travel(xyz)
-        if np.any(np.isfinite(times) != np.isfinite(target)):
+        ids = rows[query, slot]
+        times = travel(self._positions[ids])
+        valid = np.isfinite(times)
+        if np.any(valid != np.isfinite(target[query])):
             raise ValueError("cannot mix reachable and unreachable microphones. Use separate grids")
-        if not np.isfinite(target):
+        if not valid.all():
+            query, slot, ids, times = query[valid], slot[valid], ids[valid], times[valid]
+        if not len(query):
             return
-        shifts = times - target
-        ids = self._rows[index[::-1]]
-        weights = mix[k, j, i]
-        _remove_arrivals(row, self._grid.h, ids, weights, centre + shifts, radius)
-        start = int(np.ceil(max(0., centre - radius)))
-        stop = int(np.floor(min(len(row) - 1, centre + radius))) + 1
-        if start >= stop:
-            return
-        aligned = _shift_sum(self._grid.h, ids, weights, shifts, start, stop)
-        row[start:stop] += _arrival_window(np.arange(start, stop) - centre, radius) * aligned
+        shifts = times - target[query]
+        gains = weights[query, slot]
+        width = min(out.shape[1], 2 * radius + 1)
+        batch = max(1, int((1 << 16) / (width + len(_TAPS))))
+        for start in range(0, len(query), batch):
+            sl = slice(start, start + batch)
+            _align_batch(out, self._h, query[sl], ids[sl], gains[sl], shifts[sl], centres, radius)
+
+
+def _mix_rows(h, rows, weights, out):
+    """Limit temporary storage for long recordings and dense grids."""
+    width = (1 << 20) // (rows.shape[1] * h.itemsize)
+    batch = max(1, width // h.shape[1])
+    for start in range(0, len(out), batch):
+        sl = slice(start, start + batch)
+        for offset in range(0, h.shape[1], width):
+            cols = slice(offset, offset + width)
+            if rows.shape[1] == 1:
+                out[sl, cols] = h[rows[sl, 0], cols]
+            else:
+                np.einsum("mi,mit->mt", weights[sl], h[rows[sl], cols], out=out[sl, cols])
 
 
 def _arrival_window(t, radius):
     return .5 + .5 * np.cos(np.pi * np.clip(2 * (np.abs(t) / radius) - 1., 0., 1.))
 
 
-def _remove_arrivals(row, h, ids, weights, centres, radius):
-    n = len(row)
+def _windows(centres, radius, n):
     first = np.ceil(np.clip(centres - radius, 0, n)).astype(np.intp)
     stop = np.floor(np.clip(centres + radius, -1, n - 1)).astype(np.intp) + 1
-    width = int(np.max(stop - first))
-    if width <= 0:
-        return
-    cols = first[:, None] + np.arange(width)
+    cols = first[:, None] + np.arange(np.max(stop - first))
     rows, offsets = np.nonzero(cols < stop[:, None])
     cols = cols[rows, offsets]
-    gain = weights[rows] * _arrival_window(cols - centres[rows], radius)
-    np.subtract.at(row, cols, gain * h[ids[rows], cols])
+    return first, rows, offsets, cols, _arrival_window(cols - centres[rows], radius)
+
+
+def _align_batch(out, h, query, ids, weights, shifts, centres, radius):
+    # Remove each contribution at its recorded time before adding it at the target time.
+    n = h.shape[1]
+    _, rows, _, cols, fade = _windows(centres[query] + shifts, radius, n)
+    np.subtract.at(out, (query[rows], cols), weights[rows] * fade * h[ids[rows], cols])
+    unique, first, index = np.unique(query, return_index=True, return_inverse=True)
+    starts, rows, offsets, cols, fade = _windows(centres[unique], radius, n)
+    if not len(rows):
+        return
+    moved = _shift_rows(h, ids, weights, shifts, starts[index], offsets.max() + 1)
+    mixed = np.add.reduceat(moved, first, axis=0)
+    out[unique[rows], cols] += fade * mixed[rows, offsets]
 
 
 def _travel_samples(source, scale, room):
@@ -299,8 +329,8 @@ _TAPS = np.arange(-16, 17)
 _KAISER = np.kaiser(len(_TAPS), 8.6)
 
 
-def _shift_sum(h, ids, weights, shifts, start, stop):
-    """Mix fractional delays with a windowed sinc and zero extension at both ends."""
+def _shift_rows(h, ids, weights, shifts, starts, width):
+    """Apply fractional delays with a windowed sinc and zero extension at both ends."""
     if not np.isfinite(shifts).all():
         raise ValueError("arrival times must be finite")
     limit = h.shape[1] + len(_TAPS)
@@ -308,11 +338,11 @@ def _shift_sum(h, ids, weights, shifts, start, stop):
     whole = np.rint(shifts).astype(np.intp)
     kernel = np.sinc(_TAPS - (shifts - whole)[:, None]) * _KAISER
     kernel *= (weights / kernel.sum(axis=1))[:, None]
-    samples = whole[:, None] + np.arange(start + _TAPS[0], stop + _TAPS[-1])
+    samples = (whole + starts)[:, None] + np.arange(_TAPS[0], width + _TAPS[-1])
     block = h[ids[:, None], samples.clip(0, h.shape[1] - 1)]
     block[(samples < 0) | (samples >= h.shape[1])] = 0.
     frames = np.lib.stride_tricks.sliding_window_view(block, len(_TAPS), axis=1)
-    return np.einsum("ij,ikj->k", kernel, frames)
+    return np.einsum("ij,ikj->ik", kernel, frames)
 
 
 class _GridWindow:
@@ -577,7 +607,7 @@ def _quintic_weights(t):
     return np.column_stack((*left(t), *left(1 - t)[::-1]))
 
 
-def _grid_sample(grid, points, previous=(None, None, None), *, rows=None):
+def _grid_sample(grid, points, previous=(None, None, None)):
     x, y, z, h = grid.x, grid.y, grid.z, grid.h
     if not _in_grid(grid, points):
         return None
@@ -602,8 +632,6 @@ def _grid_sample(grid, points, previous=(None, None, None), *, rows=None):
             sl = slice(start, start + batch)
             weights = w[sl, :, None, None] * v[sl, None, :, None] * u[sl, None, None, :]
             index = (k[sl, :, None, None], j[sl, None, :, None], i[sl, None, None, :])
-            if rows is not None:
-                index = (rows[index],)
             for offset in range(0, h.shape[-1], width):
                 cols = slice(offset, offset + width)
                 block = h[index + (cols,)]
