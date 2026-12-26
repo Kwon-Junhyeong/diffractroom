@@ -213,6 +213,9 @@ class ResponseGrid:
     max_distance : float, optional
         Reject a query if any contributing microphone is farther than this
         distance in metres. By default there is no distance limit.
+    use_numba : bool, optional
+        Compile the weighted sum and arrival alignment for float32 or float64
+        recordings. The first call can take longer while Numba compiles the loops.
 
     Notes
     -----
@@ -221,7 +224,7 @@ class ResponseGrid:
     for paths around walls.
     """
 
-    def __init__(self, positions, responses, *, layout="grid", max_distance=None):
+    def __init__(self, positions, responses, *, layout="grid", max_distance=None, use_numba=False):
         points, dtype, self._offset_error = _mic_input(positions)
         h = _measurement(responses, "responses")
         if (points.ndim != 2 or not len(points) or points.shape[1] != 3
@@ -234,6 +237,19 @@ class ResponseGrid:
         self._limit = None if max_distance is None else _positive("max_distance", max_distance)
         if not _finite_rows(h).all():
             raise ValueError("responses must contain only finite samples")
+        if not isinstance(use_numba, (bool, np.bool_)):
+            raise ValueError("use_numba must be a boolean")
+        self._mix = _mix_rows
+        self._align_rows = _align_batch
+        if use_numba:
+            if h.dtype not in (np.float32, np.float64):
+                raise ValueError("use_numba requires float32 or float64 responses")
+            try:
+                from ._numba_stream import mix_rows
+            except ImportError as exc:
+                raise ImportError("use_numba requires numba") from exc
+            self._mix = mix_rows
+            self._align_rows = _align_compiled
         self._h = h
         self._positions = points.astype(float)
         self._precision = dtype if dtype.kind == "f" and dtype.itemsize < 8 else None
@@ -416,7 +432,7 @@ class ResponseGrid:
                     single = np.flatnonzero(np.count_nonzero(weights, axis=1) == 1)
                     if len(single):
                         indices[sl][single] = rows[single, weights[single].argmax(axis=1)]
-            _mix_rows(self._h, rows, weights, out[sl])
+            self._mix(self._h, rows, weights, out[sl])
             if alignment is not None and rows.shape[1] > 1:
                 self._align(out[sl], rows, weights, travel, times[sl], centres[sl], radius)
         if not _finite_rows(out).all():
@@ -464,7 +480,7 @@ class ResponseGrid:
         batch = max(1, int((1 << 16) / (width + len(_TAPS))))
         for start in range(0, len(query), batch):
             sl = slice(start, start + batch)
-            _align_batch(out, self._h, query[sl], ids[sl], gains[sl], shifts[sl], centres, radius)
+            self._align_rows(out, self._h, query[sl], ids[sl], gains[sl], shifts[sl], centres, radius)
 
 
 def _mix_rows(h, rows, weights, out):
@@ -597,19 +613,33 @@ def _delay_block(h, ids, starts, width):
     return block
 
 
-def _shift_rows(h, ids, weights, shifts, starts, width):
-    """Apply fractional delays with a windowed sinc and zero extension at both ends."""
+def _delay_kernel(weights, shifts, n, compiled=False):
     if not np.isfinite(shifts).all():
         raise ValueError("arrival times must be finite")
-    limit = h.shape[1] + len(_TAPS)
+    limit = n + len(_TAPS)
     shifts = np.minimum(limit, np.maximum(-limit, shifts))
+    if compiled:
+        from ._numba_stream import delay_kernel
+        return delay_kernel(weights, shifts, _TAPS[-1])
     whole = np.rint(shifts).astype(np.intp)
-    block = _delay_block(h, ids, whole + starts, width).astype(float, copy=False)
     distance = _TAPS - (shifts - whole)[:, None]
     inside = 1 - (distance / _TAPS[-1]) ** 2
     window = i0(8.6 * np.sqrt(np.maximum(0., inside)))
     kernel = np.where(inside > 0, np.sinc(distance) * window, 0.)
     kernel *= (weights / kernel.sum(axis=1))[:, None]
+    return whole, kernel
+
+
+def _align_compiled(out, h, query, ids, weights, shifts, centres, radius):
+    from ._numba_stream import align_rows
+    whole, kernel = _delay_kernel(weights, shifts, h.shape[1], compiled=True)
+    align_rows(out, h, query, ids, weights, shifts, centres, radius, whole, kernel)
+
+
+def _shift_rows(h, ids, weights, shifts, starts, width):
+    """Apply fractional delays with a windowed sinc and zero extension at both ends."""
+    whole, kernel = _delay_kernel(weights, shifts, h.shape[1])
+    block = _delay_block(h, ids, whole + starts, width).astype(float, copy=False)
     frames = np.lib.stride_tricks.sliding_window_view(block, len(_TAPS), axis=1)
     return np.einsum("ij,ikj->ik", kernel, frames)
 

@@ -2079,6 +2079,49 @@ def test_lanczos_uniform_steps_after_coordinate_rounding(origin, precision):
     np.testing.assert_allclose(grid.sample(q, method="lanczos"), w / w.sum(), atol=1e-8)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_compiled_response_grid(dtype, layout):
+    pytest.importorskip("numba")
+    axes = np.arange(8) * .04
+    p = np.stack(np.meshgrid(axes, axes, axes), -1).reshape(-1, 3)
+    rng = np.random.default_rng(15)
+    h = rng.standard_normal((len(p), 240)).astype(dtype)[:, ::2]
+    h.flags.writeable = False
+    q = np.vstack((p[0], [.135, .144, .154], [.125, .137, .142], [.248, .18, .011], p[-1]))
+    ref, fast = [ResponseGrid(p, h, layout=layout, use_numba=v) for v in (False, True)]
+    methods = ["linear"] if layout == "scattered" else ["linear", "cubic", "quintic", "lanczos"]
+    for method in methods:
+        np.testing.assert_array_equal(fast.sample(p, method=method), h)
+        a = ref.sample(q, method=method, return_indices=True)
+        b = fast.sample(q, method=method, return_indices=True)
+        np.testing.assert_array_equal(a[1], b[1])
+        np.testing.assert_allclose(a[0], b[0], atol=1e-13)
+        for offset, width in [(0., .002), (-.002, .001), (.013, .003), (2., .002), (0., 10.), (0., 1e-12)]:
+            args = dict(method=method, time_offset=offset, half_width=width)
+            a, b = [g.sample_aligned(q, [.3, .5, .4], FS, **args) for g in (ref, fast)]
+            np.testing.assert_allclose(a, b, atol=1e-13)
+
+
+def test_compiled_delay_kernel():
+    pytest.importorskip("numba")
+    from diffractroom._stream_grid import _delay_kernel
+
+    shifts = np.r_[np.linspace(-2., 2., 4097), -1e5, 1e6, 1e-14, -.5 + 1e-14, .5 - 1e-14]
+    gains = np.cos(shifts)
+    ref = _delay_kernel(gains, shifts, 80)
+    fast = _delay_kernel(gains, shifts, 80, compiled=True)
+    np.testing.assert_array_equal(fast[0], ref[0])
+    np.testing.assert_allclose(fast[1], ref[1], rtol=0, atol=3e-15)
+
+
+def test_compiled_response_grid_input():
+    with pytest.raises(ValueError, match="use_numba"):
+        ResponseGrid([[0, 0, 0]], [[1]], use_numba="yes")
+    with pytest.raises(ValueError, match="float32"):
+        ResponseGrid([[0, 0, 0]], [[1]], use_numba=True)
+
+
 def test_lanczos_oblique_wave():
     x = np.arange(8) * .04
     p = np.array(np.meshgrid(x, x, x)).reshape(3, -1).T
