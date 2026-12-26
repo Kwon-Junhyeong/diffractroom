@@ -62,7 +62,14 @@ print(h.shape, arrival["kind"], round(1000 * arrival["delay"], 2))
 ```
 
 The result is `(4, 1600) d2 15.03`. Each row of `h` is a 100 ms impulse response at one microphone.
-The shortest path to the centre of the array turns at two edges (`d2`) and takes 15.03 ms.
+Sound first reaches the array centre after 15.03 ms. The shortest path bends twice (`d2`),
+once at each edge of the same door jamb.
+
+<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/doorway_path.png" width="850" alt="The 15 ms contour passes near the array centre. The orange path runs from the source along the end face of the partition to the array centre.">
+
+Each curve joins points with the same first arrival time at microphone height (0.2 m).
+The plan is rotated 90° clockwise. It includes paths beyond the 6 m limit used to
+compute the impulse responses.
 
 ## Use your own floor plan
 
@@ -95,9 +102,18 @@ When the source and microphone share a height, cut the mesh there with
 `slice_mesh(vertices, faces, z=z)`. For solid walls, cut each solid separately and
 pass the closed sections to `Room.from_wall_outlines`. For walls drawn as single
 surfaces, use `Room.from_segments` and specify the thickness. Both methods extend
-walls from floor to ceiling. A cut above a table omits it. A cut above a door can
-close the opening. Check the position of the door leaf in the mesh. The wall
-opening alone gives the full width even when part of the door is closed.
+walls from floor to ceiling. The cut height determines which objects and openings
+appear in the plan. For example, a cut above a table omits it.
+
+<img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/lab_section.png" width="850" alt="Six orange doors in the Porto laboratory model correspond to openings in the 1.4 m wall section. The 2.5 m section crosses the wall above all six doors.">
+
+The laboratory floor is at `z = 0.1 m` in the building model. At `z = 1.4 m`, the
+arrows mark six doorways. At `z = 2.5 m`, the cut crosses the wall above each door
+(orange), closing all six passages in the plan. Both sections use only the walls.
+Check doors and windows separately before treating a gap as open.
+
+Model and sections adapted from [Nuno Abreu et al., *Indoor point cloud dataset for BIM related applications*](https://doi.org/10.5281/zenodo.7948116)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
 To check whether the direct path clears a partition, call
 `mesh_first_hit(vertices, faces, source, microphones)` on the original mesh. It returns
