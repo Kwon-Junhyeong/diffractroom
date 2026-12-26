@@ -130,11 +130,13 @@ class _Scattered:
         if recorded_error is not None:
             offsets = offsets + recorded_error[closest]
         snapped = distance == 0.
-        match = np.all(_same_coordinate(recorded, points, precision, offsets), axis=1)
-        snapped |= match & (distance <= _MAX_ROUNDING * second)
-        points[snapped] = recorded[snapped]
+        match = _same_coordinate(recorded, points, precision, offsets)
+        match &= np.abs(points - recorded) <= (_MAX_ROUNDING * second)[:, None]
+        # Correct each axis before projecting onto a sloping face of the simplex.
+        np.copyto(points, recorded, where=match)
+        snapped |= match.all(axis=1)
         if snapped.all():
-            return closest[:, None], np.ones((len(points), 1))
+            return np.ascontiguousarray(closest)[:, None], np.ones((len(points), 1))
 
         delta = (points[~snapped] - self.origin) / self.scale
         q = delta @ self.basis

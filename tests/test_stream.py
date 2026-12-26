@@ -2000,19 +2000,36 @@ def test_circle_precision_per_channel():
             ResponseGrid(p, np.eye(2), layout="scattered").sample(q)
 
 
-def test_scattered_height_between_recordings():
-    p = MicArray.square([1.2, 2.3, 1.4], side=.25).positions
+@pytest.mark.parametrize("side", [.2, .25])
+def test_scattered_height_between_recordings(side):
+    p = MicArray.square([1.2, 2.3, 1.4], side=side).positions
     t = np.vstack([p, p + [0., 0., .1]])
-    q = MicArray.square([1.2, 2.3, 1.4 + 1e-9], side=np.float32(.25))
+    q = MicArray.square([1.2, 2.3, 1.4 + 1e-9], side=np.float32(side))
     grid = ResponseGrid(t, t, layout="scattered")
     h, ids = grid.sample(q, return_indices=True)
     np.testing.assert_array_equal(ids, [-1] * len(p))
-    np.testing.assert_allclose(h, q.positions, rtol=0, atol=2e-15)
+    np.testing.assert_allclose(h, p + [0., 0., 1e-9], rtol=0, atol=2e-15)
+
+
+def test_scattered_distance_near_a_vertex():
     t = [1.125, 2., 1.5] + .125 * np.array([[0, 0, 0], [1, 0, 1], [0, 1, 1], [-1, -1, 1]])
     q = MicArray.circle([1., 2., 1.5 + 1e-9], np.float32(.125), 1)
     for pos in (q, q.positions):
         with pytest.raises(ValueError, match="max_distance"):
             ResponseGrid(t, np.eye(4), layout="scattered", max_distance=.05).sample(pos)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_scattered_motion_along_a_sloping_face(sign):
+    p = [1.1, 2., 1.5] + .125 * np.array([[0, 0, 0], [0, 0, 1], [-1, 0, sign], [0, 1, 0]])
+    q = MicArray.circle([1., 2., 1.5 + 1e-9], np.float32(.1), 1)
+    for t in (p[:3], p):
+        grid = ResponseGrid(t, t, layout="scattered")
+        h, ids = grid.sample(q, return_indices=True)
+        np.testing.assert_array_equal(ids, [-1])
+        np.testing.assert_allclose(h[0], [1.1, 2., 1.5 + 1e-9], rtol=0, atol=1e-15)
+        with pytest.raises(ValueError, match="max_distance"):
+            ResponseGrid(t, t, layout="scattered", max_distance=.05).sample(q)
 
 
 def test_measured_source_configuration():
@@ -2142,7 +2159,8 @@ def test_compiled_response_grid(dtype, layout):
             np.testing.assert_allclose(a, b, atol=1e-13)
 
 
-def test_measured_playback_compiles_before_motion():
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_measured_playback_compiles_before_motion(layout):
     pytest.importorskip("numba")
     from diffractroom._numba_stream import align_rows, delay_kernel, mix_rows
 
@@ -2153,10 +2171,11 @@ def test_measured_playback_compiles_before_motion():
     p = np.stack(np.meshgrid(axis, axis, axis), -1).reshape(-1, 3)
     h = np.zeros((len(p), 441), np.float32)
     h[:, 200] = 1.
-    grid = ResponseGrid(p, h, use_numba=True)
+    grid = ResponseGrid(p, h, layout=layout, use_numba=True)
     q = .04 * np.array([[2.2, 2.3, 1.4], [2.4, 1.5, 1.6], [2.5, 1.6, .6], [2.3, .8, .7]])
     with Auralizer(fs=44100, duration=.01, cache=0) as player:
-        player.add_measured_source("s", [.8, .4, .2], [1.], grid, align=True, method="lanczos")
+        method = "lanczos" if layout == "grid" else "linear"
+        player.add_measured_source("s", [.8, .4, .2], [1.], grid, align=True, method=method)
         ready = signatures()
         assert all(ready)
         for pose in (p[:4], p[444:448] + .003, q):
