@@ -1806,6 +1806,38 @@ def test_measured_failure_preserves_simulation(background, retry):
         assert player.response("sim")["position_error"] == 0.
 
 
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_failed_second_source_leaves_first_source_unchanged(background, mixed):
+    r = Room(np.zeros((40, 40)), cell=.1, backend="numpy", use_numba=False, double_diffraction="utd",
+             max_reflections=0, diffraction_reflections=0)
+    mic = [1.48, 1., 1.]
+    src = [.2, 1., 1.]
+    other = [1.8 if background else 1.524, 1., 1.]
+    options = dict(fs=FS, duration=.01, fmax=3000)
+    pulse = np.eye(1, 80)[0]
+    with Auralizer(r, cache=2, background=background, **options) as player:
+        player.add_source("first", src, pulse)
+        player.add_source("second", other, .01 * pulse)
+        expected = r.rir(src, mic, **options) + .01 * r.rir(other, mic, **options)
+        if mixed:
+            grid = ResponseGrid([[1., 1., 1.], [2., 1., 1.]], np.eye(2, 80))
+            player.add_measured_source("rec", [.4, 1., 1.], .02 * pulse, grid)
+            expected += .02 * grid.sample(mic)
+        if background:
+            player.set_array(mic)
+            player.preload()
+        player.set_array(other)
+        with pytest.raises(ValueError, match="coincides"):
+            player.preload()
+        with pytest.raises(ValueError, match="coincides"):
+            player.step(80)
+        assert player.computed == 2 * int(background)
+        player.set_array(mic)
+        np.testing.assert_allclose(player.step(80), expected, atol=1e-12)
+        assert player.computed == 2
+
+
 def test_measured_playback_preserves_preloaded_route():
     r = room()
     poses = np.stack([MICS, MICS + [.04, 0., 0.]])

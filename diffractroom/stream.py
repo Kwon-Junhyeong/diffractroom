@@ -539,13 +539,14 @@ class Auralizer:
             raise ValueError("set_array first")
         if not self.cache_size:
             raise ValueError("preload requires a positive cache size")
-        recordings = self._sample_recordings()
+        recordings = self._prepare_block()
         for s in self._src.values():
             if "measured" in s:
                 continue
             pos = s["pos"]
             response = self._get(pos.copy(), self._mics.copy())
-            self._check_reuse(pos, response.source, response.microphones)
+            if len(self._src) == 1:
+                self._check_reuse(pos, response.source, response.microphones)
         self._store_recordings(recordings)
 
     def _regions(self, mics):
@@ -1184,7 +1185,7 @@ class Auralizer:
         if n == 0:
             return out
         updates, requests = [], []
-        recordings = self._sample_recordings()
+        recordings = self._prepare_block()
         for name, s in self._src.items():
             if "measured" in s:
                 current = recordings[name]
@@ -1192,12 +1193,13 @@ class Auralizer:
             else:
                 active, distance, running, pending = self._responses(s)
                 current, pending = self._update(s, requests, active, distance, running, pending)
-                if current is not None:
-                    self._check_reuse(s["pos"], current.response.source, current.response.microphones)
-                elif pending is not None:
-                    self._check_reuse(s["pos"], pending[1], pending[2])
-                else:
-                    self._check_pose(s["pos"])
+                if len(self._src) == 1:
+                    if current is not None:
+                        self._check_reuse(s["pos"], current.response.source, current.response.microphones)
+                    elif pending is not None:
+                        self._check_reuse(s["pos"], pending[1], pending[2])
+                    else:
+                        self._check_pose(s["pos"])
             old = s["active"]
             previous = old if current is not old else None
             samples, cursor = self._take(s, n)
@@ -1462,9 +1464,23 @@ class Auralizer:
                 return _Response(h, pos.copy(), self._mics.copy(), None, interpolated=True)
         return None
 
-    def _sample_recordings(self):
+    def _prepare_block(self):
         # A rejected position must leave the prepared route and playback cursors intact.
-        return {name: self._recording(s) for name, s in self._src.items() if "measured" in s}
+        recordings = {}
+        mics = None
+        for name, s in self._src.items():
+            if "measured" in s:
+                recordings[name] = self._recording(s)
+            elif len(self._src) > 1:
+                target = s.get("target")
+                if target is not None and target[0] is s["pos"] and target[1] is self._mics:
+                    continue
+                source = self.room._check(s["pos"], "source")
+                if mics is None:
+                    mics = self.room._array_frame(source, MicArray(self._mics))[0]
+                elif self.room._coincident(mics, source).any():
+                    raise ValueError("a microphone coincides with the source")
+        return recordings
 
     def _recording(self, s):
         sample, token = s["measured"]
