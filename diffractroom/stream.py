@@ -1,24 +1,33 @@
 """Render microphone signals in blocks as sources and receivers move."""
-import queue
 import threading
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque, namedtuple
 from concurrent.futures import Future
+from time import perf_counter
 
 import numpy as np
-from scipy.signal import fftconvolve
+from scipy.fft import irfft, next_fast_len, rfft
 
-from .room import MicArray
+from ._stream_grid import (_Grid, _GridProgress, _GridWindow, _check_method, _copy_overlap, _covers, _grid_axis,
+                           _grid_sample, _grid_weights, _in_grid, _near_first, _shared_indices)
+from .floorplan import _whole
+from .room import MicArray, _batch_size, _positive
+
+_Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token",
+                       defaults=(None, False, None, None))
+_Active = namedtuple("_Active", "response requested applied")
 
 
 class _Worker:
-    """Run submitted calls in order on a daemon thread."""
+    """Serve playback requests before continuing a grid calculation."""
 
     def __init__(self):
-        self._q = queue.SimpleQueue()
-        self._guard = threading.Lock()            # Submission and shutdown lock
+        self._q = deque()
+        self._grids = OrderedDict()
+        self._guard = threading.Condition()
         self._closed = False
-        threading.Thread(target=self._run, daemon=True).start()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
     def submit(self, fn, *args):
         """A Future of fn(*args); cancelled at once after shutdown."""
@@ -26,45 +35,91 @@ class _Worker:
         with self._guard:
             closed = self._closed
             if not closed:
-                self._q.put((fut, fn, args))
+                self._q.append((fut, fn, args))
+                self._guard.notify()
         if closed:
             _drop(fut)
         return fut
 
-    def shutdown(self):
+    def prepare(self, key, steps):
+        """Run one grid step at a time, keeping only the latest request per source."""
+        fut = Future()
+        with self._guard:
+            closed = self._closed
+            old = self._grids.pop(key, None)
+            if not closed:
+                self._grids[key] = (fut, steps)
+                self._guard.notify()
+        if old is not None:
+            _drop(old[0])
+        if closed:
+            _drop(fut)
+        return fut
+
+    def shutdown(self, wait=False):
         """Cancel the calls not yet started; one in progress finishes in the thread, and none starts after this."""
-        waiting = []
         with self._guard:
             self._closed = True
-            while True:
-                try:
-                    item = self._q.get_nowait()
-                except queue.Empty:
-                    break
-                if item is not None:
-                    waiting.append(item[0])
-            self._q.put(None)
+            waiting = [task[0] for task in self._q]
+            waiting.extend(task[0] for task in self._grids.values())
+            self._q.clear()
+            self._grids.clear()
+            self._guard.notify_all()
         for fut in waiting:
             _drop(fut)
+        if wait and threading.current_thread() is not self._thread:
+            self._thread.join()
 
     def _run(self):
         while True:
-            item = self._q.get()
-            if item is None:
-                return
-            fut, fn, args = item
             with self._guard:
-                closed = self._closed
-                start = not closed and fut.set_running_or_notify_cancel()
-            if closed:
-                _drop(fut)
-            elif start:
-                try:
-                    result = fn(*args)
-                except BaseException as e:
-                    fut.set_exception(e)
+                self._guard.wait_for(lambda: self._closed or self._q or self._grids)
+                if self._closed:
+                    return
+                key = None
+                if self._q:
+                    item = self._q.popleft()
                 else:
-                    fut.set_result(result)
+                    key, item = self._grids.popitem(last=False)
+            if key is None:
+                self._execute(*item)
+            else:
+                self._advance(key, *item)
+            del item
+
+    def _advance(self, key, fut, steps):
+        # Keep the future cancellable until all samples are ready.
+        if fut.cancelled():
+            _drop(fut)
+            return
+        try:
+            next(steps)
+        except StopIteration as done:
+            if fut.set_running_or_notify_cancel():
+                fut.set_result(done.value)
+        except BaseException as exc:
+            if fut.set_running_or_notify_cancel():
+                fut.set_exception(exc)
+        else:
+            with self._guard:
+                if not self._closed and not fut.cancelled() and key not in self._grids:
+                    self._grids[key] = (fut, steps)
+                    return
+            _drop(fut)
+
+    def _execute(self, fut, fn, args):
+        with self._guard:
+            closed = self._closed
+            start = not closed and fut.set_running_or_notify_cancel()
+        if closed:
+            _drop(fut)
+        elif start:
+            try:
+                result = fn(*args)
+            except BaseException as e:
+                fut.set_exception(e)
+            else:
+                fut.set_result(result)
 
 
 def _drop(fut):
@@ -80,6 +135,95 @@ def _position(p):
     return p.copy()
 
 
+def _blend(a, b, weight, fs):
+    """Shift both arrivals to their weighted delay before mixing the responses."""
+    n = a.h.shape[1]
+    phase = 2j * np.pi * np.fft.rfftfreq(2 * n, 1 / fs) * (b.delays - a.delays)[:, None]
+    left = np.fft.rfft(a.h, 2 * n) * np.exp(-weight * phase)
+    right = np.fft.rfft(b.h, 2 * n) * np.exp((1 - weight) * phase)
+    return np.fft.irfft((1 - weight) * left + weight * right, 2 * n)[:, :n]
+
+
+def _near_source(start, end):
+    """Test whether the relative trajectory comes within half a step of the source."""
+    step = end - start
+    length2 = np.sum(step * step, axis=1)
+    fraction = -np.sum(start * step, axis=1) / np.where(length2 > 0., length2, 1.)
+    closest = start + np.clip(fraction, 0., 1.)[:, None] * step
+    return np.any(np.sum(closest * closest, axis=1) <= .25 * length2)
+
+
+def _near_source_between(a, b):
+    return _near_source(a.microphones - a.source, b.microphones - b.source)
+
+
+def _current_grid(source, mics=None):
+    """Keep both completed windows available across a change in direction."""
+    loading = source.get("loading")
+    window = source.get("window")
+    if loading is not None and loading[0].done():
+        future, ready = loading
+        if window is not None and not future.cancelled():
+            window.target = None
+            if future.exception() is not None:
+                del source["window"], source["loading"]
+                future.result()
+            window.spare = ready[0]
+        elif not future.cancelled() and future.exception() is None:
+            old = source["grid"]
+            if old is not None and mics is not None and not _covers(ready[0], source["pos"], mics):
+                if _covers(old, source["pos"], mics):
+                    return old
+            source["grid"] = ready[0]
+        del source["loading"]
+    if window is not None and window.spare is not None:
+        if not _covers(source["grid"], source["pos"], mics) and _covers(window.spare, source["pos"], mics):
+            source["grid"], window.spare = window.spare, source["grid"]
+    return source["grid"]
+
+
+def _cancel_grid(source):
+    loading = source.pop("loading", None)
+    if loading is not None:
+        loading[0].cancel()
+
+
+def _route_links(tokens, segments):
+    # Eviction breaks a link even when a later request revisits the same pose.
+    links = {token: set() for token in tokens.values()}
+    for i, j in segments:
+        links[tokens[i]].add(tokens[j])
+        links[tokens[j]].add(tokens[i])
+    return links
+
+
+def _route_indices(poses, regions, tol, visibility=None):
+    """Yield each retained index and whether it connects to the previous one."""
+    start = 0
+    yield start, False
+    direction = None
+    for i in range(1, len(poses)):
+        step = poses[i] - poses[i - 1]
+        size = np.linalg.norm(step, axis=1).max()
+        if size == 0:
+            continue
+        unit = step / size
+        boundary = not np.array_equal(regions[i], regions[i - 1])
+        if visibility is not None and visibility[i]:
+            boundary = True
+        bend = direction is not None and np.max(np.abs(direction - unit)) > 1e-8
+        if boundary or bend or np.linalg.norm(poses[i] - poses[start], axis=1).max() > tol + 1e-9:
+            if start != i - 1:
+                yield i - 1, True
+            start = i - 1
+        if boundary or size > tol + 1e-9:
+            yield i, False
+            start = i
+        direction = unit
+    if start != len(poses) - 1:
+        yield len(poses) - 1, True
+
+
 class Auralizer:
     """Render signals for a moving microphone array.
 
@@ -93,44 +237,89 @@ class Auralizer:
         Length of the impulse responses, s.
     tol : float, optional
         Largest move before the responses are recomputed, m: of a microphone along any axis, or of a source
-        (distance).
+        (distance). A wall between positions or a change in direct visibility
+        triggers an update even for a smaller move.
     cache : int, optional
         Number of response sets kept.
     background : bool, optional
-        Compute new responses in a worker thread.
+        Compute new responses in a worker thread. Skip queued poses superseded by a move beyond tol.
+    track_paths : bool, optional
+        Retain early paths with each response, including cached responses. This uses additional memory.
+    interpolate : bool, optional
+        Interpolate early responses on a grid or between cached positions of a source or array.
+        To move both together, pass microphones to preload_source_route. Each segment must be
+        clear and at most tol metres long, with the same fraction traversed by the moving
+        source and microphones. A segment cannot cross a wall extension through
+        a diffraction edge. A joint route or a route split on visibility
+        restricts interpolation to its own segments. Requires cache >= 2 and tail=False.
+        Without a matching segment the usual update policy applies.
     **rir_kw
-        Arguments of `Room.rir` (fmax, tail, lmax, ...) but components.
+        Arguments of `Room.rir` except components and return_paths. A source_directivity
+        function applies to all sources and must stay fixed while responses are cached.
 
     Attributes
     ----------
     computed : int
-        Number of response sets computed so far (cache misses).
+        Number of response sets computed so far. A microphone grid counts calls to
+        Room.rir, a source grid counts newly computed positions.
 
     Raises
     ------
     ValueError
-        If tol is not a finite positive number, cache is negative or components is given.
+        If fs is not a positive integer, duration gives fewer than two samples, tol is
+        not finite and positive, cache is not a nonnegative integer, interpolation is
+        incompatible with the cache or tail settings, or components or return_paths is requested.
 
     Notes
     -----
     Responses are cross-faded when a source or microphone moves beyond tol.
     In background mode, playback uses the current responses until replacements are ready.
     A source is silent until its first responses arrive.
+    Exiting a context manager waits for the running calculation to finish.
     """
 
-    def __init__(self, room, fs=16000, duration=0.25, tol=0.1, cache=128, background=False, **rir_kw):
+    def __init__(self, room, fs=16000, duration=0.25, tol=0.1, cache=128, background=False, track_paths=False,
+                 interpolate=False, **rir_kw):
         if not 0 < tol < np.inf:
             raise ValueError("tol must be a finite positive number")
-        if cache < 0:
-            raise ValueError("cache must not be negative")
+        if not _whole(cache) or cache < 0:
+            raise ValueError("cache must be a nonnegative integer")
+        if not _whole(fs) or fs <= 0:
+            raise ValueError("fs must be a positive integer")
+        duration = _positive("duration", duration)
+        samples = int(fs) * duration
+        if not np.isfinite(samples) or round(samples) < 2:
+            raise ValueError("duration * fs must round to at least two samples")
+        if interpolate and (cache < 2 or rir_kw.get("tail")):
+            raise ValueError("interpolation requires cache >= 2 and tail=False")
+        self.interpolate = bool(interpolate)
+        if self.interpolate:
+            corners = room.geometry._cpos
+            if room.geometry._pinched:
+                # Diagonally touching rooms have no diffraction edge at the contact.
+                contact = np.argwhere(room.geometry.pinch)[:, ::-1] * room.cell
+                corners = np.vstack((corners, contact))
+            self._world_edges = room.to_world(corners).T
+            if room.yaw:
+                # Keep points on a wall extension on the same side after a round trip.
+                corners = corners + room._coord_tol
+            else:
+                corners = self._world_edges.T
+            self._edges = [np.unique(axis) for axis in corners.T]
+            self._oblique = bool(len(corners) and room.yaw % (np.pi / 2))
         if rir_kw.get("components"):
             raise ValueError("the signals come from the sum of the parts; components cannot be used")
+        if rir_kw.pop("return_paths", False):
+            raise ValueError("use track_paths to keep the paths of each response")
+        self.track_paths = bool(track_paths)
+        self._sample = 0
         self.room, self.fs, self.duration, self.tol = room, int(fs), float(duration), float(tol)
-        self.n_rir = max(1, int(round(self.duration * self.fs)))
+        self.n_rir = round(samples)
         self.rir_kw = rir_kw
         self.cache_size = int(cache)
         self.computed = 0
         self._cache = OrderedDict()
+        self._cache_lock = threading.Lock()
         self._lock = threading.Lock()             # Room response calculations share state
         self._pool = _Worker() if background else None
         if background:
@@ -139,12 +328,16 @@ class Auralizer:
         self._src = {}
 
     def set_array(self, positions):
-        """Set the microphone positions now.
+        """Set the microphone positions for the next block.
 
         Parameters
         ----------
         positions : array_like of shape (M, 3) or (3,), or MicArray
             Positions (x, y, z), world frame, m.
+
+        Returns
+        -------
+        None
 
         Raises
         ------
@@ -162,6 +355,8 @@ class Auralizer:
     def add_source(self, name, position, signal, loop=True):
         """Add a source playing a signal.
 
+        Replacing a signal at the same position preserves its preloaded grid and route.
+
         Parameters
         ----------
         name : hashable
@@ -171,37 +366,677 @@ class Auralizer:
         signal : array_like, shape (N,)
             Signal at fs, as recorded 1 m from the source.
         loop : bool, optional
-            Play the signal in a loop; otherwise once, then silence.
+            Repeat the signal or play it once followed by silence.
+
+        Returns
+        -------
+        None
 
         Raises
         ------
         ValueError
-            If the signal is not a 1D array with samples or the position is not three finite numbers.
+            If the signal is not a nonempty 1D array of finite samples or the position is not three finite numbers.
         """
         sig = np.asarray(signal, float)
-        if sig.ndim != 1 or not len(sig):
-            raise ValueError("the signal must be a 1D array with at least one sample")
-        self._src[name] = dict(pos=_position(position), sig=sig.copy(), loop=bool(loop), i=0,
-                               hist=np.zeros(self.n_rir - 1), h=None, pos_h=None, mics_h=None, pending=None)
+        if sig.ndim != 1 or not len(sig) or not np.isfinite(sig).all():
+            raise ValueError("the signal must be a nonempty 1D array of finite samples")
+        pos = _position(position)
+        grid = None
+        window = None
+        segments = None
+        if name in self._src:
+            if np.array_equal(self._src[name]["pos"], pos):
+                grid = _current_grid(self._src[name], self._mics)
+                window = self._src[name].get("window")
+                segments = self._src[name].get("segments")
+            self.remove_source(name)
+        self._src[name] = dict(pos=pos, sig=sig.copy(), loop=bool(loop), i=0,
+                               hist=np.zeros(self.n_rir - 1), active=None, previous=None, running=None,
+                               pending=None, grid=grid, segments=segments)
+        if window is not None:
+            self._src[name]["window"] = window
 
     def move_source(self, name, position):
-        """Move a source to a position (x, y, z), world frame, m; KeyError for a name not added, ValueError for a
-        position that is not three finite numbers."""
-        pos = _position(position)
-        self._src[name]["pos"] = pos
+        """Set a source position for the next block.
+
+        Parameters
+        ----------
+        name : hashable
+            Source name.
+        position : array_like, shape (3,)
+            World coordinates (x, y, z) in metres.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        KeyError
+            If the source is missing.
+        ValueError
+            If the position does not contain three finite coordinates.
+        """
+        self._src[name]["pos"] = _position(position)
 
     def remove_source(self, name):
-        """Remove a source; KeyError for a name not added."""
-        del self._src[name]
+        """Remove a source from playback.
 
-    def labels(self):
-        """The first sound of each source at the array centre now, from the geometry alone.
+        Parameters
+        ----------
+        name : hashable
+            Source name.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        KeyError
+            If the source is missing.
+        """
+        s = self._src.pop(name)
+        _cancel_grid(s)
+        pending = s["pending"]
+        if pending is not None:
+            pending[0].cancel()
+
+    def preload(self):
+        """Compute and cache responses at the current positions without advancing playback.
+
+        This call blocks even in background mode. Set each known array pose and
+        preload it before playback. The cache capacity counts source and array pairs.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        ValueError
+            If no array was set, caching is disabled or Room.rir rejects a position.
+        """
+        if self._mics is None:
+            raise ValueError("set_array first")
+        if not self.cache_size:
+            raise ValueError("preload requires a positive cache size")
+        for s in self._src.values():
+            pos = s["pos"]
+            response = self._get(pos.copy(), self._mics.copy())
+            self._check_reuse(pos, response.source, response.microphones)
+
+    def _regions(self, mics):
+        # Crossing the extension of a wall can change the illuminated face of its edge.
+        if self.room.yaw:
+            mics = self.room.to_grid(mics[..., :2])
+        return np.stack([np.searchsorted(edge, mics[..., i]) for i, edge in enumerate(self._edges)], axis=-1)
+
+    def preload_grid(self, name, x, y, z, *, method="linear", storage_dtype=np.float64, max_bytes=256 << 20,
+                     wait=True, window=None, lookahead=None):
+        """Prepare a grid of early responses for a fixed source.
+
+        During playback, each microphone samples the grid at its current position.
+        Grid cells touching invalid samples and positions outside the grid use the normal
+        update policy. Moving the source suspends the grid until it returns to its original
+        position. A replacement reuses coincident samples at the same source position
+        and storage precision. Sources at the same position can share a complete grid.
+        Outside the old grid, playback can use a replacement as soon as all samples
+        needed for interpolation at every microphone have been computed.
+
+        Parameters
+        ----------
+        name : hashable
+            Source added with add_source.
+        x, y : array_like
+            Increasing world coordinates in metres. Spacing must not exceed tol or the room cell size.
+            Axis-aligned wall extensions get extra samples on both sides. At oblique wall
+            extensions, playback reduces the interpolation order or computes a new response
+            to avoid mixing samples from opposite sides.
+        z : float or array_like
+            One height or increasing heights in metres, spaced by at most tol.
+        method : {"linear", "cubic", "quintic"}, optional
+            Linear along each axis by default. Cubic uses four equally spaced samples,
+            including in the outer intervals. An axis with three equally spaced samples
+            uses a quadratic. Unequal spacing or an invalid neighbour gives a linear pair.
+            Quintic uses six equally spaced samples around the interval when available
+            and otherwise follows the cubic rules.
+        storage_dtype : {numpy.float32, numpy.float64}, optional
+            Precision of stored samples, float64 by default. The room controls calculation precision.
+        max_bytes : int, optional
+            Limit for the new array. Both arrays occupy memory during replacement.
+        wait : bool, optional
+            Block until ready by default. With background=True, pass False to prepare
+            one batch at a time between playback requests. A new background request
+            for the same source supersedes the pending one.
+        window : tuple of three ints, optional
+            Maximum samples along x, y and z, including extra points near walls.
+            Set the array first. With background=True and wait=True, prepare only
+            the portion covering the array, then move it during playback. Each moving
+            axis needs at least two points. A fixed axis can have one coordinate.
+            max_bytes applies to each window. The default prepares the full grid.
+        lookahead : array_like of shape (3,), optional
+            Expected initial array displacement (dx, dy, dz) in metres. The first
+            window must cover all microphones before and after this translation.
+            Later windows follow the actual motion.
+
+        Returns
+        -------
+        int or concurrent.futures.Future
+            Size in bytes. With wait=False, call result() on the future for the size
+            or a calculation error. Playback retains the old grid while only that
+            grid covers the current positions. Cancellation or failure keeps it intact.
+
+        Raises
+        ------
+        KeyError
+            If the source is unknown.
+        ValueError
+            If interpolation is disabled, a grid option is invalid, the storage limit is
+            exceeded or wait=False is used without a background worker.
+        FloatingPointError
+            If a response is nonfinite or would overflow the requested precision.
+        """
+        return self._preload_grid(name, x, y, z, method, storage_dtype, max_bytes, False, wait, window, lookahead)
+
+    def preload_source_grid(self, name, x, y, z, *, method="linear", storage_dtype=np.float64, max_bytes=256 << 20,
+                            wait=True, window=None, lookahead=None):
+        """Prepare early responses for a moving source and the current microphone array.
+
+        Parameters
+        ----------
+        name : hashable
+            Source added with add_source.
+        x, y, z : float or array_like
+            Fixed or increasing coordinates in metres. Spacing limits follow preload_grid.
+        method : {"linear", "cubic", "quintic"}, optional
+            Interpolation along each axis, as in preload_grid.
+        storage_dtype : {numpy.float32, numpy.float64}, optional
+            Precision of the stored responses.
+        max_bytes : int, optional
+            Limit for the new array. Both arrays occupy memory during replacement.
+        wait : bool, optional
+            Block until ready by default. With background=True, pass False to prepare
+            one position at a time between playback requests.
+        window : tuple of three ints, optional
+            Maximum samples along x, y and z as in preload_grid. With background=True
+            and wait=True, prepare the portion around the source and follow it during
+            playback. The default prepares the full grid.
+        lookahead : array_like of shape (3,), optional
+            Expected initial source displacement (dx, dy, dz) in metres. The first
+            window must cover the current and expected positions. Later windows
+            follow the actual motion.
+
+        Returns
+        -------
+        int or concurrent.futures.Future
+            Size in bytes, including all channels. With wait=False, call result() on
+            the future for the size or a calculation error. Playback retains the old grid
+            while only that grid covers the current positions. Cancellation or failure keeps it intact.
+
+        Raises
+        ------
+        KeyError
+            If the source is unknown.
+        ValueError
+            If the array is unset, grid options are invalid or wait=False is used
+            without a background worker.
+        FloatingPointError
+            If a response is nonfinite or would overflow the requested precision.
+
+        Notes
+        -----
+        Each valid source position requires one Room.rir call for the whole array.
+        Coincident points are reused when the array and storage precision match.
+        Outside the old grid, playback can use a replacement as soon as all samples
+        needed for interpolation at the source have been computed.
+        The grid applies only to the microphone positions and order at submission.
+        A new background request for the same source supersedes the pending one.
+        A calculation already in progress can finish its current position.
+        """
+        return self._preload_grid(name, x, y, z, method, storage_dtype, max_bytes, True, wait, window, lookahead)
+
+    def _preload_grid(self, name, x, y, z, method, storage_dtype, max_bytes, moving_source, wait, window, lookahead):
+        if not self.interpolate:
+            raise ValueError("response grids require interpolate=True")
+        if lookahead is not None and window is None:
+            raise ValueError("lookahead requires a moving window")
+        if not wait and self._pool is None:
+            raise ValueError("wait=False requires background=True and an open worker")
+        s = self._src[name]
+        fixed = self._mics if moving_source else s["pos"]
+        if fixed is None:
+            raise ValueError("set_array first")
+        for p in np.atleast_2d(fixed):
+            self.room._check(p, "microphone" if moving_source else "source")
+        z = np.atleast_1d(np.array(z, float))
+        if z.ndim != 1 or not len(z) or not np.all((0 < z) & (z < self.room.height)):
+            raise ValueError("z must lie between the floor and ceiling")
+        if np.any(np.diff(z) <= 0) or np.any(np.diff(z) > self.tol + 1e-12):
+            raise ValueError("heights must be increasing with spacing at most tol")
+        limit = min(self.room.cell, self.tol)
+        edges = self._edges
+        if self._oblique:
+            edges = (np.empty(0),) * 2
+        elif self.room.yaw:
+            edges = self._world_edges
+        x = _grid_axis(x, edges[0], limit, allow_single=moving_source or window is not None)
+        y = _grid_axis(y, edges[1], limit, allow_single=moving_source or window is not None)
+        if window is not None:
+            if self._pool is None or not wait:
+                raise ValueError("window requires background=True and wait=True")
+            if self._mics is None:
+                raise ValueError("set_array first")
+            points = s["pos"][None, :] if moving_source else self._mics
+            window = _GridWindow((x, y, z), window, points)
+            if lookahead is not None:
+                delta = np.asarray(lookahead, float)
+                if delta.shape != (3,) or not np.isfinite(delta).all():
+                    raise ValueError("lookahead must be three finite displacements in metres")
+                points = np.vstack((points, points + delta))
+            axes = window.around(points)
+            if axes is None:
+                if lookahead is not None:
+                    raise ValueError("window must cover both the current positions and the lookahead within the grid")
+                raise ValueError("window must cover the current positions within the grid")
+            x, y, z = axes
+        _check_method(method)
+        try:
+            dtype = np.dtype(storage_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("storage_dtype must be float32 or float64") from exc
+        if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            raise ValueError("storage_dtype must be float32 or float64")
+        samples = self.n_rir * (len(fixed) if moving_source else 1)
+        size = int(len(z) * len(y) * len(x) * samples * dtype.itemsize)
+        if not isinstance(max_bytes, (int, np.integer)) or size > max_bytes:
+            raise ValueError("grid requires integer max_bytes >= %d" % size)
+        previous = None
+        ready = []
+        for source in self._src.values():
+            g = source["grid"] if "window" in source else _current_grid(source, self._mics)
+            if g is None or g.h.dtype != dtype:
+                continue
+            if g.moving_source != moving_source or not np.array_equal(fixed, g.fixed):
+                continue
+            if np.array_equal(x, g.x) and np.array_equal(y, g.y) and np.array_equal(z, g.z):
+                ready.append(g if method == g.method else g._replace(token=object(), method=method))
+                break
+            if source is s:
+                previous = g
+
+        if not ready:
+            if "window" in s:
+                s["window"].spare = None
+            steps = self._fill_grid(x, y, z, fixed, moving_source, dtype, samples, method, previous, ready, not wait)
+            if wait:
+                for _ in steps:
+                    pass
+        _cancel_grid(s)
+        s.pop("window", None)
+        if not wait:
+            if ready:
+                future = Future()
+                future.set_result(size)
+            else:
+                future = self._pool.prepare(id(s), steps)
+            s["loading"] = future, ready
+            return future
+        s["grid"] = ready[0]
+        if window is not None:
+            s["window"] = window
+        return size
+
+    def _follow_grid(self, s, interval):
+        grid, window = s["grid"], s["window"]
+        fixed, points = (self._mics, s["pos"][None, :]) if grid.moving_source else (s["pos"], self._mics)
+        if "loading" not in s:
+            window.target = None
+        old = window.target
+        focus = window.advance(grid, points if np.array_equal(fixed, grid.fixed) else None, interval)
+        if window.target is old:
+            return
+        _cancel_grid(s)
+        if window.target is not None:
+            window.spare = None
+            ready = []
+            steps = self._fill_grid(*window.target, fixed, grid.moving_source, grid.h.dtype, grid.h.shape[-1],
+                                    grid.method, grid, ready, True, focus=focus, window=window)
+            s["loading"] = self._pool.prepare(id(s), steps), ready
+
+    def _fill_grid(self, x, y, z, fixed, moving_source, dtype, samples, method, previous, ready, background,
+                   focus=None, window=None):
+        """Yield between calculations and publish only samples whose storage is complete."""
+        from itertools import chain
+
+        elapsed = deque(maxlen=5)
+        h = np.full((len(z), len(y), len(x), samples), np.nan, dtype=dtype)
+        kernel = None
+        if self.room.model.pf.use_numba:
+            from ._numba_stream import interpolate
+            kernel = interpolate
+        grid = _Grid(x, y, z, h, object(), method, kernel, fixed, moving_source)
+
+        progress = None
+        populated = False
+        rows, heights = range(len(y)), range(len(z))
+        all_cols = np.ones(len(x), dtype=bool)
+        if previous is not None:
+            ix = _shared_indices(previous.x, x)
+            iy = _shared_indices(previous.y, y)
+            iz = _shared_indices(previous.z, z)
+            new_cols = ix < 0
+            if background:
+                progress = _GridProgress(h.shape[:3])
+                cols = _near_first(previous.x, x)
+                rows = _near_first(previous.y, y)
+                heights = _near_first(previous.z, z)
+            populated = _copy_overlap(previous, h, iz, iy, ix, progress)
+            if progress is not None:
+                ready.append(grid._replace(progress=progress))
+
+        options = dict(fs=self.fs, duration=self.duration, **self.rir_kw)
+        array = MicArray(fixed) if moving_source else None
+        batch = _batch_size(options.get("channel_batch", 1))
+        if window is not None:
+            # Playback may have crossed the boundary while the worker was busy.
+            latest = window.previous
+            if latest is not None and not _in_grid(previous, latest) and _in_grid(grid, latest):
+                focus = latest
+
+        def store(row, index, source, mics):
+            # Reuse a playback response only for the same source and ordered array.
+            if focus is not None and len(mics) == len(self._mics):
+                cached = self._cached(self._key(source, mics.positions))
+                if cached is not None:
+                    with np.errstate(over="raise"):
+                        row[index] = cached.h.ravel() if np.isscalar(index) else cached.h
+                    return
+            elapsed.append(self._store_grid(row, index, source, mics, options))
+
+        needed = progress.needed(grid, focus) if progress is not None and focus is not None else {}
+        grouped = not moving_source and previous is not None and batch > 1
+        first = tuple(needed)
+        for k in chain(first, heights):
+            height = z[k]
+            pending = deque()
+            priority = needed.pop(k, None)
+            revisit = not priority and k in first
+            for j in rows:
+                reused = previous is not None and iy[j] >= 0 and iz[k] >= 0
+                fresh = progress.unfinished(k, j) if revisit else (new_cols if reused else all_cols)
+                if priority and not grouped:
+                    wanted = [i for row, i in priority if row == j]
+                    if not wanted:
+                        continue
+                    if moving_source:
+                        fresh = np.zeros(len(x), bool)
+                        fresh[wanted] = True
+                if (reused or revisit) and not fresh.any() and not (pending and j == rows[-1]):
+                    continue
+                if grouped and revisit:
+                    # Forming the batches has already identified every invalid point at this height.
+                    valid = fresh
+                else:
+                    points = np.column_stack((x, np.full(len(x), y[j]), np.full(len(x), height)))
+                    valid = np.zeros(len(x), dtype=bool)
+                    valid[fresh] = self.room._free_mask(self.room.to_grid(points[fresh]))
+                    if not moving_source:
+                        valid &= ~self.room._coincident(points, fixed)
+                    # Invalid points keep their NaNs, so cubic interpolation can fall back to linear.
+                    if progress is not None and not valid[fresh].all():
+                        progress.mark(k, j, fresh & ~valid)
+                if moving_source or grouped:
+                    indices = cols[valid[cols]] if progress is not None else np.flatnonzero(valid)
+                if moving_source:
+                    for i in indices:
+                        if self.room._coincident(fixed, points[i]).any():
+                            if progress is not None:
+                                progress.mark(k, j, i)
+                            continue
+                        store(h[k, j], i, points[i], array)
+                        populated = True
+                        if progress is not None:
+                            progress.mark(k, j, i)
+                        yield
+                    if not valid.any():
+                        yield
+                    continue
+
+                if not grouped:
+                    if valid.any():
+                        store(h[k, j], valid, fixed, MicArray(points[valid]))
+                        populated = True
+                        if progress is not None:
+                            progress.mark(k, j, valid)
+                    yield
+                    continue
+
+                # A shift along x may leave only one new receiver per row at this height.
+                pending.extend((j, i) for i in indices)
+                while len(pending) >= batch or (pending and j == rows[-1]):
+                    group = [pending.popleft() for _ in range(min(batch, len(pending)))]
+                    # Skip whole batches to preserve channel groups on the second pass.
+                    if priority and priority.isdisjoint(group):
+                        continue
+                    jj, ii = np.array(group).T
+                    mics = np.column_stack((x[ii], y[jj], np.full(len(ii), height)))
+                    store(h[k], (jj, ii), fixed, MicArray(mics))
+                    populated = True
+                    if progress is not None:
+                        progress.mark(k, jj, ii)
+                    yield
+        if not populated:
+            raise ValueError("grid contains no valid positions")
+        if kernel is not None:
+            # Compile before the first audio block.
+            _grid_sample(grid, np.array([[x[0], y[0], z[0]]]))
+        seconds = float(np.median(elapsed)) if elapsed else previous.seconds
+        ready[:] = [grid._replace(seconds=seconds)]
+        return h.nbytes
+
+    def _store_grid(self, row, index, source, array, options):
+        start = perf_counter()
+        with self._lock, np.errstate(over="raise"):
+            h = self.room.rir(source, array, **options)
+            if not np.isfinite(h).all():
+                raise FloatingPointError("grid response contains nonfinite samples")
+            row[index] = h.ravel() if np.isscalar(index) else h
+            self.computed += 1
+        return perf_counter() - start
+
+    def _array_poses(self, positions):
+        poses = np.asarray([p.positions if isinstance(p, MicArray) else p for p in positions], float)
+        if poses.ndim != 3 or not poses.size or poses.shape[2] != 3 or not np.isfinite(poses).all():
+            raise ValueError("microphone positions must contain finite [N, M, 3] coordinates")
+        if self._mics is not None and poses.shape[1] != len(self._mics):
+            raise ValueError("the number of microphones cannot change")
+        for mic in poses.reshape(-1, 3):
+            self.room._check(mic, "microphone")
+        return poses
+
+    def preload_route(self, positions, *, split_on_visibility=False):
+        """Cache early responses along a sampled array trajectory without advancing playback.
+
+        Parameters
+        ----------
+        positions : array_like of shape (N, M, 3) or sequence of MicArray
+            N poses of M microphones in metres. Add the sources before calling this method.
+            Playback uses set_array and step at each pose. The current array stays unchanged.
+        split_on_visibility : bool, optional
+            Trace direct and wall-reflected paths at every pose. Keep samples on both
+            sides of a path change. This can increase preparation time and cache use.
+
+        Returns
+        -------
+        int
+            Number of distinct poses retained per source. Turns, changes of direction and
+            crossings of wall extensions add poses. A curved route can require every pose.
+
+        Raises
+        ------
+        ValueError
+            If interpolation is disabled, there are no sources, a pose is invalid or the cache is too small.
+        """
+        if not self.interpolate or not self._src:
+            raise ValueError("preload_route requires interpolate=True and at least one source")
+        poses = self._array_poses(positions)
+        sources = {s["pos"].tobytes(): s["pos"] for s in self._src.values()}
+        for pos in sources.values():
+            self.room._check(pos, "source")
+            if np.any(np.all(poses == pos, axis=-1)):
+                raise ValueError("a microphone coincides with the source")
+        indices, segments = self._route_poses(poses, sources.values(), split_on_visibility)
+        routes = {}
+        for key, pos in sources.items():
+            tokens = {i: self._get(pos.copy(), poses[i].copy()).token for i in indices}
+            routes[key] = _route_links(tokens, segments) if split_on_visibility else None
+        for source in self._src.values():
+            source["segments"] = routes[source["pos"].tobytes()]
+        return len(indices)
+
+    def preload_source_route(self, name, positions, *, microphones=None, split_on_visibility=False):
+        """Cache early responses for a moving source and a fixed or moving array.
+
+        Call move_source and, for a moving array, set_array before each step. Preparation
+        leaves both positions and playback unchanged and waits for all selected responses.
+
+        Parameters
+        ----------
+        name : hashable
+            Source added with add_source.
+        positions : array_like, shape (N, 3)
+            Source positions in metres, in order of travel.
+        microphones : array_like of shape (N, M, 3) or sequence of MicArray, optional
+            One array pose per source position, in metres. Omit to use the current array.
+            Joint interpolation follows the last such route for this source while both
+            endpoints of a segment remain cached.
+        split_on_visibility : bool, optional
+            Trace direct and wall-reflected paths at every position. Keep samples on
+            both sides of a path change. This can increase preparation time and cache use.
+
+        Returns
+        -------
+        int
+            Number of distinct source and array pairs cached. Turns and crossings of wall extensions
+            split the trajectory into segments of at most tol between sampled positions.
+
+        Raises
+        ------
+        KeyError
+            If the source is unknown.
+        ValueError
+            If interpolation is disabled, the array is missing, the route lengths differ,
+            a position is invalid or the cache is too small.
+        """
+        if name not in self._src:
+            raise KeyError(name)
+        if not self.interpolate or (microphones is None and self._mics is None):
+            raise ValueError("preload_source_route requires interpolate=True and set_array or microphones")
+        points = np.asarray(positions, float)
+        if points.ndim != 2 or not len(points) or points.shape[1] != 3 or not np.isfinite(points).all():
+            raise ValueError("positions must contain finite [N, 3] coordinates")
+        poses = points[:, None, :]
+        if microphones is None:
+            for mic in self._mics:
+                self.room._check(mic, "microphone")
+        else:
+            arrays = self._array_poses(microphones)
+            if len(arrays) != len(points):
+                raise ValueError("provide one microphone array per source position")
+            poses = np.concatenate((poses, arrays), axis=1)
+        for pose in poses:
+            pos = pose[0]
+            self.room._check(pos, "source")
+            mics = self._mics if microphones is None else pose[1:]
+            if np.any(np.all(mics == pos, axis=1)):
+                raise ValueError("a microphone coincides with the source")
+        indices, segments = self._route_poses(poses, None, split_on_visibility)
+        tokens = {}
+        for i in indices:
+            mics = self._mics if microphones is None else poses[i, 1:]
+            tokens[i] = self._get(points[i].copy(), mics.copy()).token
+        linked = microphones is not None or split_on_visibility
+        self._src[name]["segments"] = _route_links(tokens, segments) if linked else None
+        return len(indices)
+
+    def _route_poses(self, poses, sources, split_on_visibility):
+        joint = sources is None and poses.shape[1] > 1
+        changes = None
+        if split_on_visibility:
+            limit = self.room._rir_limit(self.duration, self.rir_kw.get("lmax"))
+            changes = np.zeros(len(poses), dtype=bool)
+            previous = None
+            for i, pose in enumerate(poses):
+                if sources is None:
+                    current = self.room._specular_paths(pose[0], pose[1:] if joint else self._mics, limit)
+                else:
+                    current = tuple(self.room._specular_paths(s, pose, limit) for s in sources)
+                changes[i] = i > 0 and current != previous
+                previous = current
+        indices = _route_indices(poses, self._regions(poses), self.tol, changes)
+        unique, segments = {}, set()
+        previous = None
+        for i, linked in indices:
+            current = unique.setdefault(poses[i].tobytes(), i)
+            if linked and current != previous:
+                segments.add((previous, current))
+            previous = current
+        count = len(unique) * (1 if sources is None else len(sources))
+        if count > self.cache_size:
+            raise ValueError("route requires cache >= %d" % count)
+        return unique.values(), segments
+
+    def response(self, name, *, previous=False):
+        """Return the pose and timing of a response used in the last nonempty block.
+
+        Parameters
+        ----------
+        name : hashable
+            Source name.
+        previous : bool, optional
+            Select the outgoing response during a crossfade.
+
+        Returns
+        -------
+        dict or None
+            Source and microphone positions in metres (source, microphones), the sample indices of the
+            request and first block of use (requested, applied), and paths (PreparedPaths with track_paths,
+            otherwise None). For an interpolated response, interpolated is True and paths is None.
+            position_error is the largest Euclidean distance in metres between a source or microphone
+            and its requested position in that block. Both sides of a fade use the same target.
+            Returns None before the first response or when the requested side of a fade is absent.
+
+        Raises
+        ------
+        KeyError
+            If the source is unknown.
+        """
+        s = self._src[name]
+        active = s["previous" if previous else "active"]
+        if active is None:
+            return None
+        r = active.response
+        pos, mics = s["target"]
+        error = max(np.linalg.norm(pos - r.source), np.linalg.norm(mics - r.microphones, axis=1).max())
+        return dict(source=r.source.copy(), microphones=r.microphones.copy(), position_error=float(error),
+                    requested=active.requested,
+                    applied=active.applied, paths=r.paths, interpolated=r.interpolated)
+
+    def labels(self, *, applied=False):
+        """Geometric first arrivals at the array centre.
+
+        Parameters
+        ----------
+        applied : bool, optional
+            Use the pose of the active response, including the incoming side of a crossfade.
+            The default uses the latest positions passed to the renderer.
 
         Returns
         -------
         dict
             Per source name, the dict of `Room.first_arrival` without "modelled" ("length", "delay", "azimuth",
-            "corners", "kind"), or None when the centre cannot be reached.
+            "corners", "kind"), or None when the centre cannot be reached or no response is active in applied mode.
 
         Raises
         ------
@@ -210,11 +1045,25 @@ class Auralizer:
         """
         if self._mics is None:
             raise ValueError("set_array first")
-        c = self._mics.mean(0)
-        return {k: self.room.first_arrival(s["pos"], c, check_model=False) for k, s in self._src.items()}
+        labels = {}
+        for name, s in self._src.items():
+            if applied and s["active"] is None:
+                labels[name] = None
+                continue
+            if applied:
+                r = s["active"].response
+                pos, mics = r.source, r.microphones
+            else:
+                pos, mics = s["pos"], self._mics
+            labels[name] = self.room.first_arrival(pos, mics.mean(0), check_model=False)
+        return labels
 
     def step(self, n):
         """The next samples at the microphones.
+
+        If processing fails, no source advances. Correct the input and retry the block.
+        A failed automatic update raises its error once and leaves the last complete grid in place.
+        Call the grid method again to resume automatic updates.
 
         Parameters
         ----------
@@ -229,105 +1078,442 @@ class Auralizer:
         Raises
         ------
         ValueError
-            If no array was set or n is negative.
+            If no array was set, n is not a nonnegative integer or the requested positions are invalid.
         """
         if self._mics is None:
             raise ValueError("set_array first")
+        if not _whole(n) or n < 0:
+            raise ValueError("n must be a nonnegative integer")
         n = int(n)
-        if n < 0:
-            raise ValueError("n must not be negative")
         out = np.zeros((len(self._mics), n))
         if n == 0:
             return out
+        updates, requests = [], []
         for s in self._src.values():
-            buf = np.concatenate([s["hist"], self._take(s, n)])
-            s["hist"] = buf[len(buf) - (self.n_rir - 1):]
-            new = self._update(s)
-            if s["h"] is None:
-                if new is None:
-                    continue
-                s["h"], new = new, None
-            y = self._conv(buf, s["h"])
-            if new is not None:
+            active, distance, running, pending = self._responses(s)
+            current, pending = self._update(s, requests, active, distance, running, pending)
+            if current is not None:
+                self._check_reuse(s["pos"], current.response.source, current.response.microphones)
+            elif pending is not None:
+                self._check_reuse(s["pos"], pending[1], pending[2])
+            else:
+                self._check_pose(s["pos"])
+            old = s["active"]
+            previous = old if current is not old else None
+            samples, cursor = self._take(s, n)
+            buf = np.concatenate([s["hist"], samples])
+            updates.append((s, cursor, buf[n:], previous, current, running, pending))
+            if current is None:
+                continue
+            nfft = next_fast_len(len(buf), real=True)
+            x = rfft(buf, nfft)
+            y = self._conv(x, current.response.h, nfft, n)
+            if previous is not None:
                 w = (np.arange(n) + 0.5) / n
-                y = y * (1 - w) + self._conv(buf, new) * w
-                s["h"] = new
+                y = self._conv(x, previous.response.h, nfft, n) * (1 - w) + y * w
             out += y
+        for s, cursor, hist, previous, current, running, pending in updates:
+            s["i"], s["hist"], s["previous"], s["active"] = cursor, hist, previous, current
+            s["target"] = s["pos"], self._mics
+            s["running"], s["pending"] = running, pending
+        for s, pos, mics, grid in requests:
+            s["pending"] = (self._pool.submit(self._get, pos, mics, grid), pos, mics, self._sample)
+        for s in self._src.values():
+            if "window" in s:
+                self._follow_grid(s, n / self.fs)
+        self._sample += n
         return out
 
-    def close(self):
-        """Stop the worker without waiting for the active call and cancel queued calls.
+    def close(self, *, wait=False):
+        """Cancel queued calls and stop the worker. Later steps run synchronously.
 
-        Later steps run synchronously once the active call finishes. Context exit calls close().
+        Parameters
+        ----------
+        wait : bool, optional
+            Wait for the running call to finish. Context exit uses True.
+
+        Returns
+        -------
+        None
         """
         pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown()
         for s in self._src.values():
-            s["pending"] = None
+            s.pop("window", None)
+            if "loading" in s:
+                s["loading"][0].cancel()
+        if pool is not None:
+            pool.shutdown(wait=wait)
+        for s in self._src.values():
+            s["running"] = s["pending"] = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
-        self.close()
+        self.close(wait=True)
 
     def _take(self, s, n):
         sig, i = s["sig"], s["i"]
         if s["loop"]:
-            s["i"] = (i + n) % len(sig)
-            return sig[(i + np.arange(n)) % len(sig)]
+            return sig[(i + np.arange(n)) % len(sig)], (i + n) % len(sig)
         x = np.zeros(n)
         seg = sig[i:i + n]
         x[:len(seg)] = seg
-        s["i"] = i + n
-        return x
+        return x, i + n
 
-    def _conv(self, buf, h):
-        """The last n output samples of buf (n_rir - 1 past samples, then the n new ones) through h [M, n_rir]."""
-        return fftconvolve(buf[None, :], h, mode="valid", axes=1)
+    def _conv(self, x, h, nfft, n):
+        # Overlap-save discards the first n_rir - 1 samples affected by circular wraparound.
+        start = self.n_rir - 1
+        return irfft(rfft(h, nfft) * x, nfft)[:, start:start + n]
 
-    def _moved(self, s):
-        return (s["h"] is None or np.abs(self._mics - s["mics_h"]).max() > self.tol
-                or np.linalg.norm(s["pos"] - s["pos_h"]) > self.tol)
+    def _distance(self, s, pos, mics):
+        distance = max(np.abs(self._mics - mics).max(), np.linalg.norm(s["pos"] - pos))
+        if 0 < distance <= self.tol and not self._can_reuse(s["pos"], self._mics, pos, mics):
+            return np.inf
+        return distance
 
-    def _update(self, s):
-        """New responses for source s, or None to keep the current ones."""
-        pool = self._pool
-        if pool is None:
-            if not self._moved(s):
+    def _can_reuse(self, pos, mics, source, microphones):
+        if _near_source(mics - pos, microphones - source):
+            return False
+        a = np.vstack((pos, mics))[:, :2]
+        b = np.vstack((source, microphones))[:, :2]
+        if np.array_equal(a, b):
+            return True
+        if self.interpolate and self._oblique and not np.array_equal(self._regions(a), self._regions(b)):
+            return False
+        if not self.room.line_of_sight(a, b).all():
+            return False
+        return np.array_equal(self.room.line_of_sight(pos, mics), self.room.line_of_sight(source, microphones))
+
+    def _check_reuse(self, pos, source, microphones):
+        """A move within tol can still cross a wall or put a microphone at the source."""
+        if not np.array_equal(pos, source) or not np.array_equal(self._mics, microphones):
+            self._check_pose(pos)
+
+    def _check_pose(self, pos):
+        source = self.room._check(pos, "source")
+        self.room._array_frame(source, MicArray(self._mics))
+
+    def _sample_grid(self, grid, points, previous=(None, None, None)):
+        axes = grid.x, grid.y, grid.z
+        fixed = np.atleast_2d(grid.fixed)
+        margin = self.room._source_tol + self.tol / 2
+        near = all(np.any((axis[0] - margin <= fixed[:, i]) & (fixed[:, i] <= axis[-1] + margin))
+                   for i, axis in enumerate(axes))
+        if not self._oblique and not near:
+            return _grid_sample(grid, points, previous)
+        if not _in_grid(grid, points):
+            return None
+        while True:
+            bounds = []
+            spacing = np.zeros(len(points))
+            for i, axis in enumerate(axes if near else axes[:2]):
+                indices, _ = _grid_weights(axis, points[:, i], grid.method != "linear", previous[i],
+                                           quintic=grid.method == "quintic")
+                bounds.append(axis[indices[:, [0, -1]]])
+                if near and indices.shape[1] > 1:
+                    spacing = np.maximum(spacing, np.diff(axis[indices], axis=1).max(axis=1))
+            safe = np.ones(len(points), bool)
+            if near:
+                # The inverse-distance field can also diverge just outside the grid cell.
+                lo, hi = np.stack(bounds, axis=-1).transpose(1, 0, 2)
+                tol = self.room._source_tol + spacing[:, None] / 2
+                contains = ((lo - tol <= fixed) & (fixed <= hi + tol)).all(axis=1)
+                safe &= ~contains.any() if grid.moving_source else ~contains
+            if self._oblique:
+                x, y = bounds[:2]
+                corners = np.stack((x[:, [0, 0, 1, 1]], y[:, [0, 1, 0, 1]]), axis=-1)
+                regions = self._regions(corners)
+                safe &= np.all(regions == regions[:, :1], axis=(1, 2))
+            if safe.all():
+                return _grid_sample(grid, points, previous)
+            if grid.method == "linear":
                 return None
-            pos, mics = s["pos"].copy(), self._mics.copy()
-            h = self._get(pos, mics)
-            s["pos_h"], s["mics_h"] = pos, mics
-            return h
-        pending = s["pending"]
-        if pending is not None:
-            fut, pos, mics = pending
-            if not fut.done():
+            smaller = grid._replace(method="cubic" if grid.method == "quintic" else "linear")
+            if safe.any():
+                other = self._sample_grid(smaller, points[~safe], previous)
+                if other is None:
+                    return None
+                regular = _grid_sample(grid, points[safe], previous)
+                if regular is None:
+                    return None
+                result = np.empty((len(points), grid.h.shape[-1]))
+                result[safe], result[~safe] = regular, other
+                return result
+            grid = smaller
+
+    def _grid_response(self, grid, pos, mics, previous=None):
+        points = pos[None, :] if grid.moving_source else mics
+        h = self._sample_grid(grid, points)
+        token = grid.token
+        if h is None and grid.progress is not None and grid.method == "quintic":
+            grid = grid._replace(method="cubic")
+            h = self._sample_grid(grid, points)
+            token = object()
+        if h is None and previous is not None and grid.progress is not None and grid.method == "cubic":
+            h = self._sample_grid(grid, points, (previous.x, previous.y, previous.z))
+            # Retry the centred polynomial even if the source stops here.
+            token = object()
+        if h is None or self.room._coincident(mics, pos).any():
+            return None
+        # The fixed end was validated when the grid was prepared.
+        valid = self.room.is_free(pos) if grid.moving_source else self.room._free_mask(self.room.to_grid(mics)).all()
+        if valid:
+            h = h.reshape(len(mics), self.n_rir)
+            return _Response(h, pos.copy(), mics.copy(), None, interpolated=True, grid=token)
+
+    def _at_pose(self, source, grid, previous=None):
+        pos = source["pos"]
+        exact = self._cached(self._key(pos, self._mics))
+        if exact is not None:
+            return exact
+        if grid is not None:
+            response = self._grid_response(grid, pos, self._mics, previous)
+            if response is not None:
+                return response
+        with self._cache_lock:
+            cache = [r for r in self._cache.values()
+                     if r.delays is not None and r.microphones.shape == self._mics.shape]
+        if len(cache) < 2:
+            return None
+        links = source.get("segments")
+        if links:
+            entries = [r for r in cache if r.token in links]
+            return self._segment(pos, entries, "both", links)
+        entries = [r for r in cache if np.array_equal(r.source, pos)]
+        response = self._segment(pos, entries, "array")
+        if response is not None:
+            return response
+        entries = [r for r in cache if np.array_equal(r.microphones, self._mics)]
+        return self._segment(pos, entries, "source")
+
+    def _intermediate(self, grid, current, pos):
+        """Use the preceding grid point on a straight move while the target is loading."""
+        if grid.moving_source:
+            if not np.array_equal(current.microphones, self._mics):
                 return None
-            s["pending"] = None
-            if fut.cancelled():
+            start, end = current.source, pos
+        else:
+            if len(self._mics) != 1 or not np.array_equal(current.source, pos):
                 return None
-            h = fut.result()
-            s["pos_h"], s["mics_h"] = pos, mics
-            return h
-        if self._moved(s):
-            pos, mics = s["pos"].copy(), self._mics.copy()
-            s["pending"] = (pool.submit(self._get, pos, mics), pos, mics)
+            start, end = current.microphones[0], self._mics[0]
+        changed = np.flatnonzero(start != end)
+        if len(changed) != 1:
+            return None
+        j = changed[0]
+        axis = (grid.x, grid.y, grid.z)[j]
+        forward = end[j] > start[j]
+        i = axis.searchsorted(end[j]) - 1 if forward else axis.searchsorted(end[j], side="right")
+        if not 0 <= i < len(axis) or abs(axis[i] - end[j]) > self.tol:
+            return None
+        if not min(start[j], end[j]) < axis[i] < max(start[j], end[j]):
+            return None
+        point = end.copy()
+        point[j] = axis[i]
+        if self._oblique and not np.array_equal(self._regions(point), self._regions(end)):
+            return None
+        source, mics = (point, self._mics) if grid.moving_source else (pos, point[None, :])
+        response = self._grid_response(grid, source, mics)
+        if response is not None and self.room.line_of_sight(start, end) and not _near_source_between(current, response):
+            return response
+
+    def _segment(self, pos, entries, moving, links=None):
+        if len(entries) < 2:
+            return None
+        if moving == "both":
+            poses = np.stack([np.vstack((r.source, r.microphones)) for r in entries])
+            target = np.vstack((pos, self._mics))
+        elif moving == "source":
+            poses = np.stack([r.source for r in entries])[:, None, :]
+            target = pos[None, :]
+        else:
+            poses = np.stack([r.microphones for r in entries])
+            target = self._mics
+        delta = poses - target
+        distance = np.linalg.norm(delta, axis=2).max(axis=1)
+        region = self._regions(target)
+        same = np.all(self._regions(poses) == region, axis=(1, 2))
+        near = np.flatnonzero(same & (distance <= self.tol + 1e-9))
+        if len(near) and distance[near].min() == 0:
+            return entries[near[np.argmin(distance[near])]]
+        if len(near) < 2:
+            return None
+        near = near[np.argsort(distance[near])]
+        for k, i in enumerate(near[:-1]):
+            others = near[k + 1:]
+            spans = distance[i] + distance[others]
+            if spans[0] > self.tol + 1e-9:
+                break
+            weights = distance[i] / spans
+            w = weights[:, None, None]
+            residual = np.max(np.abs((1 - w) * delta[i] + w * delta[others]), axis=(1, 2))
+            for idx in np.flatnonzero((spans <= self.tol + 1e-9) & (residual <= 1e-9)):
+                j = others[idx]
+                a, b = entries[i], entries[j]
+                if links and b.token not in links[a.token]:
+                    continue
+                if not all(self.room.line_of_sight(x, y) for x, y in zip(poses[i], poses[j])):
+                    continue
+                if _near_source_between(a, b):
+                    continue
+                self._check_pose(pos)
+                h = _blend(a, b, weights[idx], self.fs)
+                return _Response(h, pos.copy(), self._mics.copy(), None, interpolated=True)
         return None
 
-    def _get(self, pos, mics):
+    def _responses(self, s):
+        """Keep completed responses available until all sources have rendered the block."""
+        active = s["active"]
+        distance = np.inf if active is None else self._distance(s, active.response.source, active.response.microphones)
+        for slot in ("running", "pending"):
+            pending = s[slot]
+            if pending is None:
+                continue
+            fut, pos, mics, requested = pending
+            if not fut.done():
+                if slot == "running":
+                    return active, distance, pending, s["pending"]
+                if "window" in s and fut.running():
+                    return active, distance, pending, None
+                return active, distance, None, pending
+            if not fut.cancelled():
+                try:
+                    result = fut.result()
+                except BaseException:
+                    s[slot] = None
+                    raise
+                error = self._distance(s, result.source, result.microphones)
+                if error < distance:
+                    active = _Active(result, requested, self._sample)
+                    distance = error
+        return active, distance, None, None
+
+    def _update(self, s, requests, active, distance, running, pending):
+        pool = self._pool
+        grid = _current_grid(s, self._mics)
+        loading = s.get("loading")
+        if loading is not None and loading[1] and grid is not None and not _covers(grid, s["pos"], self._mics):
+            grid = loading[1][0]
+        if grid is not None:
+            fixed = self._mics if grid.moving_source else s["pos"]
+            if not np.array_equal(fixed, grid.fixed):
+                grid = None
+        pose_distance = distance
+        if active is not None and active.response.grid is not None:
+            if grid is None or active.response.grid is not grid.token:
+                distance = np.inf
+        elif distance == 0 and active.response.interpolated:
+            # A refined route can supply an exact response while the devices are stationary.
+            exact = self._cached(self._key(s["pos"], self._mics))
+            if exact is not None:
+                return _Active(exact, self._sample, self._sample), pending
+        if self.interpolate and distance > 0:
+            previous = s["grid"] if "window" in s else None
+            if previous is not None and loading is not None and pending is not None:
+                future, pos, mics, _ = pending
+                if self._distance(s, pos, mics) > 0 and future.cancel():
+                    pending = None
+            response = self._at_pose(s, grid, previous)
+            if response is not None:
+                # A turn can bring playback back inside the prepared window.
+                if previous is not None and pending is not None and pending[0].cancel():
+                    pending = None
+                return _Active(response, self._sample, self._sample), pending
+            if (previous is not None and grid is not None and grid.progress is not None
+                    and active is not None and _covers(grid, s["pos"], self._mics)):
+                response = self._intermediate(grid, active.response, s["pos"])
+                if response is not None:
+                    return _Active(response, self._sample, self._sample), pending
+                if pose_distance <= self.tol:
+                    return active, pending
+            if active is not None and active.response.grid is not None:
+                distance = np.inf
+        if pool is None:
+            if distance <= self.tol:
+                return active, None
+            return _Active(self._get(s["pos"].copy(), self._mics.copy()), self._sample, self._sample), None
+        if pending is not None:
+            fut, pos, mics, requested = pending
+            offset = self._distance(s, pos, mics)
+            if offset <= self.tol:
+                return active, pending
+            if not fut.cancel():
+                if distance > self.tol:
+                    cached = self._lookup(s["pos"], self._mics)
+                    if cached is not None:
+                        return _Active(cached, self._sample, self._sample), pending
+                return active, pending
+        # Queue the latest pose before the worker resumes the grid after a slow response.
+        if running is not None and (loading is None or "window" not in s
+                                    or self._distance(s, running[1], running[2]) <= self.tol):
+            return active, None
+        if distance > self.tol:
+            pos, mics = s["pos"].copy(), self._mics.copy()
+            cached = self._lookup(pos, mics)
+            if cached is not None:
+                return _Active(cached, self._sample, self._sample), None
+            loading_grid = grid if "window" in s and grid is not None and grid.progress is not None else None
+            requests.append((s, pos, mics, loading_grid))
+        return active, None
+
+    def _key(self, pos, mics):
+        if self.interpolate:
+            return pos.tobytes(), mics.tobytes()
         q = self.tol / 2
-        key = (tuple(np.round(pos / q).astype(int)), tuple(np.round(mics / q).astype(int).ravel()))
-        with self._lock:
-            if key in self._cache:
+        return tuple(np.round(pos / q).astype(int)), tuple(np.round(mics / q).astype(int).ravel())
+
+    def _lookup(self, pos, mics):
+        response = self._cached(self._key(pos, mics))
+        if response is None or self.interpolate:
+            return response
+        if self._can_reuse(pos, mics, response.source, response.microphones):
+            return response
+
+    def _cached(self, key):
+        with self._cache_lock:
+            response = self._cache.get(key)
+            if response is not None:
                 self._cache.move_to_end(key)
-                return self._cache[key]
-            h = np.asarray(self.room.rir(pos, MicArray(mics), fs=self.fs, duration=self.duration, **self.rir_kw),
-                           float)
+            return response
+
+    def _arrival_delays(self, pos, mics, h):
+        # A directional null can silence a channel even when its path exists.
+        silent = ~np.any(h, axis=1)
+        if silent.any() and self.rir_kw.get("source_directivity") is None:
+            return None
+        limit = self.room._rir_limit(self.duration, self.rir_kw.get("lmax"))
+        delays = np.empty(len(mics))
+        for i, mic in enumerate(mics):
+            arrival = self.room.first_arrival(pos, mic, check_model=bool(silent[i]), lmax=limit)
+            if arrival is None or (silent[i] and arrival["model_delay"] is None):
+                return None
+            delays[i] = arrival["delay"]
+        return delays
+
+    def _get(self, pos, mics, loading_grid=None):
+        # A grid calculation may have finished while this request waited in the worker queue.
+        if loading_grid is not None:
+            response = self._grid_response(loading_grid, pos, mics)
+            if response is not None:
+                return response
+        with self._lock:
+            cached = self._lookup(pos, mics)
+            if cached is not None:
+                return cached
+            options = dict(fs=self.fs, duration=self.duration, **self.rir_kw)
+            if self.track_paths:
+                h, paths = self.room.rir(pos, MicArray(mics), return_paths=True, **options)
+            else:
+                h = self.room.rir(pos, MicArray(mics), **options)
+                paths = None
+            if not np.isfinite(h).all():
+                raise FloatingPointError("response contains nonfinite samples")
+            delays = self._arrival_delays(pos, mics, h) if self.interpolate else None
+            response = _Response(np.asarray(h, float), pos, mics, paths, delays, token=object())
             self.computed += 1
-            self._cache[key] = h
-            while len(self._cache) > self.cache_size:
-                self._cache.popitem(last=False)
-            return h
+            key = self._key(pos, mics)
+            with self._cache_lock:
+                self._cache[key] = response
+                while len(self._cache) > self.cache_size:
+                    self._cache.popitem(last=False)
+            return response
