@@ -210,8 +210,18 @@ def _mic_input(positions):
     if isinstance(positions, MicArray):
         raw = _measurement(positions.positions, "microphone positions")
         original = getattr(positions, "_original", None)
-        if original is not None and raw.dtype == float and raw.tobytes() == original[0]:
-            return raw, original[1], original[2]
+        if original is not None and raw.dtype == float and raw.nbytes == len(original[0]):
+            if raw.tobytes() == original[0]:
+                return raw, original[1], original[2]
+            if raw.ndim == 2 and raw.shape[1] == 3:
+                saved = np.frombuffer(original[0], float).reshape(raw.shape)
+                if original[2] is None:
+                    error = .5 * np.spacing(np.abs(saved).astype(original[1])).astype(float)
+                else:
+                    error = np.array(original[2])
+                error[raw != saved] = 0.
+                if error.any():
+                    return raw, raw.dtype, tuple(map(tuple, error))
     else:
         raw = _measurement(positions, "microphone positions")
     return raw, raw.dtype, None

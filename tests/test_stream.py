@@ -1992,6 +1992,21 @@ def test_mixed_centre_precision(layout):
             ResponseGrid(p, h, layout=layout).sample(MicArray.square(centre, side=.2))
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_moving_one_microphone_keeps_other_coordinates(layout):
+    p = MicArray.square([1.2, 2.3, 1.4], side=.2)
+    q = MicArray.square(np.float32([1.2, 2.3, 1.4]), side=.2)
+    grid = ResponseGrid(p, np.eye(4), layout=layout)
+    grid.sample(q)
+    q.positions[0, 0] += .05
+    h, ids = grid.sample(q, return_indices=True)
+    np.testing.assert_array_equal(ids, [-1, 1, 2, 3])
+    np.testing.assert_allclose(h[0], [.75, .25, 0., 0.], rtol=0, atol=3e-7)
+    q.positions[0, 2] = 1.4 + 1e-9
+    with pytest.raises(ValueError):
+        grid.sample(q)
+
+
 def test_circle_precision_per_channel():
     a = MicArray.circle([1., 2., 1.5], .125, 2)
     b = MicArray.circle([1., 2. + 1e-9, 1.5], np.float32(.125), 2)
