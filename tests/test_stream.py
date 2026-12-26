@@ -1961,6 +1961,36 @@ def test_interpolation_along_different_axes_in_one_batch(method):
         np.testing.assert_allclose(batch, singles, atol=1e-13)
 
 
+@pytest.mark.parametrize("method", ["linear", "cubic", "quintic", "lanczos"])
+def test_grid_roundoff_at_recorded_positions(method):
+    x = .1 + .04 * np.arange(12)
+    p = np.column_stack((x, np.ones((len(x), 2))))
+    h = np.eye(len(p), 96)
+    grid = ResponseGrid(p, h, max_distance=.02)
+    q = np.array([.34, 1., 1.])
+    for sample in (grid.sample, lambda pos, **kw: grid.sample_aligned(pos, [.2, .5, 1.], FS, **kw)):
+        out, row = sample(q, method=method, return_indices=True)
+        assert row == 6
+        np.testing.assert_array_equal(out, h[6])
+        with pytest.raises(ValueError, match="max_distance"):
+            sample(q + [1e-6, 0., 0.], method=method)
+        np.testing.assert_array_equal(sample(np.nextafter(p[-1], np.inf), method=method), h[-1])
+        with pytest.raises(ValueError, match="within"):
+            sample(p[-1] + [1e-6, 0., 0.], method=method)
+
+
+@pytest.mark.parametrize("origin,precision", [(500000., float), (1., np.float32)])
+def test_lanczos_uniform_steps_after_coordinate_rounding(origin, precision):
+    x = (origin + .02 * np.arange(12)).astype(precision)
+    p = np.column_stack((x, np.ones((len(x), 2))))
+    h = np.eye(len(p))
+    grid = ResponseGrid(p, h)
+    q = p[5] * .625 + p[6] * .375
+    d = 5.375 - np.arange(len(p))
+    w = np.where(abs(d) < 4, np.sinc(d) * np.sinc(d / 4), 0.)
+    np.testing.assert_allclose(grid.sample(q, method="lanczos"), w / w.sum(), atol=1e-8)
+
+
 def test_lanczos_oblique_wave():
     x = np.arange(8) * .04
     p = np.array(np.meshgrid(x, x, x)).reshape(3, -1).T

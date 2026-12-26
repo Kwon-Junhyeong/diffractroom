@@ -33,12 +33,26 @@ def _finite_rows(h):
 
 def _sample_axis(axis, precision):
     """Use grid indices when rounding the recorded positions perturbs a uniform step."""
-    if precision is not None and len(axis) > 2:
-        step = (axis[-1] - axis[0]) / (len(axis) - 1)
-        error = 2 * np.finfo(precision).eps * np.max(np.abs(axis))
-        if np.max(np.abs(np.diff(axis) - step)) <= min(error, _MAX_ROUNDING * step):
-            return np.arange(len(axis), dtype=float)
+    if len(axis) < 3:
+        return axis
+    step = (axis[-1] - axis[0]) / (len(axis) - 1)
+    spread = np.max(np.abs(np.diff(axis) - step))
+    if spread <= 1e-9 * step:
+        return axis
+    if precision is None:
+        with np.errstate(over="ignore"):
+            precision = np.float32 if np.array_equal(axis, axis.astype(np.float32)) else float
+    error = 2 * np.finfo(precision).eps * np.max(np.abs(axis))
+    if spread <= min(error, _MAX_ROUNDING * step):
+        return np.arange(len(axis), dtype=float)
     return axis
+
+
+def _sample_bounds(axis):
+    """Allow two floating-point steps at a node without merging close measurements."""
+    gaps = np.r_[np.inf, np.diff(axis), np.inf]
+    radius = np.minimum(2 * np.spacing(np.abs(axis)), _MAX_ROUNDING * np.minimum(gaps[:-1], gaps[1:]))
+    return axis - radius, axis + radius
 
 
 def _snap_samples(axis, query, precision):
@@ -104,8 +118,10 @@ class _Scattered:
         snapped = distance == 0.
         if precision is not None:
             match = np.all(recorded.astype(precision) == points.astype(precision), axis=1)
-            snapped |= match & (distance <= _MAX_ROUNDING * second)
-            points[snapped] = recorded[snapped]
+        else:
+            match = np.all(np.abs(recorded - points) <= 2 * np.spacing(np.abs(recorded)), axis=1)
+        snapped |= match & (distance <= _MAX_ROUNDING * second)
+        points[snapped] = recorded[snapped]
         if snapped.all():
             return closest[:, None], np.ones((len(points), 1))
 
@@ -225,6 +241,7 @@ class ResponseGrid:
             raise ValueError("positions must form a complete grid with no duplicates")
         self._rows = rows
         self._axes = axes
+        self._bounds = [_sample_bounds(axis) for axis in axes]
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
     def sample(self, positions, *, method="linear", room=None, return_indices=False):
@@ -342,12 +359,17 @@ class ResponseGrid:
             if precision is not None:
                 for axis, query in zip(self._axes, points.T):
                     _snap_samples(axis, query, precision)
+            else:
+                for axis, (lo, hi), query in zip(self._axes, self._bounds, points.T):
+                    i = np.minimum(hi.searchsorted(query), len(axis) - 1)
+                    match = (lo[i] <= query) & (query <= hi[i])
+                    query[match] = axis[i[match]]
             if not _within_axes(self._axes, points):
                 raise ValueError("positions must lie within the response grid")
             batches = self._neighbours(points, method)
         if alignment is not None:
             travel, offset, radius = alignment
-            if room is not None and precision is not None and not np.array_equal(points, requested):
+            if room is not None and not np.array_equal(points, requested):
                 invalid = np.flatnonzero(~room._free_mask(room.to_grid(requested)))
                 if len(invalid):
                     room._check(requested[invalid[0]], "microphone")
