@@ -77,12 +77,13 @@ class _Scattered:
         delta = p - self.origin
         self.scale = np.max(np.abs(delta)) or 1.
         scaled = delta / self.scale
-        _, _, basis = np.linalg.svd(scaled, full_matrices=False)
+        _, _, basis = np.linalg.svd(scaled, full_matrices=len(p) < 3)
+        self.magnitude = np.max(np.abs(p), axis=0)
         self.tol = 64 * np.finfo(float).eps
-        if precision is not None:
-            self.tol = max(self.tol, 2 * np.finfo(precision).eps)
-        axes = np.max(np.abs(scaled @ basis.T), axis=0) > self.tol
+        error = self._resolution(precision)
+        axes = np.max(np.abs(scaled @ basis.T), axis=0) > self.tol + np.abs(basis) @ error
         self.basis = basis[axes].T
+        self.normals = basis[~axes].T
         coords = scaled @ self.basis
         self.order = order
         if coords.shape[1] == 1:
@@ -99,42 +100,76 @@ class _Scattered:
             if self.mesh.coplanar.size:
                 raise ValueError("some scattered positions are too close to distinguish")
 
+    def _resolution(self, precision):
+        # Rounding occurs at the world coordinates, before translation to the grid origin.
+        return np.spacing(self.magnitude.astype(precision)).astype(float) / self.scale
+
     def neighbours(self, points, precision):
         distance, closest = self.tree.query(points)
         snapped = distance == 0.
         if precision is not None:
             recorded = self.tree.data[closest]
             match = np.all(recorded.astype(precision) == points.astype(precision), axis=1)
-            snapped |= match & (distance <= 2 * np.finfo(precision).eps * self.scale)
+            second = self.tree.query(points, k=[2])[0][:, 0]
+            snapped |= match & (distance < .25 * second)
             points[snapped] = recorded[snapped]
         if snapped.all():
             return closest[:, None], np.ones((len(points), 1))
 
-        delta = (points - self.origin) / self.scale
+        delta = (points[~snapped] - self.origin) / self.scale
         q = delta @ self.basis
-        tol = self.tol if precision is None else max(self.tol, 2 * np.finfo(precision).eps)
-        if q.shape[1] == 0 or np.any(np.abs(q @ self.basis.T - delta) > tol):
+        error = self._resolution(precision)
+        tol = self.tol + error @ np.abs(self.normals)
+        if q.shape[1] == 0 or np.any(np.abs(delta @ self.normals) > tol):
             raise ValueError("positions must lie in the measured line or plane")
         if q.shape[1] == 1:
             x = q[:, 0]
+            tol = self.tol + error @ np.abs(self.basis[:, 0])
             if np.any((x < self.line[0] - tol) | (x > self.line[-1] + tol)):
                 raise ValueError("positions must lie within the measured interval")
             ids, weights = _grid_weights(self.line, x.clip(self.line[0], self.line[-1]), False)
         else:
-            idx = self.mesh.find_simplex(q, tol=tol)
-            if np.any(idx < 0):
-                raise ValueError("positions must lie within the convex hull of the measurements")
-            transform = self.mesh.transform[idx]
-            a = np.einsum("mij,mj->mi", transform[:, :-1], q - transform[:, -1])
-            weights = np.column_stack((a, 1 - a.sum(axis=1)))
-            weights[weights < self.tol] = 0.
-            weights /= weights.sum(axis=1, keepdims=True)
-            ids = self.mesh.simplices[idx]
-        rows = self.order[ids]
-        rows[snapped] = closest[snapped, None]
-        weights[snapped] = 0.
-        weights[snapped, 0] = 1.
-        return rows, weights
+            ids, weights = self._simplex_weights(q, error)
+        if not snapped.any():
+            return self.order[ids], weights
+        rows = np.broadcast_to(closest[:, None], (len(points), ids.shape[1])).copy()
+        mix = np.zeros(rows.shape)
+        rows[~snapped] = self.order[ids]
+        mix[~snapped] = weights
+        mix[snapped, 0] = 1.
+        return rows, mix
+
+    def _barycentric(self, idx, q, error):
+        transform = self.mesh.transform[idx]
+        grad = transform[:, :-1]
+        a = np.einsum("mij,mj->mi", grad, q - transform[:, -1])
+        weights = np.column_stack((a, 1 - a.sum(axis=1)))
+        # Each gradient scales inversely with the height above the opposite face.
+        grad = np.concatenate((grad, -grad.sum(axis=1, keepdims=True)), axis=1)
+        tol = self.tol + np.abs(grad @ self.basis.T) @ error
+        valid = (weights >= -tol).all(axis=1) & (tol.sum(axis=1) < 1.)
+        weights[weights <= tol] = 0.
+        return weights, valid
+
+    def _simplex_weights(self, q, error):
+        idx = self.mesh.find_simplex(q, tol=self.tol)
+        error = error + self.tol
+        weights, valid = self._barycentric(idx, q, error)
+        missing = np.flatnonzero((idx < 0) | ~valid)
+        if len(missing):
+            # Rounded boundary points can form nearly flat cells next to a valid simplex.
+            corners = self.mesh.points[self.mesh.simplices]
+            margin = error @ np.abs(self.basis)
+            lo = corners.min(axis=1) - margin
+            hi = corners.max(axis=1) + margin
+            for i in missing:
+                candidates = np.flatnonzero(np.all((q[i] >= lo) & (q[i] <= hi), axis=1))
+                w, ok = self._barycentric(candidates, q[i], error)
+                if not ok.any():
+                    raise ValueError("positions must lie within the convex hull of the measurements")
+                best = np.argmax(np.where(ok, w.min(axis=1), -np.inf))
+                idx[i], weights[i] = candidates[best], w[best]
+        return self.mesh.simplices[idx], weights / weights.sum(axis=1, keepdims=True)
 
 
 class ResponseGrid:
@@ -307,8 +342,12 @@ class ResponseGrid:
             if self._limit is not None or check_walls:
                 i, j = np.nonzero(weights)
                 a, b = points[sl][i], self._positions[rows[i, j]]
-                if self._limit is not None and np.any(np.linalg.norm(a - b, axis=1) > self._limit):
-                    raise ValueError("a contributing microphone exceeds max_distance")
+                if self._limit is not None:
+                    magnitude = np.maximum(np.abs(a), np.abs(b))
+                    error = np.spacing(magnitude.astype(precision)).astype(float)
+                    lower = np.maximum(np.abs(a - b) - error, 0.)
+                    if np.any(np.linalg.norm(lower, axis=1) > self._limit):
+                        raise ValueError("a contributing microphone exceeds max_distance")
                 if check_walls and not np.all(room.line_of_sight(a, b)):
                     raise ValueError("cannot interpolate through a wall. Use separate grids")
             _mix_rows(self._h, rows, weights, out[sl])

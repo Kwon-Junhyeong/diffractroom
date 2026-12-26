@@ -1584,6 +1584,85 @@ def test_scattered_responses(dimension, dtype):
         grid.sample(p[0], method="cubic")
 
 
+@pytest.mark.parametrize("stored, queried", [(np.float32, float), (float, np.float32)])
+def test_scattered_positions_at_room_coordinates(stored, queried):
+    p = np.array([[1.4, 2.3, 1.4], [1.42, 2.3, 1.4], [1.4, 2.32, 1.4]])
+    grid = ResponseGrid(p.astype(stored), np.eye(3), layout="scattered", max_distance=.1)
+    np.testing.assert_array_equal(grid.sample(p.astype(queried)), np.eye(3))
+    mid = p.mean(axis=0)
+    np.testing.assert_allclose(grid.sample(mid.astype(queried)), [1 / 3] * 3, atol=2e-5)
+    with pytest.raises(ValueError, match="plane"):
+        grid.sample(mid + [0., 0., .00001])
+
+
+@pytest.mark.parametrize("stored, queried", [(np.float32, float), (float, np.float32), (float, float)])
+def test_scattered_tilted_array(stored, queried):
+    centre = np.array([2.15, 3.67, 1.44])
+    basis = np.array([[.8, .6, 0.], [-.36, .48, .8]])
+    cells = np.array([(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j])
+    p = centre + .02 * cells @ basis
+    grid = ResponseGrid(p.astype(stored), np.eye(len(p)), layout="scattered", max_distance=.02)
+    h = grid.sample(np.vstack((p, centre)).astype(queried))
+    np.testing.assert_array_equal(h[:-1], np.eye(len(p)))
+    np.testing.assert_allclose(h[-1] @ p, centre, atol=4e-7)
+    with pytest.raises(ValueError, match="plane"):
+        grid.sample(centre + [.0, .0, .0001])
+
+
+def test_scattered_measured_and_interpolated_positions():
+    from scipy.spatial.transform import Rotation
+
+    centre = np.array([1.2, 2.3, 1.4])
+    basis = Rotation.from_euler("xyz", [30, 50, 70], degrees=True).as_matrix()
+    p = centre + .02 * (np.indices((2, 2, 2)).reshape(3, -1).T - .5) @ basis
+    grid = ResponseGrid(p, np.eye(len(p)), layout="scattered", max_distance=.03)
+    h = grid.sample(np.vstack((p, centre)))
+    np.testing.assert_array_equal(h[:-1], np.eye(len(p)))
+    np.testing.assert_allclose(h[-1], grid.sample(centre))
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+@pytest.mark.parametrize("dtype", [float, np.float32])
+def test_scattered_boundary_edges(dimension, dtype):
+    from scipy.spatial.transform import Rotation
+
+    basis = Rotation.from_euler("xyz", [3, 5, 7], degrees=True).as_matrix()[:dimension]
+    cells = np.indices((5,) * dimension).reshape(dimension, -1).T - 2
+    cells = cells[cells.any(axis=1)]
+    p = ([1.2, 2.3, 1.4] + .02 * cells @ basis).astype(dtype)
+    h = np.eye(len(p))
+    grid = ResponseGrid(p, h, layout="scattered", max_distance=.011)
+    a, b = np.nonzero(np.abs(cells[:, None] - cells).sum(axis=2) == 1)
+    q = (p[a] + p[b]) / 2
+    np.testing.assert_allclose(grid.sample(q), (h[a] + h[b]) / 2, atol=2e-5)
+
+
+@pytest.mark.parametrize("y", [321, 322])
+def test_scattered_thin_triangle(y):
+    p = np.array([[0, 0, 0], [32, 64, 0], [160, y, 0]]) / 1024
+    grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.15)
+    np.testing.assert_allclose(grid.sample(p[1:].mean(axis=0)), [0., .5, .5])
+    with pytest.raises(ValueError, match="convex hull"):
+        grid.sample(p[1:].mean(axis=0) + [.000001, 0., 0.])
+
+
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_response_distance_at_limit(layout):
+    p = np.array([[1.2, 1.2, 1.4], [1.24, 1.2, 1.4]])
+    grid = ResponseGrid(p, np.eye(2), layout=layout, max_distance=.02)
+    np.testing.assert_allclose(grid.sample([1.22, 1.2, 1.4]), [.5, .5])
+    with pytest.raises(ValueError, match="max_distance"):
+        grid.sample([1.220001, 1.2, 1.4])
+
+
+def test_scattered_rounded_edge():
+    p = np.array([[1., 1.2, 1.], [1.2, 1.2, 1.], [1., 2.2, 1.]])
+    grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.101)
+    np.testing.assert_allclose(grid.sample(np.array([1.1, 1.2, 1.], "f")), [.5, .5, 0.], atol=1e-6)
+    with pytest.raises(ValueError, match="max_distance"):
+        grid.sample([1.1, 1.20001, 1.])
+
+
 def test_scattered_boundaries_and_missing_positions():
     p = np.array([[0., 0., 1.], [0., 2., 1.], [3., 0., 1.]])
     h = np.eye(3)
