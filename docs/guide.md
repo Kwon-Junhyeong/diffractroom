@@ -147,8 +147,15 @@ holds one (x, y, z) position in metres. The corresponding row of `responses` hol
 the samples recorded there. Use a common time origin and sampling rate.
 
 By default, supply every combination of x, y and z once, in any order. An axis can
-have a single coordinate. Call `grid.sample(points)` for linear interpolation or
-select `method="cubic"` or `method="quintic"` on equally spaced axes.
+have a single coordinate. Keep the original coordinate precision when loading
+measurements. Both `positions` and the requested points can be a `MicArray`.
+
+`grid.sample(points)` uses linear interpolation. On equally spaced axes you can
+also select `method="cubic"`, `"quintic"` or `"lanczos"`. Lanczos uses up to four
+recordings on each side of a point along each axis. It uses linear interpolation
+in the outermost intervals and on axes with fewer than four positions. Compare
+methods at withheld positions, especially near the boundary. Wider support can
+increase errors when the spacing is large.
 
 For missing recordings or irregular spacing, pass only the recorded positions and
 their responses to `ResponseGrid(positions, responses, layout="scattered")`.
@@ -165,7 +172,11 @@ before interpolation. Give the source position in metres and the sampling rate
 in Hz. With a room, the sampler follows the shortest path around walls. Omit
 `room` for unobstructed paths. When a room is supplied, both `sample` and
 `sample_aligned` reject interpolation across a wall between the requested point and
-a contributing microphone. Check both methods against recordings left out of the grid.
+a contributing microphone.
+
+Pass `return_indices=True` to either sampler to get `(responses, indices)`. Each
+index gives the original recording row, starting at zero. A value of `-1` means
+the sampler combined multiple recordings.
 
 ### Playback from recordings
 
@@ -177,14 +188,21 @@ Register each fixed source with `add_measured_source(name, position, signal, gri
 The mono input signal and the impulse responses in `grid` must share a sampling rate.
 Use `align=True` if the recordings have a common time reference. For each block,
 set the microphone coordinates with `set_array` and call `step`. Consecutive blocks
-crossfade between the responses at the two positions.
+crossfade between the responses at the two positions. The fade lasts one block,
+even after a large jump. `max_distance` limits spatial interpolation at each
+position. It does not limit movement between blocks.
+
+`response(name)["recording_indices"]` identifies the recordings used by each
+microphone. During a fade, `response(name, previous=True)` gives the outgoing
+response. Geometric delays in `labels` exclude the recording offset.
 
 The renderer samples the grid synchronously whenever the array moves. If a position
 falls outside the measured region, correct the position and retry the block. No
 source advances on a failed block. To mix recorded and simulated sources, supply a
 `Room` to `Auralizer` and register the simulated sources with `add_source`. The
 room provides geometry for the recordings. Synthetic reflections, source directivity
-and the diffuse tail apply only to simulated sources.
+and the diffuse tail apply only to simulated sources. The cache keeps simulated
+responses first and uses any remaining space for recordings.
 
 ## Moving sources and microphones
 
