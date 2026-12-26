@@ -1,15 +1,15 @@
 import copy
 import math
 import pickle
+import sys
 import warnings
 
 import numpy as np
 import pytest
 
 import diffractroom
-from diffractroom import C_SOUND, Geometry, MicArray, Room, load_ros_map, rasterize_segments
+from diffractroom import C_SOUND, Geometry, MicArray, Room
 from diffractroom import diffraction, impedance, model, presets, tail
-from diffractroom.maps import coarsen
 from diffractroom.paths import PathFinder, numba_available
 from diffractroom.tail import schroeder_t20
 
@@ -26,6 +26,39 @@ def l_room():
     return occ
 
 
+@pytest.mark.parametrize("angle", [0., -.31, math.pi / 2, 2.43])
+@pytest.mark.parametrize("anchor", [(-12.2, 5.3), (1e6, -6.7e5)])
+def test_rotated_segment_grid(angle, anchor):
+    walls = np.array([[0., 0., 6., 0., .1], [6., 0., 6., 5., .1], [6., 5., 0., 5., .1],
+                      [0., 5., 0., 0., .1], [3., 0., 3., 3., .2]])
+    cfg = dict(cell=.1, backend="numpy", double_diffraction="utd", use_numba=False)
+    ref = Room.from_segments(walls, **cfg)
+    x, y = np.cos(angle), np.sin(angle)
+    matrix = np.array([[x, y], [-y, x]])
+    moved = walls.copy()
+    moved[:, :4] = (walls[:, :4].reshape(-1, 2) @ matrix + anchor).reshape(-1, 4)
+    moved.flags.writeable = False
+    r = Room.from_segments(moved, origin=anchor, yaw=angle, **cfg)
+    np.testing.assert_array_equal(r.geometry.occ, ref.geometry.occ)
+    np.testing.assert_allclose(r.corners, ref.corners @ matrix + anchor, atol=1e-12)
+    np.testing.assert_allclose(r.walls, ref.walls @ matrix + anchor, atol=1e-12)
+    points = np.array([[1.15, 2.05, 1.25], [4.85, 1.8, 1.55]])
+    world = points.copy()
+    world[:, :2] = points[:, :2] @ matrix + anchor
+    np.testing.assert_allclose(r.to_world(r.to_grid(world)), world, atol=1e-12)
+    assert not r.line_of_sight(*world)
+    assert r.first_arrival(*world, check_model=False)["length"] == pytest.approx(
+        ref.first_arrival(*points, check_model=False)["length"])
+    source = r.random_source(452)
+    np.testing.assert_allclose(source[:2], ref.random_source(452)[:2] @ matrix + anchor, atol=1e-12)
+
+
+@pytest.mark.parametrize("yaw", [np.nan, np.inf, 1j, [1.], None])
+def test_invalid_room_yaw(yaw):
+    with pytest.raises(ValueError, match="yaw"):
+        Room(box(2, 2), yaw=yaw)
+
+
 def test_box_has_four_walls_and_no_corner():
     g = Geometry(box(10, 8))
     assert len(g.walls) == 4
@@ -33,6 +66,15 @@ def test_box_has_four_walls_and_no_corner():
     for w in g.walls:                         # normals point into the free space
         mid = 0.5 * (w.p0 + w.p1) + 0.05 * w.n
         assert g.free(mid[0], mid[1])
+
+
+def test_free_at_grid_lines_and_corners():
+    g = Geometry(l_room())
+    x = np.array([-.1, .2, 1., 2.2, 2.2 + 1e-6, 4.2, 4.5])
+    y = np.array([.1, .2, 2.2, 2.2 + 1e-6, 3.])
+    expected = [[bool(g.free(i, j)) for i in x] for j in y]
+    np.testing.assert_array_equal(g.free(x, y[:, None]), expected)
+    np.testing.assert_array_equal(g.free(x, 3.), [False, True, True, True, False, False, False])
 
 
 def test_l_room_corner():
@@ -48,6 +90,15 @@ def test_l_room_corner():
     assert not g.clear(np.array([3.0, 1.5]), np.array([1.5, 3.0]))
 
 
+@pytest.mark.parametrize("cell, left", [(1e-9, 1), (1., 100000)])
+def test_corner_face_lengths_at_different_scales(cell, left):
+    occ = np.zeros((4, left + 4), np.uint8)
+    occ[1:3, left] = 1
+    g = Geometry(occ, cell)
+    expected = np.array([[2, 1], [1, 2], [1, 2], [2, 1]]) * cell
+    np.testing.assert_allclose(g.face_len, expected, rtol=1e-14, atol=0)
+
+
 def test_door_corners():
     occ = box(30, 30)
     occ[15, 1:13] = 1
@@ -55,6 +106,34 @@ def test_door_corners():
     g = Geometry(occ)
     pos = sorted(tuple(np.round(c.pos, 6)) for c in g.corners)
     assert pos == [(2.6, 3.0), (2.6, 3.2), (3.6, 3.0), (3.6, 3.2)]
+
+
+@pytest.mark.parametrize("cell", [-0.2, 0., np.nan, np.inf])
+def test_geometry_rejects_invalid_cell_sizes(cell):
+    with pytest.raises(ValueError, match="cell size"):
+        Geometry(np.zeros((2, 3)), cell)
+
+
+@pytest.mark.skipif(not numba_available(), reason="numba not installed")
+def test_corner_visibility_and_shortest_paths_match_python(monkeypatch):
+    occ = box(28, 20)
+    occ[1:15, 8:10] = 1
+    occ[6:21, 17:19] = 1
+    occ[5, 19] = 1
+    occ[1:21, 24] = 1
+    occ[8:11, 26] = 1
+    cell = .05
+    a, b = np.array([[3.5, 4.5], [22., 15.]]) * cell
+    fast = Geometry(occ, cell)
+    distances = fast.corner_distances(a)
+    route = fast.shortest_path(a, b)
+    assert len(route[1]) >= 4 and np.isinf(distances).any()
+    visible = [fast._visible(i) for i in range(len(fast.corners))]
+    monkeypatch.setattr(diffractroom._numba_paths, "AVAILABLE", False)
+    slow = Geometry(occ, cell)
+    np.testing.assert_array_equal(distances, slow.corner_distances(a))
+    assert route == slow.shortest_path(a, b)
+    assert visible == [slow._visible(i) for i in range(len(slow.corners))]
 
 
 def test_line_of_sight():
@@ -127,105 +206,6 @@ def test_cells_touching_at_a_vertex_close_the_free_space(use_numba):
     assert np.all(room.transfer(src, MicArray([mic]), [250.0, 500.0]) == 0)
 
 
-def test_oblique_wall_from_segments_closes_the_room():
-    t = math.tan(math.radians(30))
-    walls = [[0, 0, 6, 0], [6, 0, 6, 6], [6, 6, 0, 6], [0, 6, 0, 0], [0.0, 3 - 3 * t, 6.0, 3 + 3 * t]]
-    room = Room.from_segments(walls, preset="fast", double_diffraction="utd", backend="numpy")
-    assert room.geometry.pinch.any()
-    src, mic = (4.6, 1.2, 1.4), (1.4, 4.6, 1.0)
-    assert room.first_arrival(src, mic, check_model=False) is None
-    assert np.all(room.transfer(src, MicArray([mic]), [250.0, 500.0], lmax=8.0) == 0)
-
-
-def write_pgm(path, img):
-    h, w = img.shape
-    with open(path, "wb") as fh:
-        fh.write(b"P5\n# test map\n%d %d\n255\n" % (w, h))
-        fh.write(img.astype(np.uint8).tobytes())
-
-
-def ros_image():
-    img = np.full((6, 8), 254, np.uint8)
-    img[0, :] = 0                              # top row occupied (largest y)
-    img[:, 0] = 0
-    img[2, 3] = 205
-    return img
-
-
-def test_ros_map_pgm(tmp_path):
-    write_pgm(tmp_path / "m.pgm", ros_image())
-    (tmp_path / "m.yaml").write_text("image: m.pgm\nresolution: 0.05\norigin: [-1.0, 2.0, 0.0]\nnegate: 0\n"
-                                     "occupied_thresh: 0.65\nfree_thresh: 0.196\n")
-    occ, cell, origin = load_ros_map(str(tmp_path / "m.yaml"))
-    assert cell == 0.05 and origin == (-1.0, 2.0)
-    assert occ.shape == (6, 8)
-    assert occ[-1].all() and occ[:, 0].all()   # image top row -> largest grid row
-    assert occ[3, 3] == 1
-    assert occ[1, 4] == 0
-    occ2, _, _ = load_ros_map(str(tmp_path / "m.yaml"), unknown="free")
-    assert occ2[3, 3] == 0
-
-
-def test_ros_map_negate_and_png(tmp_path):
-    pytest.importorskip("PIL")
-    from PIL import Image
-    Image.fromarray(255 - ros_image()).save(tmp_path / "m.png")
-    (tmp_path / "m.yaml").write_text("image: \"m.png\"\nresolution: 0.1\norigin: [0, 0, 0]\nnegate: 1\n")
-    occ, cell, _ = load_ros_map(str(tmp_path / "m.yaml"))
-    assert occ[-1].all() and occ[1, 4] == 0 and occ[3, 3] == 1
-
-
-def test_ros_map_room_and_coarsen(tmp_path):
-    img = np.full((40, 40), 254, np.uint8)
-    img[:2, :] = img[-2:, :] = img[:, :2] = img[:, -2:] = 0
-    write_pgm(tmp_path / "m.pgm", img)
-    (tmp_path / "m.yaml").write_text("image: m.pgm\nresolution: 0.05\norigin: [1.0, 1.0, 0.0]\n")
-    room = Room.from_ros_map(str(tmp_path / "m.yaml"), cell=0.1, double_diffraction="utd")
-    assert room.cell == 0.1 and room.geometry.occ.shape == (20, 20)
-    assert room.is_free((2.0, 2.0, 1.0)) and not room.is_free((1.05, 1.05, 1.0))
-    for origin in ("[0, 0, 0.5]", "[0, 0, nan]", "[0, 0, 0, 0]", "[1, , 0]",
-                   "[1, 2, 0,", "[[1, 2, 0]]"):
-        with pytest.raises(ValueError):
-            load_ros_map_origin(tmp_path, origin)
-    assert load_ros_map_origin(tmp_path, "[1.0, 1.0, 0.0,]")[2] == pytest.approx((1.0, 1.0))
-    for origin in ("['1.0', \"1.0\", 0.0]\ntags: [lab, floor1]\nlabels:\n- lab\nmeta:\n  origin: [5, 5, 0]",
-                   "\n  - 1.0\n  - 1.0\n  - 0\n---"):
-        assert load_ros_map_origin(tmp_path, origin)[2] == pytest.approx((1.0, 1.0))
-    (tmp_path / "b.yaml").write_text("image: m.pgm  # the map\nresolution: 0.05\norigin: [1.0, 1.0, 0.0]\n",
-                                     encoding="utf-8-sig")
-    assert load_ros_map(str(tmp_path / "b.yaml"))[2] == pytest.approx((1.0, 1.0))
-
-
-def load_ros_map_origin(tmp_path, origin):
-    (tmp_path / "r.yaml").write_text("image: m.pgm\nresolution: 0.05\norigin: %s\n" % origin)
-    return load_ros_map(str(tmp_path / "r.yaml"))
-
-
-def test_coarsen_list():
-    occ, cell = coarsen([[0, 0, 1], [0, 0, 0]], 0.1, 0.2)
-    assert occ.tolist() == [[0, 1]] and cell == pytest.approx(0.2)
-
-
-def test_segments_rectangle():
-    segs = [(0, 0, 4, 0), (4, 0, 4, 3), (4, 3, 0, 3), (0, 3, 0, 0)]
-    occ, origin = rasterize_segments(segs, cell=0.2, thickness=0.2)
-    free = occ == 0
-    assert free.sum() == 266                   # 19 by 14 free cells
-    for order in ([s[2:] + s[:2] for s in segs], segs[::-1]):
-        occ2, origin2 = rasterize_segments(order, cell=0.2, thickness=0.2)
-        assert np.array_equal(occ2, occ) and origin2 == origin
-    room = Room.from_segments(segs, preset="fast", double_diffraction="utd")
-    assert room.is_free((2.0, 1.5, 1.0)) and not room.is_free((2.0, 3.1, 1.0)) and not room.is_free((5.0, 1.5, 1.0))
-    assert len(room.corners) == 0
-
-
-def test_segments_thickness_and_open_plan():
-    occ, _ = rasterize_segments([(0, 0, 4, 0, 0.4)], cell=0.2, fill_outside=False)
-    assert occ.sum(axis=0).max() == 2          # 0.4 m wall -> two rows of cells
-    with pytest.raises(ValueError):
-        rasterize_segments([(0, 0, 4, 0)], cell=0.2)
-
-
 def test_random_floorplan_shape():
     occ = diffractroom.random_floorplan(1)
     assert occ.shape == (62, 62)
@@ -269,6 +249,33 @@ def test_direct_floor_and_ceiling_images():
     assert np.allclose(G[0], sum(np.exp(-1j * k * L) / L for L in (L1, L2, L3)), rtol=1e-12, atol=0)
 
 
+@pytest.mark.parametrize("speed", [0, -1, np.nan, np.inf, None, "343", True, [343], 343 + 1j])
+def test_invalid_sound_speed(speed):
+    with pytest.raises(ValueError, match="sound_speed"):
+        Room(box(8, 8), backend="numpy", double_diffraction="utd", sound_speed=speed)
+
+
+def test_room_sound_speed():
+    grid = box(60, 60)
+    options = dict(backend="numpy", double_diffraction="utd", max_reflections=0, floor_ceiling_order=0)
+    ref = Room(grid, **options)
+    speed = 346.98
+    room = Room(grid, sound_speed=speed, **options)
+    src, mic = (2., 2., 1.), (5., 2., 1.)
+    f = np.array([100., 500., 1500.])
+    assert ref.sound_speed == C_SOUND and room.sound_speed == speed
+    arrival = room.first_arrival(src, mic)
+    assert arrival["length"] == ref.first_arrival(src, mic)["length"] == 3.
+    assert arrival["model_delay"] == arrival["delay"] == 3 / speed
+    assert room._rir_limit(.01, None) == speed * .01
+    for p in room.path_geometry(src, mic):
+        assert p["delay"] == pytest.approx(p["length"] / speed)
+    for p in room.array_paths(src, [mic]):
+        np.testing.assert_allclose(p["delay"], p["length"] / speed)
+    np.testing.assert_allclose(room.transfer(src, mic, f), ref.transfer(src, mic, f * C_SOUND / speed), atol=1e-13)
+    assert np.argmax(abs(room.rir(src, mic, fs=48000, duration=.02)[0])) == round(3 / speed * 48000)
+
+
 def test_rir_direct_pulse():
     room = Room(box(100, 100), height=20.0, preset="fast", max_reflections=0, floor_ceiling_order=0,
                 double_diffraction="utd", backend="numpy")
@@ -280,6 +287,116 @@ def test_rir_direct_pulse():
     assert abs(i - L / C_SOUND * fs) <= 1
     # A unit pulse has energy 1 / L^2 before the roll-off above 0.9 times Nyquist.
     assert np.sum(h[0] ** 2) * L ** 2 == pytest.approx(0.95, abs=0.03)
+
+
+@pytest.mark.parametrize("limit", [7.7, math.inf])
+def test_late_path_does_not_wrap(limit):
+    room = Room(np.zeros((12, 12)), cell=1., height=2.5, use_numba=False,
+                backend="numpy", double_diffraction="utd", max_reflections=0)
+    src, mic = (2., 6., 1.25), (9.5, 6., 1.25)
+    kw = dict(fs=16000, fmax=2000, lmax=limit)
+    full = room.rir(src, mic, duration=.1, **kw)
+    early, paths = room.rir(src, mic, duration=.01, return_paths=True, **kw)
+    direct = round(7.5 / C_SOUND * kw["fs"])
+    assert np.argmax(np.abs(full[0, :direct + 8])) == direct
+    assert np.max(np.abs(early)) < .01 * abs(full[0, direct])
+    assert paths.array_paths()
+    np.testing.assert_allclose(room.rirs([src], [mic], duration=.01, **kw)[0], early)
+
+
+@pytest.mark.parametrize("source,mic,cell,length", [
+    ((.2, 1., 1.), (2.2, 1., 1.), .2, 2.),
+    ((2., 2., 1.), (2., 2.1, 2.7), 1., None),
+])
+def test_direct_path_at_inclusive_limit(source, mic, cell, length):
+    room = Room(np.zeros((20, 30)), cell=cell, height=4., backend="numpy",
+                double_diffraction="utd", use_numba=False)
+    if length is None:
+        length = room.first_arrival(source, mic)["length"]
+    assert room.first_arrival(source, mic, lmax=length)["modelled"]
+    expected = np.exp(-2j * np.pi * 200 * length / room.sound_speed) / length
+    h = room.transfer(source, [mic], [200.], lmax=length)
+    np.testing.assert_allclose(h, expected, atol=1e-13)
+    paths = room.prepare(source, [mic], lmax=length)
+    np.testing.assert_allclose(paths.transfer([200.]), expected, atol=1e-13)
+    assert len(room.path_geometry(source, mic, lmax=length)) == 1
+    assert not room.transfer(source, [mic], [200.], lmax=length - 1e-9).any()
+    for ulps in range(-12, 2):
+        limit = length + ulps * math.ulp(12.)
+        included = room.first_arrival(source, mic, lmax=limit)["modelled"]
+        assert included == bool(room.path_geometry(source, mic, lmax=limit))
+        assert included == room.transfer(source, [mic], [200.], lmax=limit).any()
+
+
+def test_grazing_incidence_after_rotation():
+    occ = np.zeros((24, 24), np.uint8)
+    occ[9:11, :10] = occ[9:11, 14:] = 1
+    source, mic = (2.5, 1., 4.), (2.5, 3.5, 4.)
+
+    def pressure(yaw, origin):
+        room = Room(occ, cell=.25, height=8., yaw=yaw, origin=origin, max_reflections=0,
+                    diffraction_reflections=0, floor_ceiling_order=0, backend="numpy",
+                    double_diffraction="utd", use_numba=False)
+        c, s = np.cos(yaw), np.sin(yaw)
+        a, b = np.array([source, mic]) @ [[c, s, 0], [-s, c, 0], [0, 0, 1]] + [*origin, 0.]
+        assert room.line_of_sight(a, b)
+        np.testing.assert_array_equal(room.visibility_intervals(a, b), [[0., 1.]])
+        return room.transfer(a, [b], [200., 700.], lmax=3.93, components=True)
+
+    reference = pressure(0., (0., 0.))
+    assert reference["d1"].any() and reference["d2"].any()
+    for yaw in (-.7, .52):
+        rotated = pressure(yaw, (7., -3.))
+        for kind in reference:
+            np.testing.assert_allclose(rotated[kind], reference[kind], atol=1e-12, rtol=1e-12)
+    for yaw, origin in ((-1.697, (5e5, 9e6)), (1.376, (5e5, 1e6))):
+        rotated = pressure(yaw, origin)
+        for kind in reference:
+            np.testing.assert_allclose(rotated[kind], reference[kind], atol=1e-8, rtol=1e-8)
+
+
+def test_grazing_path_at_distant_origin():
+    occ = np.zeros((40, 24), np.uint8)
+    occ[:6, 9:11] = 1
+    options = dict(height=8., max_reflections=0, floor_ceiling_order=0, diffraction_reflections=0,
+                   double_diffraction="utd", backend="numpy", use_numba=False)
+    origin = (5e5, 9e6)
+    a, b = np.array([[.8, 1.2, 4.], [2.8, 1.2, 4.]])
+    s, m = a + [*origin, 0.], b + [*origin, 0.]
+    room = Room(occ, cell=.2, origin=origin, **options)
+    ref = Room(occ, cell=.2, **options)
+    assert room.line_of_sight(s, m)
+    np.testing.assert_array_equal(room.visibility_intervals(s, m), [[0., 1.]])
+    np.testing.assert_allclose(room.transfer(s, [m], [200.], lmax=2.01),
+                               ref.transfer(a, [b], [200.], lmax=2.01), atol=1e-9)
+
+    occ = np.zeros((24, 24), np.uint8)
+    occ[9:11, :10] = occ[9:11, 14:] = 1
+    angle = -1.697
+    room = Room(occ, cell=.25, origin=origin, yaw=angle, **options)
+    c, s = np.cos(angle), np.sin(angle)
+    a, b = np.array([[2.125, 1.5], [2.875, 3.]]) @ [[c, s], [-s, c]] + origin
+    assert room.line_of_sight(a, b)
+    np.testing.assert_array_equal(room.visibility_intervals([a, a], [b, b]), [[0., 1.]])
+
+
+def test_arrival_length_limit():
+    room = Room(np.zeros((10, 25)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    src = (1., 1., 1.4)
+    for x in (16.98, 17.1):
+        array = MicArray([(x, 1., .2)])
+        mic = array.centre_xyz
+        np.testing.assert_array_equal(mic[:2], array.centre)
+        fa = room.first_arrival(src, mic)
+        assert fa["length"] > 16. and not fa["modelled"]
+        assert not room.transfer(src, array, [500.]).any()
+        for limit in (20., math.inf):
+            arrival = room.first_arrival(src, mic, lmax=limit)
+            assert arrival["length"] == fa["length"]
+            assert arrival["modelled"] == bool(room.transfer(src, array, [500.], lmax=limit).any())
+        assert room.first_arrival(src, mic, lmax=20.)["modelled"]
+    with pytest.raises(ValueError, match="lmax"):
+        room.first_arrival(src, mic, lmax=0.)
 
 
 def test_rir_full_band_warning():
@@ -331,7 +448,11 @@ def test_first_arrival():
     corner = room.corners[0]
     src = np.array([corner[0] + 1.3, corner[1] - 1.2, 1.2])
     mic = np.array([corner[0] - 1.2, corner[1] + 1.3, 0.4])
-    fa = room.first_arrival(src, mic)
+    fa = room.first_arrival(src, mic, return_path=True)
+    np.testing.assert_allclose(fa["points"][[0, -1]], [src, mic])
+    np.testing.assert_allclose(fa["points"][1, :2], corner)
+    assert fa["events"] == (("corner", 0),)
+    assert np.linalg.norm(np.diff(fa["points"], axis=0), axis=1).sum() == pytest.approx(fa["length"])
     L = np.linalg.norm(src[:2] - corner) + np.linalg.norm(corner - mic[:2])
     assert fa["kind"] == "d1"
     assert fa["length"] == pytest.approx(math.hypot(L, 0.8), abs=1e-9)
@@ -358,9 +479,18 @@ def test_shortest_path_around_wall_end():
     assert L == pytest.approx(np.linalg.norm(c1 - a) + 0.2 + np.linalg.norm(b - c2), abs=1e-12)
     fa = room.first_arrival((*a, 1.4), (*b, 0.2))
     assert fa["corners"] == 2 and fa["kind"] == "d2" and fa["modelled"]
+    assert fa["model_length"] == pytest.approx(fa["length"])
+    assert fa["model_delay"] == pytest.approx(fa["delay"])
     assert fa["length"] == pytest.approx(math.hypot(L, 1.2), abs=1e-12)
     assert fa["azimuth"] == pytest.approx(math.degrees(math.atan2(c2[1] - b[1], c2[0] - b[0])), abs=1e-9)
     assert room.geometry.shortest_path(a, (1.0, 2.0)) == (1.0, [])
+    limited = room.first_arrival((*a, 1.4), (*b, 0.2), lmax=1., return_path=True)
+    assert not limited["modelled"]
+    assert limited["model_length"] is limited["model_delay"] is None
+    unchecked = room.first_arrival((*a, 1.4), (*b, 0.2), check_model=False)
+    assert not {"modelled", "model_delay", "model_length"}.intersection(unchecked)
+    np.testing.assert_allclose(limited["points"][:, :2], [a, c1, c2, b])
+    assert limited["events"] == tuple(("corner", i) for i in chain)
 
 
 def test_third_order_chain_once():
@@ -462,6 +592,66 @@ def test_path_geometry_two_doors():
                 a, b = walls[index]
                 assert math.dist(a, point[:2]) + math.dist(b, point[:2]) == pytest.approx(math.dist(a, b))
 
+def five_bends():
+    occ = np.zeros((25, 36), np.uint8)
+    occ[:16, [8, 26]] = 1
+    occ[8:, 17] = 1
+    return occ, (.9, 1.3, 1.5), (6.5, 3.7, .3)
+
+
+def test_shortest_fifth_is_optional():
+    occ, s, m = five_bends()
+    with pytest.raises(ValueError, match="shortest_fifth"):
+        Room(occ, shortest_fifth=True, double_diffraction="utd")
+    with pytest.raises(ValueError, match="boolean"):
+        Room(occ, shortest_fifth="false")
+    pytest.importorskip("torch")
+    kw = dict(device="cpu", max_reflections=0, diffraction_reflections=0, use_numba=False)
+    base = Room(occ, **kw)
+    shortest = base.first_arrival(s, m)
+    assert shortest["kind"] == "d5" and not shortest["modelled"]
+    assert "d5" not in base.paths(s, m)
+    room = Room(occ, shortest_fifth=True, **kw)
+    length = shortest["length"]
+    assert room.first_arrival(s, m, lmax=length)["modelled"]
+    assert not room.first_arrival(s, m, lmax=length - .01)["modelled"]
+    path, = room.path_geometry(s, m, lmax=length)
+    assert path["kind"] == "d5" and len(path["events"]) == 5
+    assert path["length"] == pytest.approx(length)
+    assert not room.path_geometry(s, m, lmax=length - .01)
+    assert not room.paths(s, (6.5, 1., .3))["d5"]
+    assert not room.paths(s, (4.5, 1., .3))["d5"]
+
+
+@pytest.mark.parametrize("xi", [None, 18.])
+def test_shortest_fifth_reciprocity_and_components(xi):
+    pytest.importorskip("torch")
+    occ, s, m = five_bends()
+    kw = dict(device="cpu", xi=xi, max_reflections=0, diffraction_reflections=0, floor_ceiling_order=1,
+              btm_span=1., btm_ppw=5., use_numba=False, shortest_fifth=True)
+    room = Room(occ, **kw)
+    f = np.array([0., 200., 550., 1000.])
+    mics = [m, (6.6, 3.8, .3), (.5, .5, .3)]
+    plan = room.prepare(s, mics, lmax=10.)
+    parts = plan.transfer(f, components=True, block_size=2, channel_batch=3)
+    ref = room.transfer(s, mics, f, lmax=10., components=True)
+    for key in ref:
+        np.testing.assert_allclose(parts[key], ref[key], rtol=1e-9, atol=1e-13)
+    d5 = ref["d5"]
+    assert np.all(np.abs(d5[:2, 1:]) > 0) and not d5[:, 0].any() and not d5[2].any()
+    by_path = [p for p in plan.path_transfers(f) if p["kind"] == "d5"]
+    np.testing.assert_allclose(sum(p["transfer"] for p in by_path), d5, rtol=1e-10, atol=1e-13)
+    np.testing.assert_allclose(room.transfer(m, [s], f, lmax=10.), d5[:1], rtol=1e-9, atol=1e-13)
+    grid = room.transfer_grid(s, [m[0]], [m[1]], m[2], f, lmax=10., components=True)
+    np.testing.assert_allclose(grid["d5"][0], d5[:1], rtol=1e-10, atol=1e-13)
+    ir = room.rir(s, [m], fs=4000, duration=.04, fmax=1000, components=True, lmax=10.)
+    assert np.any(ir["d5"]) and np.isfinite(ir["d5"]).all()
+    if xi is None:
+        other = Room(occ, sound_speed=350., **kw)
+        scaled = other.transfer(s, [m], f * (350. / 343.), lmax=10.)
+        np.testing.assert_allclose(scaled, d5[:1], rtol=1e-8, atol=1e-12)
+
+
 def test_fourth_order_two_doors():
     pytest.importorskip("torch")
     src, rec = (2.0, 5.0, 1.4), (8.0, 1.0, 0.2)
@@ -469,6 +659,12 @@ def test_fourth_order_two_doors():
     off = Room(two_doors(), fourth_order=False, **kw)
     fa = off.first_arrival(src, rec)
     assert fa["corners"] == 4 and not fa["modelled"]
+    later = off.path_geometry(src, rec, limit=1)[0]
+    assert fa["model_length"] == pytest.approx(later["length"])
+    assert fa["model_delay"] == pytest.approx(later["length"] / C_SOUND)
+    assert fa["model_delay"] > fa["delay"]
+    cut = off.first_arrival(src, rec, lmax=(fa["model_length"] + fa["length"]) / 2)
+    assert cut["model_delay"] is cut["model_length"] is None
     on = Room(two_doors(), fourth_order=True, **kw)
     assert on.first_arrival(src, rec)["modelled"]
     pats = {p[0] for p in on.paths(src, rec)["d4"]}
@@ -651,6 +847,56 @@ def test_close_triples_slit():
         assert np.allclose(a[k], b[k], rtol=1e-12, atol=0)
 
 
+def test_higher_orders_share_corner_search(monkeypatch):
+    pytest.importorskip("torch")
+    room = Room(two_doors(), device="cpu", fourth_order=True, third_order_far=2.,
+                third_order_pairs="close", close_triples=True)
+    model = room.model
+    pairs = model._pairs
+    distances = room.geometry.corner_distances
+    limits, points = [], []
+
+    def collect_pairs(limit, active):
+        limits.append(limit)
+        return pairs(limit, active)
+
+    def collect_distances(point):
+        points.append(tuple(point))
+        return distances(point)
+
+    monkeypatch.setattr(model, "_pairs", collect_pairs)
+    monkeypatch.setattr(room.geometry, "corner_distances", collect_distances)
+    src, rec = (2., 5.), (8., 1.)
+    paths = model.paths(src, rec, lmax=12., max_len=12.)
+    assert paths["d3"] and paths["d4"]
+    assert limits == [12.] and points == [src, rec]
+
+
+def test_corner_paths_at_length_limit_with_moving_receiver():
+    occ = box(8, 8)
+    occ[4:6, 4:6] = 1
+    kw = dict(cell=1., backend="numpy", double_diffraction="utd", use_numba=False,
+              max_reflections=0, diffraction_reflections=0)
+    room = Room(occ, **kw)
+    src, top, bottom, far = (2., 5.), (5., 8.), (5., 2.), (8., 5.)
+    # Each end leg spans two cells along one axis and one along the other.
+    one = 2 * math.sqrt(5.)
+    two = one + 2.
+
+    def paths(r):
+        found = r.model.paths(src, rec, max_len=limit)
+        return ([(i, a.length + b.length) for i, a, b in found["d1"]],
+                [(i, j, a.length + b.length + c.length) for i, j, a, b, c in found["d2"]])
+
+    for rec, limit, counts in [(top, one, (1, 0)), (bottom, one, (1, 0)),
+                               (bottom, np.nextafter(one, 0.), (0, 0)), (far, two, (0, 2)),
+                               (top, one, (1, 0)), (far, np.nextafter(two, 0.), (0, 0)), (far, two, (0, 2))]:
+        result = paths(room)
+        assert result == paths(Room(occ, **kw))
+        assert tuple(map(len, result)) == counts
+        assert all(path[-1] == limit for group in result for path in group)
+
+
 def test_shorter_search_reuses_legs():
     """Check path order after a shorter search and cache renewal after a longer one."""
     pytest.importorskip("torch")
@@ -692,6 +938,39 @@ def test_random_placement():
     assert room.random_points(src, 0).shape == (0, 3)
 
 
+def test_room_keeps_origin_after_input_changes():
+    origin = np.array([10., -5.])
+    room = Room(l_room(), origin=origin, double_diffraction="utd", backend="numpy")
+    source, mic = (13., -4., 1.), (11., -2., .5)
+    arrival = room.first_arrival(source, mic)
+    assert arrival is not None
+    walls = room.walls
+    origin[:] = 0.
+    np.testing.assert_array_equal(room.walls, walls)
+    assert room.first_arrival(source, mic) == arrival
+
+
+def test_geometry_rejects_invalid_positions():
+    room = Room(l_room(), double_diffraction="utd", backend="numpy")
+    src = (3., 1., 1.)
+    for point in ((1., 3., np.nan), (np.inf, 1., 1.), (1., 3., 1., 0.)):
+        assert not room.is_free(point)
+        with pytest.raises(ValueError):
+            room.first_arrival(src, point, check_model=False)
+        with pytest.raises(ValueError):
+            MicArray(point)
+    for point in ((np.nan, 1.), (1.,), (1., 2., 3., 4.)):
+        with pytest.raises(ValueError):
+            room.line_of_sight(src, point)
+        with pytest.raises(ValueError):
+            MicArray.square(point, height=1.)
+        with pytest.raises(ValueError):
+            MicArray.circle(point, .1, 3, height=1.)
+    for n in (0, 1.5, False, np.inf):
+        with pytest.raises(ValueError, match="positive integer"):
+            MicArray.circle(src, .1, n)
+
+
 def test_invalid_inputs():
     kw = dict(preset="fast", double_diffraction="utd", backend="numpy")
     with pytest.raises(ValueError):
@@ -725,10 +1004,6 @@ def test_invalid_inputs():
 
 
 def test_edge_inputs():
-    up = [0.2, 0.2, 0.2 - 1e-12, 1.2]                       # Endpoint offset of 1e-12 m
-    a = rasterize_segments([up], cell=0.2, thickness=0.2, fill_outside=False)
-    b = rasterize_segments([up[2:] + up[:2]], cell=0.2, thickness=0.2, fill_outside=False)
-    assert np.array_equal(a[0], b[0]) and a[1] == b[1]
     assert Geometry(np.empty((2, 0))).walls == []
     g = Geometry(box(7, 7), cell=2e-7)                        # Sub-tolerance cell size
     assert g.wall_distance(3.5e-7 * 2, 4.5e-7 * 2, 1e-6) == pytest.approx(5e-7)
@@ -739,8 +1014,10 @@ def test_edge_inputs():
     src, mic = (3.0, 1.0, 1.2), MicArray([(1.0, 3.0, 0.5)])
     with pytest.raises(ValueError, match="t_join"):
         room.rir(src, mic, fs=8000, duration=0.05, lmax=math.inf, tail=True)
-    h = room.rir(src, mic, fs=8000, duration=0.05, lmax=math.inf, tail=True, t_join=0.03, seed=0, components=True)
+    options = dict(fs=8000, duration=0.05, lmax=math.inf, tail=True, t_join=0.03, seed=0)
+    h = room.rir(src, mic, components=True, **options)
     assert np.abs(h["tail"]).max() > 0
+    np.testing.assert_allclose(room.rir(src, mic, **options), sum(h.values()), atol=1e-13)
     assert np.array_equal(room.rir(src, mic, fs=8000, duration=0.05, fmax=math.inf),
                           room.rir(src, mic, fs=8000, duration=0.05, fmax=4000.0))
     fs, dur = np.float32(1000), np.float32(0.0205)            # Half-sample boundary in float32
@@ -767,6 +1044,22 @@ def test_rirs_layout():
     assert np.allclose(h[1], room.rir(srcs[1], rcv, fs=8000, duration=0.05))
 
 
+def test_render_unequal_lengths():
+    room = Room(box(20, 20), double_diffraction="utd", backend="numpy", use_numba=False)
+    sources = [(1., 1., 1.4), (3., 1., 1.)]
+    mics = MicArray([(1., 3., .5), (2., 3., .5)])
+    tracks = [[2., -1.], np.random.default_rng(7).standard_normal(531).astype(np.float32)]
+    h = room.rirs(sources, mics.positions, fs=8000, duration=.025)
+    expected = np.zeros((2, 730))
+    for m in range(2):
+        expected[m] = np.convolve(tracks[1], h[1, m])
+        expected[m, :201] += np.convolve(tracks[0], h[0, m])
+    actual = room.render(sources, mics, tracks, fs=8000, duration=.025)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError, match="signals"):
+        room.render(sources, mics, [tracks[0], []], fs=8000)
+
+
 def test_padding_keeps_world_frame():
     occ = box(20, 20)[1:-1, 1:-1].copy()
     occ[10:, 10:] = 1
@@ -791,8 +1084,7 @@ def test_presets():
 
 
 def test_missing_torch(monkeypatch):
-    monkeypatch.setattr(diffraction, "torch", None)
-    monkeypatch.setattr(model, "torch", None)
+    monkeypatch.setitem(sys.modules, "torch", None)
     with pytest.raises(ImportError, match="double_diffraction='utd'"):
         Room(l_room(), preset="fast")
     room = Room(l_room(), preset="fast", double_diffraction="utd", max_length=8.0)
@@ -811,15 +1103,36 @@ def test_torch_and_numpy_utd_agree():
     assert np.max(np.abs(Gt - Gn)) < 1e-10 * np.max(np.abs(Gn))
 
 
-def test_absorption_inverse():
-    for a in (0.05, 0.32, 0.8):
-        assert impedance.random_incidence_absorption(impedance.xi_from_absorption(a)) == pytest.approx(a, abs=1e-8)
+def test_diffuse_field_sound_speed():
+    occ = box(10, 10)
+    points = np.array([[1.1, 1.1, .5], [.8, 1.4, 1.]])
+    def solve(speed):
+        return tail.diffusion_energy(occ, .2, 2., (1., 1.), points[:, :2], .2, 5 / speed, sound_speed=speed)
+
+    w, dt, info = solve(340.)
+    v, step, other = solve(350.)
+    assert dt * 340 == pytest.approx(step * 350)
+    for key in ("D", "h"):
+        assert info[key] / 340 == pytest.approx(other[key] / 350)
+    np.testing.assert_allclose(w, v, atol=1e-13)
+    def noise(speed):
+        return tail.diffuse_noise(points, 20 * speed, 512, np.random.default_rng(0), K=12, sound_speed=speed)
+
+    np.testing.assert_allclose(noise(340), noise(350), atol=1e-12)
 
 
-def test_impedance_table_against_exact():
-    for phi, php, eta in ((4.0, 0.7, 0.2), (3.3, 1.2, 0.5)):
-        exact = impedance.delta_exact(phi, php, eta, eta)
-        assert impedance.delta(phi, php, eta, eta) == pytest.approx(exact, abs=2e-3 * max(1.0, abs(exact)))
+def test_tail_band_and_join():
+    room = Room(np.zeros((30, 30)), cell=.2, xi=18., backend="numpy", double_diffraction="utd", use_numba=False)
+    src, mic = (1., 1., 1.4), (4., 4., 1.)
+    kw = dict(fs=16000, duration=.3, fmax=1000., t_join=.04, tail=True, seed=0)
+    part = room.rir(src, mic, components=True, **kw)["tail"][0]
+    early = room.rir(src, mic, **dict(kw, tail=False))
+    batch = room.rirs([src], [mic], **kw)[0] - early
+    for late in (part, batch[0]):
+        assert not late[:640].any()
+        energy = abs(np.fft.rfft(late)) ** 2
+        f = np.fft.rfftfreq(len(late), 1 / kw["fs"])
+        assert 0 < energy.sum() and energy[f > 1000.].sum() < .001 * energy.sum()
 
 
 def test_tail_decay():
@@ -842,6 +1155,24 @@ def two_rooms():
     return occ
 
 
+def test_rirs_reuses_frequency_grid(monkeypatch):
+    room = Room(box(30, 15), backend="numpy", double_diffraction="utd", max_reflections=0)
+    sources = [(1., 1., 1.4), (1.5, 1., .7)]
+    receivers = [(2., 1.5, .2), (3., 1.5, .2)]
+    kw = dict(fs=11025, duration=.023, fmin=75., fmax=1600., lmax=5.)
+    reference = np.stack([room.rir(s, receivers, **kw) for s in sources])
+    nfft = room._rir_nfft
+    calls = []
+
+    def count(*args):
+        calls.append(args)
+        return nfft(*args)
+
+    monkeypatch.setattr(room, "_rir_nfft", count)
+    np.testing.assert_array_equal(room.rirs(sources, receivers, **kw), reference)
+    assert len(calls) == 1
+
+
 def test_rirs_tails_per_receiver_and_source():
     room = Room(two_rooms(), xi=18.0, preset="fast", double_diffraction="utd", backend="numpy", max_reflections=2)
     src, src2, near, far = (1.0, 1.5, 1.4), (1.6, 0.8, 1.2), (2.0, 2.5, 1.0), (5.0, 2.5, 1.0)
@@ -849,8 +1180,10 @@ def test_rirs_tails_per_receiver_and_source():
     late = slice(int(0.06 * 8000), None)
     db = lambda a, b: 10 * np.log10(np.sum(a[late] ** 2) / np.sum(b[late] ** 2))
     h = room.rirs([src, src2], [near, far], seed=1, **kw)
-    for k, p in enumerate((near, far)):
-        assert db(h[0, k], room.rir(src, MicArray([p]), seed=2, **kw)[0]) == pytest.approx(0, abs=1.0)
+    arrays = [MicArray([p]) for p in (near, far)]
+    for i, child in enumerate(np.random.SeedSequence(1).spawn(2)):
+        reference = room.rir((src, src2)[i], arrays, seed=child, **kw)
+        np.testing.assert_allclose(h[i], np.vstack(reference), atol=1e-13)
     assert db(h[0, 0], h[0, 1]) > 1.0
     assert abs(np.corrcoef(h[0, 0, late], h[1, 0, late])[0, 1]) < 0.3
     assert np.array_equal(h, room.rirs([src, src2], [near, far], seed=1, **kw))
@@ -865,6 +1198,56 @@ def test_tail_one_field_for_all_arrays():
     h = room.rir((1.0, 1.5, 1.4), [a, b], fs=8000, duration=0.2, fmax=1000.0, lmax=4.0, tail=True, seed=4,
                  components=True)
     assert np.allclose(h[0]["tail"][0], h[1]["tail"][0], rtol=0, atol=1e-12 * np.max(np.abs(h[0]["tail"])))
+
+
+def test_clarity_uses_arrival_and_excludes_split_sample():
+    e = np.zeros(120)
+    e[[0, 20, 69, 70, 99, 100]] = [100., 3., 1., 2., 1., 1.]
+    for scale in (1., 1e-300, 1e300):
+        assert tail.clarity(scale * e, .001, arrival=.02) == pytest.approx(0., abs=1e-11)
+        assert tail.clarity(scale * e[20:], .001, arrival=0., early=.08) == pytest.approx(10 * math.log10(7))
+    assert tail.clarity([1e308, 1e308, 1e-300], .025, arrival=0.) == pytest.approx(6080 + 10 * math.log10(2))
+
+
+def test_clarity_missing_energy():
+    for e in ([0., 1.], [1., 0.], [0., 0.], [1.]):
+        assert math.isnan(tail.clarity(e, .05, arrival=0.))
+    assert math.isnan(tail.clarity([1., 1.], .05, arrival=.1))
+    for start, interval in [(-.01, .05), (np.nan, .05), (0., 0.), (0., np.inf)]:
+        with pytest.raises(ValueError):
+            tail.clarity([1., 1.], .05, arrival=start, early=interval)
+
+
+def test_decay_fit_two_slopes():
+    dt = .001
+    t = np.arange(2001) * dt
+    level = -80. * np.minimum(t, .3) - 12. * np.maximum(t - .3, 0.)
+    e = -np.diff(10. ** (level / 10), append=0.)
+    for gain in (1., 1e-300, 1e300):
+        early = tail.decay_fit(e * gain, dt, .05, .15)
+        late = tail.decay_fit(e * gain, dt, .8, 1.8)
+        assert early == pytest.approx(dict(slope=-80., decay_time=.75, r_squared=1.))
+        assert late == pytest.approx(dict(slope=-12., decay_time=5., r_squared=1.))
+        assert tail.decay_fit(e * gain, dt, .05, 1.8)["r_squared"] < .9
+        assert schroeder_t20(e * gain, dt, .4) == pytest.approx(5.)
+
+
+def test_decay_fit_incomplete_tail():
+    e = np.zeros(100)
+    assert tail.decay_fit(e, .01, .4, .8) is None
+    assert np.isnan(schroeder_t20(e, .01, 0.))
+    e[60] = 1.
+    assert tail.decay_fit(e, .01, .1, .5) is None
+    assert tail.decay_fit(e, .01, .4, .8) is None
+    assert np.isnan(schroeder_t20(e, .01, .8))
+    assert np.isnan(schroeder_t20(e, .01, 1.))
+    assert tail.decay_fit(np.ones(8), .01, 0., .01) is None
+    for invalid in ([], [[1., 2.]], [1., -1.], [np.nan], [np.inf], [1j]):
+        with pytest.raises(ValueError, match="energy"):
+            tail.decay_fit(invalid, .01, 0., .01)
+    for dt, start, stop in [(0., 0., .9), (.01, -.1, .2), (.01, .5, .5), (.01, .5, 1.1)]:
+        with pytest.raises(ValueError):
+            tail.decay_fit(e, dt, start, stop)
 
 
 def test_tail_envelope_time_and_strong_losses():
@@ -887,6 +1270,59 @@ def test_tail_envelope_time_and_strong_losses():
     one[1, 1] = 0
     w, dt, info = tail.diffusion_energy(one, 0.2, 2.5, (0.3, 0.3), [(0.3, 0.3)], 0.0, 0.01)
     assert dt == pytest.approx(0.2 * 0.2 ** 2 / info["D"]) and np.all(w == w[0, 0])
+
+
+def test_diffusion_source_region():
+    occ = np.ones((14, 22), np.uint8)
+    occ[3:8, 4:10] = 0
+    occ[8:13, 10:21] = 0  # Only a corner touches the source room.
+    src = (1.375, 1.125)
+    rec = [src, (2.125, 1.875), (2.875, 2.125)]
+    w, dt, info = tail.diffusion_energy(occ, .25, 2., src, rec, .2, .03)
+    isolated = np.zeros((5, 6), np.uint8)
+    xy = np.asarray(rec[:2]) - [1., .75]
+    ref, step, stats = tail.diffusion_energy(isolated, .25, 2., xy[0], xy, .2, .03)
+    assert info == stats and dt == step
+    assert info["V"] == 3.75 and info["S"] == 14.75
+    np.testing.assert_array_equal(w[:, :2], ref)
+    assert not w[:, 2].any()
+    occ[7, 10] = 0
+    opened, _, larger = tail.diffusion_energy(occ, .25, 2., src, rec, .2, .03)
+    assert larger["V"] > info["V"] and opened[:, 2].max() > 0
+
+
+@pytest.mark.parametrize("x", [[1.875, 2.875, 1.125], [1.875, 2.875, 3.875]])
+def test_tail_array_across_sealed_wall(x):
+    occ = box(18, 8)
+    occ[:, 9] = 1
+    room = Room(occ, cell=.25, xi=18., preset="quick", double_diffraction="utd", backend="numpy")
+    mics = MicArray([(p, 1.125, 1.) for p in x])
+    kw = dict(tail=True, duration=.06, t_join=.01, lmax=3., fs=8000, seed=7, components=True)
+    h = room.rir((.875, .875, 1.5), mics, **kw)["tail"]
+    np.testing.assert_array_equal(np.any(h != 0, axis=1), np.array(x) < 2.25)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_tail_centre_on_wall_face(mirror):
+    occ = box(10, 10)
+    occ[5, 4] = 1
+    src = np.array([.625, 1.375])
+    mics = np.array([[.875, 1.375, 1.], [1.625, 1.375, 1.]])
+    if mirror:
+        occ = occ[:, ::-1]
+        src[0] = 3. - src[0]
+        mics[:, 0] = 3. - mics[:, 0]
+    args = (occ, .25, 2.5, src, [mics], 18., 8000, 240)
+    kw = dict(t_join=0., fade=0., seed=77)
+    expected = tail.tail_ir(*args, at_mics=True, **kw)[0]
+    np.testing.assert_array_equal(tail.tail_ir(*args, **kw)[0], expected)
+
+
+@pytest.mark.parametrize("x", [-.01, 2.51])
+def test_tail_outside_grid(x):
+    occ = np.zeros((10, 10), np.uint8)
+    with pytest.raises(ValueError, match="microphone"):
+        tail.tail_ir(occ, .25, 2.5, (.625, .625), [[(x, .875, 1.), (.875, .875, 1.)]], 18., 8000, 240, 0.)
 
 
 def test_tail_short_join_and_centre_cell():

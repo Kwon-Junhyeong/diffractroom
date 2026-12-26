@@ -95,12 +95,18 @@ def test_prepared_sweeps(backend, monkeypatch):
     for size in (0, -1, 1.5, True):
         with pytest.raises(ValueError, match="block_size"):
             prepared.transfer(freqs, block_size=size)
+        with pytest.raises(ValueError, match="channel_batch"):
+            prepared.transfer(freqs, channel_batch=size)
     for size in (-1, 1.5, True, None):
         with pytest.raises(ValueError, match="cache_bytes"):
             prepared.transfer(freqs, cache_bytes=size)
     with pytest.raises(ValueError, match="limit"):
         prepared.path_transfers(freqs, limit=0)
     actual, info = prepared.transfer(freqs, block_size=2, components=True, profile=True)
+    batched = prepared.transfer(freqs, block_size=2, components=True, channel_batch=3)
+    for k, expected in reference.items():
+        np.testing.assert_allclose(batched[k], expected, atol=1e-12, rtol=1e-10)
+    assert not prepared.transfer([0., .5], channel_batch=4).any()
     assert info["backend"] == backend and info["search"] == "python"
     assert info["output_bytes"] == sum(v.nbytes for v in reference.values())
     assert info["prepare_seconds"] >= 0 and info["transfer_seconds"] >= 0
@@ -144,6 +150,83 @@ def test_four_corner_first_arrival():
         arrival = room.first_arrival(source, mic)
         assert arrival["corners"] == 4
         assert bool(arrival["modelled"]) == close
+
+
+@pytest.mark.parametrize("limit", [3., 12.])
+def test_source_directivity_floor_and_ceiling(limit):
+    room = Room(np.zeros((10, 10)), cell=1., height=3., max_reflections=0, floor_ceiling_order=1,
+                backend="numpy", double_diffraction="utd", use_numba=False)
+    s = np.array([5., 5., 1.])
+    mics = np.array([[5., 5., 1.5], [6., 5., 1.5]])
+    f = np.array([225., 330., 770.])
+
+    def pattern(d, hz):
+        np.testing.assert_allclose(np.linalg.norm(d, axis=1), 1.)
+        return (1 + d[:, 2:3] + .2 * d[:, :1]) * (1 + .2j * hz / 1000)
+
+    # Reflect the receivers instead of the source to get the outgoing directions.
+    images = [1.5, -1.5, 4.5, -4.5, 7.5, -7.5, 10.5]
+    expected = np.zeros((2, len(f)), complex)
+    for i, (x, y, _) in enumerate(mics):
+        for z in images:
+            v = [x, y, z] - s
+            length = np.linalg.norm(v)
+            if length <= limit:
+                gain = pattern(v[None, :] / length, f)[0]
+                expected[i] += gain * np.exp(-2j * np.pi * f * length / C_SOUND) / length
+    opts = dict(lmax=limit, source_directivity=pattern)
+    np.testing.assert_allclose(room.transfer(s, mics, f, channel_batch=2, **opts), expected, atol=1e-13)
+    np.testing.assert_allclose(room.transfer_grid(s, [5., 6.], [5.], 1.5, f, **opts)[0], expected, atol=1e-13)
+    row, = room.path_transfers(s, mics, f, **opts)
+    np.testing.assert_allclose(row["transfer"], expected, atol=1e-13)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_source_directivity_at_first_leg(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    opts = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(door_grid(), height=40., device="cpu", backend=backend, use_numba=False, xi=18., btm_span=.25, **opts)
+    source = (4.5, 4.5, 20.)
+    mics = MicArray.square((6.775, 7.6, 20.))
+    f = np.array([500., 0., 250., 500.])
+    paths = room.prepare(source, mics, lmax=12.)
+
+    def pattern(d, hz):
+        return .6 + .2 * d[:, :1] - .1 * d[:, 1:2] + .3j * d[:, 1:2] * hz / 500.
+
+    full = paths.path_transfers(f)
+    weighted = paths.path_transfers(f, source_directivity=pattern)
+    assert any(p["kind"] != "spec" and p["events"][0][0] == "wall" for p in full)
+    expected = np.zeros((len(mics), len(f)), complex)
+    for p, q in zip(full, weighted, strict=True):
+        mask = p["present"]
+        delta = p["points"][mask, 1] - p["points"][mask, 0]
+        assert (np.linalg.norm(delta, axis=1) > 0).all()
+        d = delta / np.linalg.norm(delta, axis=1)[:, None]
+        expected[mask] += pattern(d, f) * p["transfer"][mask]
+        np.testing.assert_allclose(q["transfer"][mask], pattern(d, f) * p["transfer"][mask], atol=1e-13)
+        assert not q["transfer"][~mask].any()
+    for batch in (1, 4):
+        h = paths.transfer(f, source_directivity=pattern, channel_batch=batch, block_size=2)
+        np.testing.assert_allclose(h, expected, atol=1e-12, rtol=1e-9)
+    np.testing.assert_allclose(paths.transfer(f), sum(p["transfer"] for p in full), atol=1e-12)
+
+
+def test_source_directivity_response_and_input():
+    room = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    s = [3., 3., 1.]
+    mics = [[4., 3., 1.], [2., 3., 1.]]
+    opts = dict(lmax=1.5, fs=8000, duration=.02)
+    ref = room.rir(s, mics, **opts)
+    opts["source_directivity"] = lambda d, f: (1 + d[:, 0]) / 2
+    expected = ref.copy()
+    expected[1] = 0
+    np.testing.assert_allclose(room.rir(s, mics, **opts, return_paths=True)[0], expected)
+    np.testing.assert_allclose(room.rirs([s], mics, **opts)[0], expected)
+    for bad in (1, lambda d, f: np.inf, lambda d, f: np.zeros((len(d), 3)), lambda d, f: "loud"):
+        with pytest.raises(ValueError, match="source_directivity"):
+            room.transfer(s, mics, [300., 800.], source_directivity=bad)
 
 
 def test_direct_path_height_images():
@@ -224,13 +307,51 @@ def test_array_paths_length_cut_and_limit():
         room.array_paths(src, [mics[0], src])
 
 
+def test_channel_order_and_empty_paths(monkeypatch):
+    room = Room(np.zeros((10, 10)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    src = (5., 5., 1.)
+    mics = MicArray([(6., 5., .7), (1., 1., .7), (6., 5., .7), (6., 5., 1.2), (7., 6., 1.2)])
+    f = [0., 120., 520.]
+    expected = room.transfer(src, mics, f, lmax=4.)
+    evaluate = room.model._transfer_channels
+    sizes = []
+
+    def one_row(freqs, zs, zr, channels, *args, **kw):
+        sizes.append(len(channels))
+        return evaluate(freqs, zs, zr, channels, *args, chunk_elems=len(freqs), **kw)
+
+    monkeypatch.setattr(room.model, "_transfer_channels", one_row)
+    actual = room.transfer(src, mics, f, lmax=4., channel_batch=8)
+    assert sizes == [3, 2]
+    assert not actual[1].any()
+    np.testing.assert_allclose(actual, expected, atol=1e-13)
+    h = room.rir(src, mics, fs=4000, duration=.02, lmax=4.)
+    batched, paths = room.rir(src, mics, fs=4000, duration=.02, lmax=4., channel_batch=3, return_paths=True)
+    components = room.rir(src, mics, fs=4000, duration=.02, lmax=4., components=True)
+    np.testing.assert_allclose(sum(components.values()), h, atol=1e-13)
+    np.testing.assert_allclose(batched, h, atol=1e-13)
+    np.testing.assert_allclose(paths.transfer(f, channel_batch=3), expected, atol=1e-13)
+
+
+def test_microphone_mask_matches_individual_checks():
+    occ = np.zeros((9, 8))
+    occ[3:6, 4] = 1
+    room = Room(occ, cell=.25, origin=(-.75, -.5), use_numba=False)
+    x = .25 + np.array([0., -2e-6, -5e-7, .125, .25, .25 + 2e-6])
+    y = [.25, .5, 1. + 5e-7, 1.25, 2.]
+    z = [0., 1., room.height]
+    points = np.stack(np.meshgrid(x, y, z), axis=-1).reshape(-1, 3)
+    expected = [room.is_free(p) for p in points]
+    np.testing.assert_array_equal(room._free_mask(room.to_grid(points)), expected)
+
+
 def test_transfer_grid_matches_individual_microphones():
     room = Room(door_grid(), device="cpu", use_numba=False)
     src = (4.5, 4.5, 1.4)
     x, y, z = [6.8, 3., 6.], [7.6, 6.1], .2
     f = [250., 700.]
     grid = room.transfer_grid(src, x, y, z, f, lmax=8.)
-    parts = room.transfer_grid(src, x, y, z, f, lmax=8., components=True)
+    parts = room.transfer_grid(src, x, y, z, f, lmax=8., components=True, channel_batch=3)
     assert set(parts) == {"spec", "d1", "d2", "d3", "d4"}
     assert grid.shape == (2, 3, 2)
     np.testing.assert_allclose(sum(parts.values()), grid)
