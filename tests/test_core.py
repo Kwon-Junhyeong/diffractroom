@@ -986,6 +986,27 @@ def test_reflected_triples_at_a_wall_step():
     assert not Room(occ, reflected_triples=True, third_order_far=.08, **options).paths(src, mics[0])["d3"]
 
 
+def test_reflected_triples_distance_threshold():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    s, m = [.425, .68, 1.25], [1.175, .839999, 1.25]
+    for pad in [1, 5]:
+        walls = np.pad(occ, ((1, 1), (pad, 1)), constant_values=1)
+        for far, count in [(.1 - 1e-9, 0), (.1, 0), (.1 + 1e-9, 3)]:
+            room = Room(walls, origin=(-pad * .02, -.02), cell=.02, device="cpu",
+                        reflected_triples=True, max_length=1.31, third_order_far=far)
+            assert len(room.paths(s, m)["d3"]) == count
+    m = [1.175, .61, 1.25]
+    args = dict(cell=.02, device="cpu", reflected_triples=True)
+    rows = Room(occ, **args).paths(s, m)["d3"]
+    length = min(sum(g.length for g in legs) for _, _, legs in rows)
+    for cut, count in [(length, 1), (length - 1e-9, 0)]:
+        room = Room(occ, max_length=cut, **args)
+        assert len(room.paths(s, m)["d3"]) == len(room.paths(m, s)["d3"]) == count
+
+
 def test_reflected_triples_require_reflections_and_btm():
     for kw in (dict(double_diffraction="utd"), dict(third_order=False), dict(third_order_reflections=0),
                dict(diffraction_reflections=0)):

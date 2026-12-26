@@ -159,6 +159,7 @@ class Model:
         self.match_reflection_order = bool(match_reflection_order)
         self.sound_speed = _sound_speed(sound_speed)
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
+        self._length_tol = 8 * math.ulp(geo.cell * max(geo.occ.shape))
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
         self.btm, self.btm_near, self.btm_span = bool(btm), btm_near, btm_span
@@ -214,7 +215,7 @@ class Model:
 
     def _far(self, lg):
         """Test whether the leg meets the distance threshold for a UTD corner."""
-        return lg.length >= self.d3_far
+        return lg.length >= self.d3_far - self._length_tol
 
     def _along(self, ca, cb, lg):
         A, B = self.g.corners[ca], self.g.corners[cb]
@@ -293,7 +294,7 @@ class Model:
         nC = len(self.g.corners)
         DS, DR, dist = bounds
         short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
-        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and lg.length >= self.d3_far]
+        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and self._far(lg)]
         mid = lambda a, b: self._mid_legs(a, b, Lp)
         has_to = np.array([bool(to_c[c]) for c in range(nC)])
         has_from = np.array([bool(from_c[c]) for c in range(nC)])
@@ -369,11 +370,11 @@ class Model:
             close = [[] for _ in self.g.corners]
             for ca, (x, y) in zip(active, P):
                 dist = np.hypot(P[:, 0] - x, P[:, 1] - y)
-                for j in np.flatnonzero(dist < self.d3_far):
+                for j in np.flatnonzero(dist < self.d3_far - self._length_tol):
                     cb = active[j]
                     if cb != ca:
                         close[ca] += [(cb, lg) for lg in self._mid_legs(ca, cb, Lp)
-                                      if not lg.walls and lg.length < self.d3_far]
+                                      if not lg.walls and not self._far(lg)]
             self._close_key, self._close = key, close
         return self._close
 
@@ -385,7 +386,7 @@ class Model:
         nC = len(self.g.corners)
         DS, DR, dist = bounds
         short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
-        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and lg.length >= self.d3_far]
+        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and self._far(lg)]
         close = self._close_links(Lp, active)
         t3, t4 = [], []
         for ca in range(nC):
@@ -428,13 +429,13 @@ class Model:
         """A wall reflection connects two visits to one end of a shared face."""
         out = []
         for a, b, middle in pairs:
-            if not self._along(a, b, middle) or middle.length >= self.d3_far:
+            if not self._along(a, b, middle) or self._far(middle):
                 continue
             if not to_c[a] or not from_c[b]:
                 continue
             for corner in (a, b):
                 for loop in self._mid_legs(corner, corner, limit):
-                    if len(loop.walls) != 1 or loop.length >= self.d3_far:
+                    if len(loop.walls) != 1 or self._far(loop):
                         continue
                     if corner == a:
                         chain, links = (a, a, b), (loop, middle)
@@ -456,7 +457,7 @@ class Model:
             return 0
         if self.shares_face(ca, cb, lm):
             return 2
-        return 1 if lm.length < self.btm_near else 0
+        return 1 if lm.length < self.btm_near - self._length_tol else 0
 
     def shares_face(self, ca, cb, lm):
         """Test whether the unreflected middle leg follows a shared face, giving the pair half weight."""

@@ -1111,7 +1111,8 @@ class Room:
             raise ValueError("the microphone coincides with the source")
         nr = None if near is None else self.to_grid(np.asarray(near, float)[:2])
         with self._lock:
-            return self.model.paths(s[:2], m[:2], near=nr, slack=slack)
+            limit = self._inclusive_limit(self.params["max_length"])
+            return self.model.paths(s[:2], m[:2], near=nr, slack=slack, max_len=limit)
 
     def path_geometry(self, source, mic, *, lmax=None, limit=None):
         """Trace the shortest 3D polyline for each plan path between two positions.
