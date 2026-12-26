@@ -192,6 +192,12 @@ crossfade between the responses at the two positions. The fade lasts one block,
 even after a large jump. `max_distance` limits spatial interpolation at each
 position. It does not limit movement between blocks.
 
+For large grids, `ResponseGrid(positions, responses, use_numba=True)` compiles the
+interpolation loops when you register the source. This requires Numba and float32
+or float64 recordings. Store each response contiguously along the time axis.
+Registration can take several seconds on the first call. Check the time for
+`set_array` and `step` together at new positions before choosing a block size.
+
 `response(name)["recording_indices"]` identifies the recordings used by each
 microphone. During a fade, `response(name, previous=True)` gives the outgoing
 response. Geometric delays in `labels` exclude the recording offset.

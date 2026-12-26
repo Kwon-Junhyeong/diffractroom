@@ -11,6 +11,7 @@ third digit does not.
 - Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.
+- Compile interpolation and arrival alignment with `ResponseGrid(use_numba=True)`.
 - Interpolate irregular microphone measurements with `ResponseGrid(layout="scattered")`.
   Set `max_distance` to limit how far the sampler can reach across gaps.
 - Preserve thin partitions with `Room.from_wall_outlines(outlines, conservative=True)`.
