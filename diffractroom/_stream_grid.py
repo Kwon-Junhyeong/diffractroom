@@ -11,6 +11,7 @@ from .room import Room, _positive
 
 _Grid = namedtuple("_Grid", "x y z h token method kernel fixed moving_source progress seconds",
                    defaults=(None, 0.))
+_MAX_ROUNDING = 1e-3  # Fraction of the local distance.
 
 
 def _check_method(method):
@@ -45,7 +46,7 @@ def _sample_axis(axis, precision):
     if precision is not None and len(axis) > 2:
         step = (axis[-1] - axis[0]) / (len(axis) - 1)
         error = 2 * np.finfo(precision).eps * np.max(np.abs(axis))
-        if np.max(np.abs(np.diff(axis) - step)) <= min(error, 1e-3 * step):
+        if np.max(np.abs(np.diff(axis) - step)) <= min(error, _MAX_ROUNDING * step):
             return np.arange(len(axis), dtype=float)
     return axis
 
@@ -58,7 +59,7 @@ def _snap_samples(axis, query, precision):
     match = axis[i].astype(precision) == query.astype(precision)
     if len(axis) > 1:
         gaps = np.r_[np.inf, np.diff(axis), np.inf]
-        match &= np.abs(query - axis[i]) < .25 * np.minimum(gaps[i], gaps[i + 1])
+        match &= np.abs(query - axis[i]) <= _MAX_ROUNDING * np.minimum(gaps[i], gaps[i + 1])
     query[match] = axis[i[match]]
 
 
@@ -78,9 +79,8 @@ class _Scattered:
         self.scale = np.max(np.abs(delta)) or 1.
         scaled = delta / self.scale
         _, _, basis = np.linalg.svd(scaled, full_matrices=len(p) < 3)
-        self.magnitude = np.max(np.abs(p), axis=0)
         self.tol = 64 * np.finfo(float).eps
-        error = self._resolution(precision)
+        error = self._resolution(np.max(np.abs(p), axis=0), self.scale, precision)
         axes = np.max(np.abs(scaled @ basis.T), axis=0) > self.tol + np.abs(basis) @ error
         self.basis = basis[axes].T
         self.normals = basis[~axes].T
@@ -100,25 +100,28 @@ class _Scattered:
             if self.mesh.coplanar.size:
                 raise ValueError("some scattered positions are too close to distinguish")
 
-    def _resolution(self, precision):
+    def _resolution(self, magnitude, distance, precision):
         # Rounding occurs at the world coordinates, before translation to the grid origin.
-        return np.spacing(self.magnitude.astype(precision)).astype(float) / self.scale
+        ulp = np.spacing(magnitude.astype(precision)).astype(float)
+        return np.minimum(ulp, _MAX_ROUNDING * distance) / self.scale
 
     def neighbours(self, points, precision):
-        distance, closest = self.tree.query(points)
+        distances, indices = self.tree.query(points, k=2)
+        distance, second = distances.T
+        closest = indices[:, 0]
+        recorded = self.tree.data[closest]
         snapped = distance == 0.
         if precision is not None:
-            recorded = self.tree.data[closest]
             match = np.all(recorded.astype(precision) == points.astype(precision), axis=1)
-            second = self.tree.query(points, k=[2])[0][:, 0]
-            snapped |= match & (distance < .25 * second)
+            snapped |= match & (distance <= _MAX_ROUNDING * second)
             points[snapped] = recorded[snapped]
         if snapped.all():
             return closest[:, None], np.ones((len(points), 1))
 
         delta = (points[~snapped] - self.origin) / self.scale
         q = delta @ self.basis
-        error = self._resolution(precision)
+        magnitude = np.maximum(np.abs(points[~snapped]), np.abs(recorded[~snapped]))
+        error = self._resolution(magnitude, second[~snapped, None], precision)
         tol = self.tol + error @ np.abs(self.normals)
         if q.shape[1] == 0 or np.any(np.abs(delta @ self.normals) > tol):
             raise ValueError("positions must lie in the measured line or plane")
@@ -146,8 +149,10 @@ class _Scattered:
         weights = np.column_stack((a, 1 - a.sum(axis=1)))
         # Each gradient scales inversely with the height above the opposite face.
         grad = np.concatenate((grad, -grad.sum(axis=1, keepdims=True)), axis=1)
-        tol = self.tol + np.abs(grad @ self.basis.T) @ error
-        valid = (weights >= -tol).all(axis=1) & (tol.sum(axis=1) < 1.)
+        tol = self.tol + np.sum(np.abs(grad @ self.basis.T) * error[:, None, :], axis=2)
+        resolved = tol.sum(axis=1) < 1.
+        tol = np.minimum(tol, _MAX_ROUNDING)
+        valid = (weights >= -tol).all(axis=1) & resolved
         weights[weights <= tol] = 0.
         return weights, valid
 
@@ -159,12 +164,12 @@ class _Scattered:
         if len(missing):
             # Rounded boundary points can form nearly flat cells next to a valid simplex.
             corners = self.mesh.points[self.mesh.simplices]
-            margin = error @ np.abs(self.basis)
+            margin = error[missing].max(axis=0) @ np.abs(self.basis)
             lo = corners.min(axis=1) - margin
             hi = corners.max(axis=1) + margin
             for i in missing:
                 candidates = np.flatnonzero(np.all((q[i] >= lo) & (q[i] <= hi), axis=1))
-                w, ok = self._barycentric(candidates, q[i], error)
+                w, ok = self._barycentric(candidates, q[i], error[i:i + 1])
                 if not ok.any():
                     raise ValueError("positions must lie within the convex hull of the measurements")
                 best = np.argmax(np.where(ok, w.min(axis=1), -np.inf))
@@ -320,6 +325,7 @@ class ResponseGrid:
         if p.dtype.kind == "f" and p.itemsize < (precision.itemsize if precision else 8):
             precision = p.dtype
         points = points.astype(float)
+        requested = points.copy() if self._limit is not None else points
         if self._scattered is not None:
             rows, weights = self._scattered.neighbours(points, precision)
             batches = [(slice(None), rows, weights)]
@@ -329,7 +335,7 @@ class ResponseGrid:
                     _snap_samples(axis, query, precision)
             if not _within_axes(self._axes, points):
                 raise ValueError("positions must lie within the response grid")
-            batches = self._neighbours(points if self._limit is None else points.copy(), method)
+            batches = self._neighbours(points, method)
         if alignment is not None:
             travel, offset, radius = alignment
             times = travel(points)
@@ -341,11 +347,11 @@ class ResponseGrid:
             check_walls = self._scattered is not None and room is not None
             if self._limit is not None or check_walls:
                 i, j = np.nonzero(weights)
-                a, b = points[sl][i], self._positions[rows[i, j]]
+                a, b = requested[sl][i], self._positions[rows[i, j]]
                 if self._limit is not None:
                     magnitude = np.maximum(np.abs(a), np.abs(b))
                     error = np.spacing(magnitude.astype(precision)).astype(float)
-                    lower = np.maximum(np.abs(a - b) - error, 0.)
+                    lower = np.maximum(np.abs(a - b) - np.minimum(error, _MAX_ROUNDING * self._limit), 0.)
                     if np.any(np.linalg.norm(lower, axis=1) > self._limit):
                         raise ValueError("a contributing microphone exceeds max_distance")
                 if check_walls and not np.all(room.line_of_sight(a, b)):

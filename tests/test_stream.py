@@ -1655,6 +1655,39 @@ def test_response_distance_at_limit(layout):
         grid.sample([1.220001, 1.2, 1.4])
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_response_distance_at_large_coordinates(layout):
+    p = np.array([[65536., 0., 1.], [65536. + 1 / 64, 0., 1.]], dtype=np.float32)
+    grid = ResponseGrid(p, np.eye(2), layout=layout, max_distance=.0001)
+    with pytest.raises(ValueError, match="max_distance"):
+        grid.sample(p.mean(axis=0))
+
+
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_response_fraction_at_large_coordinates(layout):
+    p = np.array([[65536., 0., 1.], [65536. + 1 / 32, 0., 1.]], dtype=np.float32)
+    grid = ResponseGrid(p, np.eye(2), layout=layout)
+    np.testing.assert_allclose(grid.sample([65536. + 1 / 256, 0., 1.]), [.875, .125])
+    with pytest.raises(ValueError, match="within"):
+        grid.sample([65536. - 1 / 256, 0., 1.])
+
+
+@pytest.mark.parametrize("distant", [False, True])
+def test_scattered_local_weights(distant):
+    p = np.array([[0., 0., 1.], [1 / 32, 0., 1.], [0., 1 / 32, 1.], [65536., 0., 1.]], dtype=np.float32)
+    if not distant:
+        p = p[:3]
+        p[:, 0] += 65536.
+    q = .75 * p[0] + .25 * p[1]
+    h = np.eye(len(p))
+    grid = ResponseGrid(p, h, layout="scattered")
+    np.testing.assert_allclose(grid.sample(q), .75 * h[0] + .25 * h[1])
+    with pytest.raises(ValueError, match="convex hull"):
+        grid.sample(p[0] - [1 / 128, 0., 0.])
+    with pytest.raises(ValueError, match="max_distance"):
+        ResponseGrid(p, h, layout="scattered", max_distance=.01).sample(q)
+
+
 def test_scattered_rounded_edge():
     p = np.array([[1., 1.2, 1.], [1.2, 1.2, 1.], [1., 2.2, 1.]])
     grid = ResponseGrid(p, np.eye(3), layout="scattered", max_distance=.101)
