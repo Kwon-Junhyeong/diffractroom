@@ -113,7 +113,7 @@ class PathFinder:
             L = _dist(img, b)
             if L > lim:
                 continue
-            ok, pts, wgt = self._trace(a, b, ws, img)
+            ok, pts, wgt = self._trace(a, b, ws)
             if not ok:
                 continue
             vb = b.copy()
@@ -170,7 +170,7 @@ class PathFinder:
             out.append(Leg(walls, np.array([px[e], py[e]]), vb, float(L[e]), cos_in, float(wv[r])))
         return out
 
-    def _trace(self, a, b, ws, img):
+    def _trace(self, a, b, ws):
         """Trace an image back to a and return (valid, points from a to b, weight).
 
         A wall-end reflection has half weight. At a concave corner, keep the left-hand reflection order.

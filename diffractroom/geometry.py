@@ -13,6 +13,35 @@ from . import _numba_paths
 from ._numba_paths import AT_CORNER, GRAZE, ON_LINE
 
 C_SOUND = 343.0        # speed of sound (m/s)
+ON_WALL = 1e-6         # Wall contact tolerance (m)
+
+
+def _sound_speed(value):
+    error = "sound_speed must be a finite positive number in m/s"
+    if isinstance(value, (str, bytes, bool, np.bool_)) or np.ndim(value) != 0 or np.iscomplexobj(value):
+        raise ValueError(error)
+    try:
+        speed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(error) from None
+    if not 0 < speed < math.inf:
+        raise ValueError(error)
+    return speed
+
+
+def _wall_distance(occ, cell, x, y, reach):
+    height, width = occ.shape
+    i0, j0 = math.floor(y / cell), math.floor(x / cell)
+    k = max(1, math.ceil(reach / cell))
+    best = math.inf
+    for i in range(i0 - k, i0 + k + 1):
+        for j in range(j0 - k, j0 + k + 1):
+            if 0 <= i < height and 0 <= j < width and not occ[i, j]:
+                continue
+            dx = max(0.0, j * cell - x, x - (j + 1) * cell)
+            dy = max(0.0, i * cell - y, y - (i + 1) * cell)
+            best = min(best, math.hypot(dx, dy))
+    return best
 
 
 @dataclass
@@ -33,7 +62,13 @@ class Corner:
 
     def phi(self, x, y):
         """Angle of (x, y) from the face at a + pi/2, counter-clockwise through the free space, 0 .. 1.5 pi."""
-        return (math.atan2(y - self.pos[1], x - self.pos[0]) - (self.a + 0.5 * math.pi)) % (2 * math.pi)
+        dx, dy = x - self.pos[0], y - self.pos[1]
+        # A round trip through world coordinates can put a grazing ray just below zero.
+        if abs(dx) <= ON_LINE and abs(dy) > ON_LINE:
+            dx = 0.
+        elif abs(dy) <= ON_LINE and abs(dx) > ON_LINE:
+            dy = 0.
+        return (math.atan2(dy, dx) - (self.a + 0.5 * math.pi)) % (2 * math.pi)
 
 
 class Geometry:
@@ -63,7 +98,7 @@ class Geometry:
     Raises
     ------
     ValueError
-        If the grid is not 2D.
+        If the grid is not 2D or the cell size is not positive and finite.
     """
 
     def __init__(self, occ, cell=0.2):
@@ -72,71 +107,81 @@ class Geometry:
             raise ValueError("the occupancy grid must be a 2D array")
         self.occ = (occ != 0).astype(np.uint8)
         self.cell = float(cell)
+        if not math.isfinite(self.cell) or self.cell <= 0:
+            raise ValueError("cell size must be positive and finite")
         s = np.pad(self.occ != 0, 1, constant_values=True)
         lo_l, hi_r, lo_r, hi_l = s[:-1, :-1], s[1:, 1:], s[:-1, 1:], s[1:, :-1]
         self.pinch = (lo_l & hi_r & ~lo_r & ~hi_l) | (lo_r & hi_l & ~lo_l & ~hi_r)
         self._pinched = bool(self.pinch.any())
-        self.walls = self._walls()
-        self.corners = self._corners()
+        self.walls, ends = self._walls()
+        self.corners = self._corners(ends)
         self._cpos = np.array([cn.pos for cn in self.corners]).reshape(-1, 2)
         self._vis = {}                    # Visibility by corner index
-        # Face 0 starts at a + pi/2 and face n at a.
-        self.face_len = np.zeros((len(self.corners), 2))
-        for ci, cn in enumerate(self.corners):
-            for k in cn.faces:
-                w = self.walls[k]
-                other = w.p1 if np.allclose(w.p0, cn.pos) else w.p0
-                ang = math.atan2(other[1] - cn.pos[1], other[0] - cn.pos[0])
-                d0 = abs((ang - (cn.a + 0.5 * math.pi) + math.pi) % (2 * math.pi) - math.pi)
-                self.face_len[ci, 0 if d0 < 1e-6 else 1] = math.dist(w.p0, w.p1)
 
     @staticmethod
-    def _runs(tag):
-        """(start, stop, value) of the runs of equal nonzero values of a 1D array."""
-        if not len(tag):
-            return []
-        cut = np.flatnonzero(np.diff(tag)) + 1
-        starts, stops = np.concatenate([[0], cut]), np.concatenate([cut, [len(tag)]])
-        return [(int(a), int(b), int(tag[a])) for a, b in zip(starts, stops) if tag[a] != 0]
+    def _runs(occ):
+        """Wall runs (line, start, stop, normal sign) in line order between successive rows."""
+        tag = np.subtract(occ[:-1], occ[1:], dtype=np.int8, order="C")  # -1: free below
+        if not tag.size:
+            return ()
+        change = tag[:, 1:] != tag[:, :-1]
+        mask = tag != 0
+        mask[:, 1:] &= change
+        start = np.flatnonzero(mask)
+        mask = tag != 0
+        mask[:, :-1] &= change
+        stop = np.flatnonzero(mask)
+        line, a = np.divmod(start, tag.shape[1])
+        b = stop % tag.shape[1] + 1
+        return zip((line + 1).tolist(), a.tolist(), b.tolist(), tag.ravel()[start].tolist(), strict=True)
 
     def _walls(self):
-        occ, c = self.occ, self.cell
-        H, W = occ.shape
-        walls = []
-        for i in range(1, H):                                   # horizontal lines y = i c
-            tag = np.where(occ[i - 1] == occ[i], 0, np.where(occ[i - 1] == 0, -1, 1))   # -1: free below
-            for j0, j, t in self._runs(tag):
-                walls.append(Wall(np.array([j0 * c, i * c]), np.array([j * c, i * c]), np.array([0.0, float(t)])))
-        for j in range(1, W):                                   # vertical lines x = j c
-            tag = np.where(occ[:, j - 1] == occ[:, j], 0, np.where(occ[:, j - 1] == 0, -1, 1))  # -1: free left
-            for i0, i, t in self._runs(tag):
-                walls.append(Wall(np.array([j * c, i0 * c]), np.array([j * c, i * c]), np.array([float(t), 0.0])))
-        return walls
+        """Walls and their incident grid vertices, horizontal lines first, then vertical."""
+        walls, ends, c = [], {}, self.cell
 
-    def _corners(self):
-        """Convex corners; fills concave [W, 2]: the wall met at a concave corner at each end of a wall (-1: none)."""
+        def add(x0, y0, x1, y1, nx, ny):
+            k = len(walls)
+            ends.setdefault((x0, y0), []).append((k, 0))
+            ends.setdefault((x1, y1), []).append((k, 1))
+            walls.append(Wall(np.array([x0 * c, y0 * c]), np.array([x1 * c, y1 * c]), np.array([nx, ny], float)))
+
+        for i, j0, j, t in self._runs(self.occ):
+            add(j0, i, j, i, 0, t)
+        for j, i0, i, t in self._runs(self.occ.T):
+            add(j, i0, j, i, t, 0)
+        return walls, ends
+
+    def _corners(self, ends):
+        """Convex corners and their face lengths, and the wall adjoining each concave end (-1 for none)."""
         occ, c = self.occ, self.cell
-        quad = {(1, 1): 0.0, (1, 0): 0.5 * math.pi, (0, 0): math.pi, (0, 1): 1.5 * math.pi}   # (row, col) offsets
-        ends = {}                                               # (column, row) to wall indices
-        for k, w in enumerate(self.walls):
-            for p in (w.p0, w.p1):
-                ends.setdefault((int(round(p[0] / c)), int(round(p[1] / c))), []).append(k)
-        o = occ.astype(np.int32)
-        solid = o[:-1, :-1] + o[:-1, 1:] + o[1:, :-1] + o[1:, 1:]          # solid cells around each inner vertex
+        solid = occ[:-1, :-1] + occ[:-1, 1:] + occ[1:, :-1] + occ[1:, 1:]  # 0 to 4 solid cells per vertex
         out = []
-        for i0, j0 in zip(*np.nonzero(solid == 1)):
-            i, j = int(i0) + 1, int(j0) + 1
-            r, s = np.argwhere(occ[i - 1:i + 1, j - 1:j + 1] == 1)[0]
-            cn = Corner(np.array([j * c, i * c]), quad[(int(r), int(s))])
-            cn.faces.update(ends.get((j, i), ()))
+        rows, cols = np.nonzero(solid == 1)
+        self.face_len = np.zeros((len(rows), 2))
+        for i, j in zip((rows + 1).tolist(), (cols + 1).tolist()):
+            if occ[i, j]:
+                angle = 0.0
+            elif occ[i, j - 1]:
+                angle = 0.5 * math.pi
+            elif occ[i - 1, j - 1]:
+                angle = math.pi
+            else:
+                angle = 1.5 * math.pi
+            cn = Corner(np.array([j * c, i * c]), angle)
+            for k, side in ends[j, i]:
+                cn.faces.add(k)
+                w = self.walls[k]
+                other = w.p0 if side else w.p1
+                ang = math.atan2(other[1] - cn.pos[1], other[0] - cn.pos[0])
+                # Face 0 starts at a + pi/2 and face n at a.
+                d0 = abs((ang - (angle + 0.5 * math.pi) + math.pi) % (2 * math.pi) - math.pi)
+                self.face_len[len(out), 0 if d0 < 1e-6 else 1] = math.dist(w.p0, w.p1)
             out.append(cn)
         self.concave = np.full((len(self.walls), 2), -1)
-        for i0, j0 in zip(*np.nonzero(solid == 3)):
-            v = (int(j0) + 1, int(i0) + 1)
-            ks = ends.get(v, ())
-            for k, other in (ks, ks[::-1]) if len(ks) == 2 else ():
-                p = self.walls[k].p0 / c
-                self.concave[k, 0 if (int(round(p[0])), int(round(p[1]))) == v else 1] = other
+        rows, cols = np.nonzero(solid == 3)
+        for i, j in zip((rows + 1).tolist(), (cols + 1).tolist()):
+            (a, sa), (b, sb) = ends[j, i]
+            self.concave[a, sa], self.concave[b, sb] = b, a
         return out
 
     def free(self, x, y, tol=GRAZE):
@@ -145,8 +190,18 @@ class Geometry:
         rounding. Points outside the grid are solid."""
         fx, fy = np.asarray(x, float) / self.cell, np.asarray(y, float) / self.cell
         H, W = self.occ.shape
-        out = np.zeros(np.shape(fx), bool)
         tol = tol / self.cell
+        if fx.ndim == fy.ndim == 0:
+            for v in (fy + tol, fy - tol):
+                if 0 <= v < H:
+                    i = math.floor(v)
+                    for u in (fx + tol, fx - tol):
+                        if 0 <= u < W and not self.occ[i, math.floor(u)]:
+                            return np.array(True)
+            return np.array(False)
+        if fx.shape != fy.shape:
+            fx, fy = np.broadcast_arrays(fx, fy)
+        out = np.zeros(fx.shape, bool)
         for ei in (tol, -tol):
             for ej in (tol, -tol):
                 i, j = np.floor(fy + ei).astype(int), np.floor(fx + ej).astype(int)
@@ -157,17 +212,34 @@ class Geometry:
     def wall_distance(self, x, y, reach=0.0):
         """Distance (m) from the point (x, y) to the nearest solid cell within one cell of it, or within reach (m)
         when that is farther (inf when there is none); cells outside the grid are solid."""
-        c = self.cell
-        H, W = self.occ.shape
-        i0, j0 = int(math.floor(y / c)), int(math.floor(x / c))
-        k = max(1, math.ceil(reach / c))
-        best = math.inf
-        for i in range(i0 - k, i0 + k + 1):
-            for j in range(j0 - k, j0 + k + 1):
-                if 0 <= i < H and 0 <= j < W and not self.occ[i, j]:
-                    continue
-                best = min(best, math.hypot(max(0.0, j * c - x, x - (j + 1) * c), max(0.0, i * c - y, y - (i + 1) * c)))
-        return best
+        return _wall_distance(self.occ, self.cell, x, y, reach)
+
+    def _wall_clearance(self, a, b):
+        """Minimum distance from a closed segment with free endpoints to the walls of a bounded room."""
+        lo, hi = self.arrays()[2:4]
+        dx, dy = b - a
+        length = math.hypot(dx, dy)
+        if length:
+            # An axis-aligned wall intersects the segment if their boxes overlap and
+            # the wall endpoints lie on opposite sides of the line or touch it.
+            overlap = ((lo <= np.maximum(a, b)) & (hi >= np.minimum(a, b))).all(axis=1)
+            normal = np.array([-dy, dx]) / length
+            left, right = (lo - a) @ normal, (hi - a) @ normal
+            if np.any(overlap & (left * right <= 0)):
+                return 0.0
+
+        # For disjoint segments, a closest pair includes at least one endpoint.
+        distance = math.inf
+        for point in (a, b):
+            x, y = (point - np.clip(point, lo, hi)).T
+            distance = min(distance, np.hypot(x, y).min())
+        if length:
+            direction = (b - a) / length
+            for ends, offset in ((lo, left), (hi, right)):
+                along = (ends - a) @ direction
+                inside = (along >= 0) & (along <= length)
+                distance = min(distance, np.min(np.abs(offset), where=inside, initial=math.inf))
+        return float(distance) if distance >= ON_WALL else 0.0
 
     def arrays(self):
         """(occ uint8, pinch, W0, W1, WN, concave, corner positions) as contiguous arrays for the compiled path
@@ -211,7 +283,7 @@ class Geometry:
         a, b = np.asarray(a, float), np.asarray(b, float)
         return self._open(a + s, b + s) == 2 or self._open(a - s, b - s) == 2
 
-    def _open(self, a, b):
+    def _open(self, a, b, tol=ON_LINE):
         """2 when the open segment a-b is free, 1 when it is only with every point moved by up to GRAZE, 0 when it is
         blocked."""
         L = math.dist(a, b)
@@ -238,7 +310,70 @@ class Geometry:
         t = np.unique(np.concatenate(ts))
         t = 0.5 * (t[:-1] + t[1:])
         x, y = a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])
-        return 2 if np.all(self.free(x, y, ON_LINE)) else int(np.all(self.free(x, y)))
+        return 2 if np.all(self.free(x, y, tol)) else int(np.all(self.free(x, y)))
+
+    def clear_segments(self, a, b, use_numba, *, graze=True):
+        """Test pairs of endpoints with broadcastable leading dimensions."""
+        shape = np.broadcast_shapes(a.shape, b.shape)
+        a = np.broadcast_to(a, shape).reshape(-1, 2)
+        b = np.broadcast_to(b, shape).reshape(-1, 2)
+        tol = 8 * np.finfo(float).eps * self.cell * max(self.occ.shape)
+        if use_numba:
+            occ, pin = self.arrays()[:2]
+            result = _numba_paths.clear_segments(occ, pin, self.cell, a, b, graze, tol)
+        else:
+            clear = self.clear if graze else lambda p, q: self._open(p, q, tol) == 2
+            result = np.fromiter((clear(p, q) for p, q in zip(a, b, strict=True)), bool, count=len(a))
+        return result.reshape(shape[:-1])
+
+    def _visibility_events(self, a, b, da, db):
+        """Return crossing times and possible tangencies at convex wall vertices."""
+        lo = np.minimum(np.minimum(a, a + da), np.minimum(b, b + db))
+        hi = np.maximum(np.maximum(a, a + da), np.maximum(b, b + db))
+        vertices = self._cpos
+        vertices = vertices[((vertices >= lo) & (vertices <= hi)).all(axis=1)]
+        contacts = np.empty(0)
+        if not len(vertices):
+            return np.empty(0), contacts
+
+        # cross(a + t da - v, b + t db - v) is quadratic for each vertex v.
+        u, v = (a - vertices).T, (b - vertices).T
+        c = _cross(u, v)
+        d = _cross(da, v) + _cross(u, db)
+        e = _cross(da, db)
+        if e == 0.:
+            use = d != 0.
+            times, vertices = -c[use] / d[use], vertices[use]
+        else:
+            disc = d * d - 4 * e * c
+            use = disc > 0.
+            q = -.5 * (d[use] + np.copysign(np.sqrt(disc[use]), d[use]))
+            # At a double root the ray touches a vertex without crossing it.
+            tangent = (disc <= 0.) & (disc >= -4 * abs(e) * GRAZE * np.linalg.norm(hi - lo))
+            with np.errstate(over="ignore"):
+                times = np.r_[q / e, c[use] / q]
+                contacts = -.5 * d[tangent] / e
+            vertices = np.tile(vertices[use], (2, 1))
+        inside = (times > 0.) & (times < 1.)
+        times, vertices = times[inside], vertices[inside]
+        x = a - vertices + times[:, None] * da
+        y = b - vertices + times[:, None] * db
+        return np.unique(times[(x * y).sum(axis=1) < 0.]), contacts
+
+    def _visible_intervals(self, a, b, use_numba):
+        """Classify the open intervals between successive corner alignments."""
+        da, db = a[1] - a[0], b[1] - b[0]
+        events, contacts = self._visibility_events(a[0], b[0], da, db)
+        t = np.r_[0., events, 1.]
+        mid = .5 * (t[1:] + t[:-1])[:, None]
+        # Sample away from isolated contacts and near misses within each interval.
+        for i in np.unique(np.searchsorted(t, contacts[(contacts > 0.) & (contacts < 1.)]) - 1):
+            cuts = np.sort(np.r_[t[i], contacts[(contacts > t[i]) & (contacts < t[i + 1])], t[i + 1]])
+            j = np.argmax(np.diff(cuts))
+            mid[i, 0] = .5 * (cuts[j] + cuts[j + 1])
+        clear = self.clear_segments(a[0] + mid * da, b[0] + mid * db, use_numba, graze=False)
+        edges = np.flatnonzero(np.diff(clear, prepend=False, append=False))
+        return t[edges].reshape(-1, 2)
 
     def _clear_fn(self):
         """clear(a, b), compiled when numba is installed (same rule)."""
@@ -248,25 +383,30 @@ class Geometry:
                                                             float(b[0]), float(b[1])))
         return self.clear
 
+    def _visible_from(self, point, skip=-1):
+        if _numba_paths.AVAILABLE:
+            occ, pin = self.arrays()[:2]
+            return _numba_paths.visible_corners(occ, pin, self.cell, self._cpos, float(point[0]),
+                                                float(point[1]), skip).tolist()
+        return [j for j, corner in enumerate(self._cpos) if j != skip and self.clear(point, corner)]
+
     def _visible(self, i):
         """Corners in sight of corner i (kept for later calls)."""
         vis = self._vis.get(i)
         if vis is None:
-            clear, P = self._clear_fn(), self._cpos
-            vis = self._vis[i] = [j for j in range(len(P)) if j != i and clear(P[i], P[j])]
+            vis = self._vis[i] = self._visible_from(self._cpos[i], i)
         return vis
 
     def corner_distances(self, p):
         """Length (m) of the shortest free path from point p to every corner [n] (inf where none), Dijkstra over the
         corners."""
         p = np.asarray(p, float)[:2]
-        clear, P, n = self._clear_fn(), self._cpos, len(self._cpos)
+        P, n = self._cpos, len(self._cpos)
         D = np.full(n, math.inf)
         heap = []
-        for i in range(n):
-            if clear(p, P[i]):
-                D[i] = math.dist(p, P[i])
-                heapq.heappush(heap, (D[i], i))
+        for i in self._visible_from(p):
+            D[i] = math.dist(p, P[i])
+            heapq.heappush(heap, (D[i], i))
         done = np.zeros(n, bool)
         while heap:
             d, i = heapq.heappop(heap)
@@ -294,10 +434,9 @@ class Geometry:
         g = np.full(n, math.inf)
         prev = np.full(n, -1)
         heap = []
-        for i in range(n):
-            if clear(a, P[i]):
-                g[i] = math.dist(a, P[i])
-                heapq.heappush(heap, (g[i] + h[i], i))
+        for i in self._visible_from(a):
+            g[i] = math.dist(a, P[i])
+            heapq.heappush(heap, (g[i] + h[i], i))
         done = np.zeros(n, bool)
         while heap:
             f, i = heapq.heappop(heap)

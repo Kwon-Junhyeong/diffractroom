@@ -29,43 +29,58 @@ if AVAILABLE:
         return False
 
     @nb.njit(cache=True)
-    def _open(occ, pin, cell, ax, ay, bx, by):
+    def _first_crossing(a, d, cell, start):
+        if abs(d) <= 1e-12:
+            return 0, 0, math.inf
+        step = 1 if d > 0 else -1
+        j = int(math.ceil(a / cell)) if d > 0 else int(math.floor(a / cell))
+        t = (j * cell - a) / d
+        while t <= start:
+            j += step
+            t = (j * cell - a) / d
+        return j, step, t
+
+    @nb.njit(cache=True)
+    def _at_pinch(pin, j, other, vertical):
+        k = int(math.floor(other + 0.5))
+        if abs(other - k) >= 1e-6:
+            return False
+        row, col = (k, j) if vertical else (j, k)
+        return 0 <= row < pin.shape[0] and 0 <= col < pin.shape[1] and pin[row, col]
+
+    @nb.njit(cache=True)
+    def _open(occ, pin, cell, ax, ay, bx, by, tol=ON_LINE):
         dx, dy = bx - ax, by - ay
         L = math.sqrt(dx * dx + dy * dy)
         if L < 2 * GRAZE:
             return 2
-        t0, t1 = GRAZE / L, 1.0 - GRAZE / L
-        ts = np.empty(2 * int(L / cell) + 12)
-        n = 2
-        ts[0], ts[1] = t0, t1
-        for axis in range(2):
-            a_, d_ = (ax, dx) if axis == 0 else (ay, dy)
-            o_, e_ = (ay, dy) if axis == 0 else (ax, dx)
-            if abs(d_) > 1e-12:
-                lo, hi = min(a_, a_ + d_) / cell, max(a_, a_ + d_) / cell
-                for j in range(int(math.ceil(lo)), int(math.floor(hi)) + 1):
-                    t = (j * cell - a_) / d_
-                    if pin.shape[0] > 0 and t0 < t < t1:
-                        o = (o_ + t * e_) / cell
-                        k = int(math.floor(o + 0.5))
-                        if abs(o - k) < 1e-6:
-                            pi, pj = (k, j) if axis == 0 else (j, k)
-                            if 0 <= pi < pin.shape[0] and 0 <= pj < pin.shape[1] and pin[pi, pj]:
-                                return 0
-                    if t0 < t < t1:
-                        ts[n] = t
-                        n += 1
-        tt = np.sort(ts[:n])
+        start, end = GRAZE / L, 1.0 - GRAZE / L
+        ix, sx, tx = _first_crossing(ax, dx, cell, start)
+        iy, sy, ty = _first_crossing(ay, dy, cell, start)
         free = 2
-        for i in range(n - 1):
-            if tt[i + 1] <= tt[i]:
-                continue
-            m = 0.5 * (tt[i] + tt[i + 1])
+        while start < end:
+            stop = min(tx, ty, end)
+            m = 0.5 * (start + stop)
             x, y = ax + m * dx, ay + m * dy
-            if not free_pt(occ, cell, x, y, ON_LINE):
+            if not free_pt(occ, cell, x, y, tol):
                 if not free_pt(occ, cell, x, y, GRAZE):
                     return 0
                 free = 1
+            if stop >= end:
+                break
+            # At a grid vertex both indices advance. Use the integer grid
+            # coordinates for each crossing to avoid drift on long segments.
+            if tx == stop:
+                if pin.shape[0] and _at_pinch(pin, ix, (ay + tx * dy) / cell, True):
+                    return 0
+                ix += sx
+                tx = (ix * cell - ax) / dx
+            if ty == stop:
+                if pin.shape[0] and _at_pinch(pin, iy, (ax + ty * dx) / cell, False):
+                    return 0
+                iy += sy
+                ty = (iy * cell - ay) / dy
+            start = stop
         return free
 
     @nb.njit(cache=True)
@@ -78,6 +93,26 @@ if AVAILABLE:
         sx, sy = -dy * s, dx * s
         return (_open(occ, pin, cell, ax + sx, ay + sy, bx + sx, by + sy) == 2
                 or _open(occ, pin, cell, ax - sx, ay - sy, bx - sx, by - sy) == 2)
+
+    @nb.njit(cache=True)
+    def clear_segments(occ, pin, cell, a, b, graze, tol):
+        result = np.empty(len(a), np.bool_)
+        for i in range(len(a)):
+            if graze:
+                result[i] = clear_seg(occ, pin, cell, a[i, 0], a[i, 1], b[i, 0], b[i, 1])
+            else:
+                result[i] = _open(occ, pin, cell, a[i, 0], a[i, 1], b[i, 0], b[i, 1], tol) == 2
+        return result
+
+    @nb.njit(cache=True)
+    def visible_corners(occ, pin, cell, points, ax, ay, skip):
+        indices = np.empty(len(points), np.int64)
+        count = 0
+        for j in range(len(points)):
+            if j != skip and clear_seg(occ, pin, cell, ax, ay, points[j, 0], points[j, 1]):
+                indices[count] = j
+                count += 1
+        return indices[:count]
 
     @nb.njit(cache=True)
     def grazes(CP, ax, ay, bx, by):
