@@ -147,10 +147,14 @@ class Model:
     def __init__(self, geo, H, max_order=6, max_order_diff=3, max_len=16.0, mz=4, xi=None, btm=True,
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
-                 btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane"):
+                 btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane",
+                 match_reflection_order=False):
         if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
             raise ValueError("wall_reflection must be 'plane' or 'spherical'")
         self.wall_reflection = wall_reflection
+        if not isinstance(match_reflection_order, (bool, np.bool_)):
+            raise ValueError("match_reflection_order must be a boolean")
+        self.match_reflection_order = bool(match_reflection_order)
         self.sound_speed = _sound_speed(sound_speed)
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
@@ -458,7 +462,8 @@ class Model:
         out = {"spec": [], "d1": [], "d2": []}
         out["spec"] = pf.legs(src2, rec2, near=near, slack=slack, max_len=Lp)
         active = self._active_corners(src2, rec2, Lp)
-        skey = (float(src2[0]), float(src2[1]), self.mod)
+        order = max(self.mod, pf.max_order) if self.match_reflection_order else self.mod
+        skey = (float(src2[0]), float(src2[1]), order)
         if skey not in self._to_c or self._to_c[skey][0] < Lp:
             self._to_c = {skey: (Lp, {})}
         Ls, cache = self._to_c[skey]
@@ -466,13 +471,18 @@ class Model:
         for ci in active:
             cn = g.corners[ci]
             if ci not in cache:
-                cache[ci] = pf.legs(src2, cn.pos, self.mod, exclude_last=cn.faces, max_len=Ls)
+                cache[ci] = pf.legs(src2, cn.pos, order, exclude_last=cn.faces, max_len=Ls)
             to_c[ci] = cache[ci] if Ls == Lp else [lg for lg in cache[ci] if lg.length <= Lp]
-            from_c[ci] = pf.legs(cn.pos, rec2, self.mod, exclude_first=cn.faces, near=near, slack=slack, max_len=Lp)
+            from_c[ci] = pf.legs(cn.pos, rec2, order, exclude_first=cn.faces, near=near, slack=slack, max_len=Lp)
             for l1 in to_c[ci]:
                 for l2 in from_c[ci]:
+                    if self.match_reflection_order and len(l1.walls) + len(l2.walls) > pf.max_order:
+                        continue
                     if l1.length + l2.length <= Lp:
                         out["d1"].append((ci, l1, l2))
+            if order > self.mod:
+                to_c[ci] = [leg for leg in to_c[ci] if len(leg.walls) <= self.mod]
+                from_c[ci] = [leg for leg in from_c[ci] if len(leg.walls) <= self.mod]
         receivers = [ci for ci in active if from_c[ci]]
         end_pos = g._cpos[receivers]
         last = np.array([min(leg.length for leg in from_c[ci]) for ci in receivers])
@@ -927,8 +937,15 @@ class Model:
             phm, phpm = Pz(ph[:, None], m.shape)[m], Pz(php[:, None], m.shape)[m]
             sb, Lum = sinb0[m], Lu[m]
             cim = Pz(np.array([ci for ci, _, _ in d1])[:, None], m.shape)[m]
+            reflect = None
+            if self.match_reflection_order:
+                # A reflection at the diffracting face adds one bounce to the two legs.
+                orders = np.array([len(a.walls) + len(b.walls) for _, a, b in d1])
+                reflect = Pz(orders[:, None] < self.pf.max_order, m.shape)[m]
             if sphere is None:
                 R0, Rn, dl = self.utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
+                if reflect is not None:
+                    R0, Rn = R0 * reflect, Rn * reflect
 
                 def single(sl):
                     return utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl)
@@ -938,6 +955,9 @@ class Model:
 
                 def single(sl):
                     r0, rn = sphere(c0[sl], distances[sl]), sphere(cn[sl], distances[sl])
+                    if reflect is not None:
+                        mask = T(reflect[sl].astype(float))[:, None]
+                        r0, rn = r0 * mask, rn * mask
                     return utd_D(xp, k, phm[sl], phpm[sl], Lum[sl], sb[sl], r0, rn, delta=T(dl[sl]))
 
             gain, factors = wall_factors(C, sinb0, length, m, single)

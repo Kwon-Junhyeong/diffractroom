@@ -824,6 +824,45 @@ def test_microphone_close_to_diffraction_edge(xi, x):
     assert np.max(np.linalg.norm(h - h[3], axis=1)) < 1e-5 * np.linalg.norm(h[3])
 
 
+@pytest.mark.parametrize("xi", [None, 12.])
+@pytest.mark.parametrize("order,per_leg,x,y,limit", [
+    (0, 0, .4, 3.8, .95), (0, 0, .8, 3.8, .95), (1, 0, .8, 3.9, 1.2),
+    (2, 1, .4, 3.5, 2.05), (3, 1, .4, 3.95, 1.95), (4, 3, .3, 3.82, 3.05),
+])
+def test_single_edge_order_at_shadow_and_reflection_boundaries(xi, order, per_leg, x, y, limit):
+    occ = np.zeros((40, 20))
+    occ[20:, 3:] = 1
+    r = Room(occ, cell=.2, height=3.4, xi=xi, wall_reflection="spherical", match_reflection_order=True,
+             max_reflections=order, diffraction_reflections=per_leg, backend="numpy", double_diffraction="utd")
+    source = [.2, 4.4, 1.7]
+    mics = np.array([[x, y + d, 1.7] for d in (-1e-6, 0., 1e-6)])
+    h = r.transfer(source, mics, np.arange(200., 1800., 100.), lmax=limit, channel_batch=3)
+    assert np.linalg.norm(h[2] - h[0]) < 5e-5 * np.linalg.norm(h[1])
+    np.testing.assert_allclose((h[0] + h[2]) / 2, h[1], atol=2e-7)
+
+
+def test_matching_reflections_preserves_other_orders():
+    torch = pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    occ[20:, 3] = occ[:14, 3] = 1
+    src = [.2, 4.4, 1.7]
+    mics = np.array([[.3, 3.82, 1.7], [.9, 3.84, 1.7]])
+    opts = dict(cell=.2, height=3.4, xi=12., wall_reflection="spherical", double_diffraction="utd",
+                diffraction_reflections=1, max_reflections=3, max_length=3.05)
+    f = [250., 500., 1000., 2000.]
+    baseline = Room(occ, backend="numpy", **opts).transfer(src, mics, f, components=True)
+    r = Room(occ, backend="numpy", match_reflection_order=True, **opts)
+    ref = r.transfer(src, mics, f, components=True)
+    for name in ("spec", "d2"):
+        assert np.any(baseline[name])
+        np.testing.assert_allclose(ref[name], baseline[name], atol=1e-12)
+    r = Room(occ, backend="torch", device="cpu", match_reflection_order=True, **opts)
+    out = r.transfer(src, mics, f, channel_batch=2, dtype=torch.float64)
+    np.testing.assert_allclose(out, sum(ref.values()), atol=1e-10)
+    with pytest.raises(ValueError, match="match_reflection_order"):
+        Room(occ, backend="numpy", match_reflection_order="yes", **opts)
+
+
 def test_spherical_wall_reflection():
     from scipy.special import erfc
 
