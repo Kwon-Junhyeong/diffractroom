@@ -1,10 +1,79 @@
 # FDTD floor-plan benchmark
 
-3D FDTD simulations of random multi-room floor plans, for testing room acoustics models where the microphones cannot
-see the source. Each plan has one source and nine arrays of four microphones, most of them behind walls, corners and
-door jambs; every plan was computed with rigid and with absorbing walls. The data are the reference of the engine's
-validation ([docs/validation.md](../docs/validation.md)); `evaluate.py` scores any model on them with the same windows
-and metrics.
+Compare a room acoustics model with 3D finite-difference time-domain (FDTD) simulations.
+Each floor plan has one source and nine four-microphone arrays. Walls and door jambs block
+the direct path to most arrays. The data cover both rigid and absorbing surfaces.
+
+[`evaluate.py`](evaluate.py) compares sound level, arrival direction and phase at the microphones.
+For execution times, see [Timing](../examples/README.md#timing).
+
+## Data
+
+Download [`benchmark.zip` from Zenodo](https://doi.org/10.5281/zenodo.25121120) (190 MB, CC BY 4.0).
+Extract it outside the repository. Set the environment variable `BENCH_DIR` to the extracted
+`benchmark/` directory containing `manifest.csv`, `source.npz` and `plans/`.
+
+## Evaluation
+
+[Install diffractroom](../README.md#install) and run the commands from the repository's
+`benchmark/` directory. The first command scores the `fast` preset. The second uses the
+Image Source Method (ISM) with the reflection orders of the `accurate` preset.
+
+```bash
+python evaluate.py "$BENCH_DIR" --preset fast --splits test
+python evaluate.py "$BENCH_DIR" --preset accurate --kinds spec --splits test
+```
+
+Each command scores both wall conditions on the full `test` split. To start with one plan,
+add `--plans 1081 --walls rigid`. Plan seeds must belong to the selected [splits](#splits).
+Without `--splits`, the script runs `val,test`.
+
+To include a shortest path with five bends, add `--set shortest_fifth=true`.
+Use `--kinds d5` to isolate its contribution. Arrays without such a path will be silent.
+
+The summary separates arrays with a direct path to the array centre (LOS) from those
+without one (NLOS). It excludes silent arrays from level statistics and reports their count.
+Use `--out` with a JSON file path to save one row per array and wall condition, including
+the phase error and signed level errors by band.
+
+### Python
+
+```python
+import os
+from evaluate import evaluate, package_transfer, summary
+
+rows = evaluate(os.environ["BENCH_DIR"], package_transfer("fast"), splits=("test",))
+print(summary(rows))
+```
+
+To score another model, replace `package_transfer("fast")` with a function
+`transfer(plan, walls, array, freqs, lmax)`. The evaluator passes the [plan data](#files)
+and seed in a dictionary, the wall condition (`"rigid"` or `"xi18"`), an array index
+from 0 to 8, frequencies in Hz and a path length limit in metres. The limit is the
+shortest path length to the array plus 4.5 m.
+
+Return finite complex transfer functions of shape `(4, len(freqs))` in the order of
+`plan["microphones"][4 * array : 4 * array + 4]`. The reference is the free field at 1 m.
+With time dependence $e^{j\omega t}$, a direct path of length $L$ gives $e^{-jkL}/L$,
+where $k$ is the wavenumber.
+
+### Metrics
+
+The evaluator multiplies the transfer functions by the source spectrum `Q` before the
+inverse Fourier transform. It applies the same 100-1700 Hz taper to the model and FDTD
+signals. Both windows start 1.5 ms before `t_first_s`. The early window ends 3 ms after
+that time and the longer window ends 10 ms after it.
+
+| Metric | Interpretation |
+| --- | --- |
+| Level | The evaluator sums energy across the four microphones and reports model level minus FDTD level in dB. Compare `early_db` with `db[-1]` for 200-1500 Hz in the early and longer windows. The first five entries of `db` cover narrower bands in the longer window. |
+| Direction | Steered response power with phase transform (SRP-PHAT) estimates azimuth at 200-1500 Hz. The summary counts early estimates within 5° of FDTD. |
+| Phase | `ipd_deg` is the median absolute phase difference error across microphone pairs and frequencies at 200-1500 Hz in the longer window, weighted by the FDTD cross-spectrum magnitude. |
+| Silence | `silent` is true if every model spectral magnitude in the longer window is at most $10^{-30}$. Level and phase errors are then undefined. Each window has its own silence check for azimuth. |
+
+A delayed response can match the level in the longer window while contributing little energy
+to the early one. Check `early_db` alongside the early direction. A silent early window gives
+`null` for both `early_db` and `az_model_early` in the JSON output.
 
 ## Scenes
 
@@ -44,13 +113,6 @@ and metrics.
 395 plans, 3555 arrays, 2590 of them out of sight. Models tuned on this benchmark should be tuned on `dev`, `val` and
 `deep-dev` and reported on `test`, `deep-test` and `final`.
 
-## Data
-
-Download `benchmark.zip` (190 MB, CC BY 4.0) from [Zenodo](https://doi.org/10.5281/zenodo.25121120).
-It contains the plans, the FDTD pressure, the source spectrum and the split manifest. It unpacks
-into a folder `benchmark/` with `manifest.csv`, `source.npz` and `plans/`; unpack it outside this repository and give
-that folder to `evaluate.py` as `bench_dir`.
-
 ## Files
 
 | file | contents |
@@ -59,37 +121,8 @@ that folder to `evaluate.py` as `bench_dir`.
 | `source.npz` | `f` (Hz) and `Q` (complex): spectrum of the FDTD source in free field at 1 m, on the rfft grid of 2^15 points at `fs`; `delay`: the source pulse peaks this long after t = 0 |
 | `manifest.csv` | one row per array: `split`, `plan`, `array`, `los` (1 = the plan segment from the source to the array centre is free), the first arrival, from the geometry alone (the shortest free path around the walls, `Room.first_arrival`): `first_kind` (`spec` for the direct sound, `d1`, `d2`, ... for the number of corners it bends at, also in `first_corners`), `first_length_m` (3D, the shortest over the four microphones), `first_azimuth_deg` (the direction it comes from at the centre, counterclockwise from +x), `first_modelled` (1 = the benchmark path set includes it), `t_first_s` (`delay` + `first_length_m` / 343 m/s: where the windows start, 1.5 ms earlier), `centre_x`, `centre_y` |
 
-All positions are in metres in the frame of the occupancy grid. The FDTD pressure is not an impulse response: it is
-the response to the source pulse, whose spectrum is `Q`.
-
-## Evaluation
-
-```bash
-python evaluate.py bench_dir --preset fast --splits test                   # this package
-python evaluate.py bench_dir --preset accurate --kinds spec --splits test  # image sources alone
-```
-
-```python
-from evaluate import evaluate, summary
-rows = evaluate(bench_dir, transfer, splits=("test",))
-print(summary(rows))
-```
-
-`transfer(plan, walls, array, freqs, lmax)` returns the model's transfer functions [4, F] from the source to the four
-microphones of the array at `freqs` (Hz): referenced to the free field at 1 m (a direct path of length L gives
-e^{−jkL}/L), time convention e^{jωt}. The model signal is the inverse FFT of `Q` times these functions (100-1700 Hz,
-tapered); the FDTD signal is filtered with the same taper, so that both are band-limited alike. Model and FDTD are
-then windowed from 1.5 ms before `t_first_s` to 3 ms ("early") and 10 ms after it. Per array:
-
-- **level**: model − FDTD in dB, 10 ms window, 200-1500 Hz over the four microphones (and in five bands);
-- **direction**: SRP-PHAT azimuth at 200-1500 Hz of model and FDTD in the early window; the summary counts the
-  arrays within 5°;
-- **phase**: magnitude-weighted median error of the inter-microphone phase differences, 10 ms window;
-- **silent**: the model signal is zero in the window, that is, the model has no path up to `lmax` (image sources
-  behind a corner, for instance): the band-limited signal of any path reaches into the window, even of one that
-  arrives after it.
-
-`lmax` is the path length the reference evaluation keeps (first arrival + 4.5 m, enough for the 10 ms window).
+All positions are in metres in the frame of the occupancy grid. The FDTD pressure includes
+the source pulse. Its free-field spectrum at 1 m is `Q`.
 
 ## Fast preset in 0.4.0
 
@@ -115,10 +148,10 @@ The last column counts early directions within 5° of the FDTD result.
 Versions 0.4.0 and 0.2.0 produced sound in all 7,110 cases and gave the same early azimuths.
 The two versions differed by less than 2 × 10⁻⁶ dB in level error and 10⁻⁴° in phase-difference error.
 
-The following command uses CUDA and single precision.
+To run all splits in single precision, use CUDA with the [Triton kernel](../README.md#installation-options).
 
 ```bash
-python evaluate.py bench_dir --device cuda --preset fast --set btm_kernel=triton \
+python evaluate.py "$BENCH_DIR" --device cuda --preset fast --set btm_kernel=triton \
     --splits dev,val,test,deep-dev,deep-test,final
 ```
 
