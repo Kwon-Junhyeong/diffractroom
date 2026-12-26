@@ -6,6 +6,21 @@ third digit does not.
 
 ## Unreleased
 
+### Added
+
+- Interpolate irregular microphone measurements with `ResponseGrid(layout="scattered")`.
+  Set `max_distance` to limit how far the sampler can reach across gaps.
+
+### Changed
+
+- Batch arrival alignment across microphone positions in `ResponseGrid.sample_aligned`.
+
+### Fixed
+
+- Reject masked samples in lists and tuples of recordings.
+- Remove each early reflection at its recorded time before shifting it for interpolation.
+- Keep fractional delays continuous when the nearest sample changes.
+
 ## 0.5.0 - 2026-12-27
 
 ### Added

@@ -141,16 +141,25 @@ between measured microphone positions for a fixed source. Each row of `positions
 holds one (x, y, z) position in metres. The corresponding row of `responses` holds
 the samples recorded there. Use a common time origin and sampling rate.
 
-Supply every combination of x, y and z once, in any order. A line or a plane is
-enough if the other coordinates are fixed. Call `grid.sample(points)` for linear
-interpolation or select `method="cubic"` or `method="quintic"`. The grid rejects
-points outside the measured region. Keep measurements on opposite sides of a wall
-in separate grids.
+By default, supply every combination of x, y and z once, in any order. An axis can
+have a single coordinate. Call `grid.sample(points)` for linear interpolation or
+select `method="cubic"` or `method="quintic"` on equally spaced axes.
+
+For missing recordings or irregular spacing, pass only the recorded positions and
+their responses to `ResponseGrid(positions, responses, layout="scattered")`.
+The positions can follow a tilted line, lie in a plane or fill a volume. The sampler
+uses linear interpolation between neighbours on a line, in a triangle or in a
+tetrahedron. It rejects points outside the convex hull of the measurements.
+
+An unmeasured gap can lie inside that hull. Set `max_distance` in metres when
+constructing the grid to reject estimates that use a microphone farther from the
+requested point. Keep measurements on opposite sides of a wall in separate grids.
 
 `grid.sample_aligned(points, source, fs, room=room)` aligns the first arrivals
 before interpolation. Give the source position in metres and the sampling rate
 in Hz. With a room, the sampler follows the shortest path around walls. Omit
-`room` for unobstructed paths. Use separate grids for disconnected regions.
+`room` for unobstructed paths. With scattered positions and a room, a wall between
+the requested point and a contributing microphone also prevents interpolation.
 Check both methods against recordings left out of the grid.
 
 ## Moving sources and microphones
