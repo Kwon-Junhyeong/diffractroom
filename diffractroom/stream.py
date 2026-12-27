@@ -7,6 +7,7 @@ from functools import partial
 from time import perf_counter
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.fft import irfft, next_fast_len, rfft
 
 from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _check_method, _copy_overlap,
@@ -165,26 +166,52 @@ def _check_channels(sources, count):
 class _BlockMix:
     """Sum source spectra before applying one inverse transform per side of a fade."""
 
-    def __init__(self, length, n):
-        self.nfft = next_fast_len(length - 1 + n, real=True)
-        self.start = length - 1
+    def __init__(self, length, n, channels):
+        self.parts = 1
+        if length >= 8192 and length >= 16 * n and length * channels >= 32768:
+            # Balance the padding of each partition against two inverse transforms.
+            self.parts = min(16, length // (4 * n), round((2 * length / n) ** .5))
+        self.width = (length + self.parts - 1) // self.parts
+        self.pad = self.width * self.parts - length
+        self.nfft = next_fast_len(self.width - 1 + n, real=True)
+        self.shape = self.parts, self.nfft
         self.current = self.outgoing = None
 
+    def _spectrum(self, h):
+        if self.parts > 1:
+            if self.pad:
+                padded = np.empty((len(h), self.parts * self.width), dtype=h.dtype)
+                padded[:, :-self.pad] = h
+                padded[:, -self.pad:] = 0.
+                h = padded
+            h = h.reshape(len(h), self.parts, self.width)
+        return rfft(h, self.nfft)
+
+    def _product(self, h, x):
+        if self.parts == 1:
+            return h * x
+        return np.einsum("mpk,pk->mk", h, x)
+
     def add(self, signal, response, previous, cached):
-        # Scale the input before summing spectra across sources.
+        if self.parts > 1:
+            if self.pad:
+                signal = np.concatenate((np.zeros(self.pad), signal))
+            # The first partition acts on the most recent input.
+            size = len(signal) - (self.parts - 1) * self.width
+            signal = sliding_window_view(signal, size)[::-self.width]
         x = rfft(signal, self.nfft, norm="forward")
         if previous is not None:
-            before = cached if cached is not None else rfft(previous.response.h, self.nfft)
+            before = cached if cached is not None else self._spectrum(previous.response.h)
             if self.outgoing is None:
-                self.outgoing = before * x
+                self.outgoing = self._product(before, x)
                 # Sources already mixed before the first fade stay on both sides.
                 if self.current is not None:
                     self.outgoing += self.current
             else:
-                self.outgoing += before * x
+                self.outgoing += self._product(before, x)
             cached = None
-        spectrum = cached if cached is not None else rfft(response.h, self.nfft)
-        term = spectrum * x
+        spectrum = cached if cached is not None else self._spectrum(response.h)
+        term = self._product(spectrum, x)
         if previous is None and self.outgoing is not None:
             self.outgoing += term
         if self.current is None:
@@ -198,7 +225,7 @@ class _BlockMix:
             return
         n = out.shape[1]
         # Overlap-save discards the prefix affected by circular wraparound.
-        take = slice(self.start, self.start + n)
+        take = slice(self.width - 1, self.width - 1 + n)
         out[:] = irfft(self.current, self.nfft, norm="forward", overwrite_x=True)[:, take]
         if self.outgoing is not None:
             w = (np.arange(n) + .5) / n
@@ -355,8 +382,9 @@ class Auralizer:
     Responses are cross-faded when a source or microphone moves beyond tol.
     In background mode, playback uses the current responses until replacements are ready.
     A source is silent until its first responses arrive.
-    Each active source retains one spectrum per microphone for reuse across blocks
-    with the same transform length, up to twice the impulse response length.
+    Sources reuse response spectra across blocks with the same partition count
+    and transform length. The combined transform length per microphone and
+    source is limited to twice the impulse response length for reuse.
     Exiting a context manager waits for the running calculation to finish.
     """
 
@@ -395,7 +423,7 @@ class Auralizer:
             raise ValueError("use track_paths to keep the paths of each response")
         self.track_paths = bool(track_paths)
         self._sample = 0
-        self._nfft = None
+        self._mix_shape = None
         self.room, self.fs, self.duration, self.tol = room, int(fs), float(duration), float(tol)
         self.n_rir = round(samples)
         self.rir_kw = rir_kw
@@ -1288,8 +1316,8 @@ class Auralizer:
             return out
         updates, requests = [], []
         recordings = self._prepare_block()
-        mix = _BlockMix(self.n_rir, n)
-        retain = mix.nfft <= 2 * self.n_rir
+        mix = _BlockMix(self.n_rir, n, len(self._mics))
+        retain = mix.parts * mix.nfft <= 2 * self.n_rir
         for name, s in self._src.items():
             if "measured" in s:
                 current = recordings[name]
@@ -1310,13 +1338,13 @@ class Auralizer:
             buf = np.concatenate([s["hist"], samples])
             spectrum = None
             if current is not None:
-                cached = s["spectrum"] if self._nfft == mix.nfft else None
+                cached = s["spectrum"] if self._mix_shape == mix.shape else None
                 spectrum = mix.add(buf, current.response, previous, cached)
             hist = buf[n:] if retain else buf[n:].copy()
             updates.append((s, cursor, hist, previous, current, running, pending, spectrum if retain else None))
         mix.write(out)
         self._store_recordings(recordings)
-        self._nfft = mix.nfft
+        self._mix_shape = mix.shape
         for s, cursor, hist, previous, current, running, pending, spectrum in updates:
             s["i"], s["hist"], s["previous"], s["active"] = cursor, hist, previous, current
             s["spectrum"] = spectrum

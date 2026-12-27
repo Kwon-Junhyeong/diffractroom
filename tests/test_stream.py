@@ -223,6 +223,30 @@ def test_mixed_source_blocks(monkeypatch):
             start += n
 
 
+@pytest.mark.parametrize("length", [16384, 16411, 48000])
+def test_long_response_blocks_and_fades(length):
+    blocks = [length + 5, 1, 32, 128, 128, 130, length // 16, length // 16 + 1, 960, 960, length]
+    rng = np.random.default_rng(333)
+    h = rng.normal(size=(2, 4, length)) / np.sqrt(length)
+    signals = rng.normal(size=(2, sum(blocks)))
+    points = np.array([[1. + .25 * i, .5, 1.] for i in range(4)])
+    ref = np.array([sum(fftconvolve(x, row[i]) for x, row in zip(signals, h)) for i in range(4)])
+    with Auralizer(fs=48000, duration=length / 48000, cache=0) as player:
+        for i, (signal, rows) in enumerate(zip(signals, h)):
+            player.add_measured_source(i, SRC, signal, ResponseGrid(points, rows), loop=False)
+        previous = np.array([0, 1])
+        start = 0
+        for step, n in enumerate(blocks):
+            current = (previous + (step % 3 != 0)) % len(points)
+            player.set_array(points[current])
+            samples = slice(start, start + n)
+            w = (np.arange(n) + .5) / n
+            expected = ref[previous, samples] * (1 - w) + ref[current, samples] * w
+            np.testing.assert_allclose(player.step(n), expected, atol=2e-12)
+            previous = current
+            start += n
+
+
 def test_large_source_sum():
     p = [[1., 1.2, 1.3]]
     grid = ResponseGrid(p, [[1., 0.]])
