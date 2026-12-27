@@ -1080,6 +1080,36 @@ def test_utd_shared_face_boundary(xi, reflection):
         np.testing.assert_allclose(h, sum(row["transfer"] for row in rows), atol=1e-12)
 
 
+@pytest.mark.parametrize("reflection", ["plane", "spherical"])
+@pytest.mark.parametrize("mode", ["utd", "hybrid"])
+def test_offset_edges_at_shadow_boundary(mode, reflection):
+    occ = np.zeros((70, 90))
+    occ[30:, :30] = 1
+    occ[:31, 47:] = 1
+    opts = {"backend": "numpy"}
+    if mode == "hybrid":
+        pytest.importorskip("torch")
+        opts = {"backend": "torch", "device": "cpu"}
+    room = Room(occ, cell=.2, height=3., xi=18., use_numba=False, double_diffraction=mode,
+                wall_reflection=reflection, **opts)
+    src = [5.4, 5.97, 1.5]
+    # The line through (6, 6) and (9.4, 6.2) separates the one-edge and two-edge regions.
+    boundary = 6. + (11.9 - 6.) * .2 / 3.4
+    mics = [[11.9, y, 1.1] for y in (6.24, boundary - 1e-6, boundary, boundary + 1e-6)]
+    f = [130., 415., 805., 1150.]
+    paths = room.prepare(src, mics, lmax=6.61)
+    parts = paths.transfer(f, components=True, channel_batch=4, block_size=2)
+    assert not np.any(parts["d1"][:2])
+    assert np.max(abs(parts["d1"][-1])) > .05
+    assert np.max(abs(parts["d2"][0])) > .01
+    total = sum(parts.values())
+    assert np.max(abs(np.diff(total[1:], axis=0))) < 1e-6
+    reverse = np.concatenate([room.transfer(m, src, f, lmax=6.61) for m in mics])
+    np.testing.assert_allclose(total, reverse, rtol=0., atol=1e-12)
+    rows = paths.path_transfers(f)
+    np.testing.assert_allclose(total, sum(r["transfer"] for r in rows), rtol=0., atol=1e-12)
+
+
 def test_utd_shared_face_short_outer_legs():
     torch = pytest.importorskip("torch")
     occ = np.zeros((40, 20))

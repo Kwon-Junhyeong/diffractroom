@@ -10,7 +10,7 @@ import numpy as np
 from scipy.special import wofz
 
 from . import impedance
-from .diffraction import _btm_kernel, _integration_stats, _shared_utd, _sum_rows
+from .diffraction import _btm_kernel, _integration_stats, _sum_rows, _utd_pair
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, utd_D
 from .geometry import C_SOUND, _sound_speed, grazing_limit
 from .paths import Leg, PathFinder
@@ -162,7 +162,7 @@ class Model:
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
     wall_reflection : {"plane", "spherical"}, optional
-        Vertical wall model for specular paths, single diffraction and UTD pairs on a shared face.
+        Vertical wall model for specular paths, single diffraction and UTD pairs.
     btm : bool, optional
         Second-order BTM for corner pairs whose middle leg runs without reflection along a face both share or is
         shorter than btm_near, UTD for the others; False: UTD for every pair and no third- or fourth-order paths.
@@ -778,7 +778,9 @@ class Model:
             h = sb * s_in * s_out / (s_in + s_out)
             margin = grazing_limit(h)
             gap = h * np.abs(incident + outgoing - np.pi)
-            width = length * cosine / sb
+            # Limit the influence of the specular boundary when both rays graze a long face.
+            shadow = np.abs(np.pi - np.abs(incident - outgoing))
+            width = np.minimum(length * cosine / sb, h * (shadow + SB_FADE))
             # Reserve the tolerance at each end of the projected face.
             t = (gap - margin) / np.maximum(width - 2 * margin, margin)
             weight = 1 - (1 - w) * _smoothstep(t)
@@ -1063,10 +1065,8 @@ class Model:
                 _sum_rows(out, slice(s0, s0 + rows), term, channel_ends)
             return out
 
-        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp, split=False, grazing_distance=None):
-            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
-                         delta=T(dlp[sl]), split=split,
-                         grazing_distance=None if grazing_distance is None else grazing_distance[sl])
+        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
+            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]), delta=T(dlp[sl]))
 
         sphere = None
         if not preview and self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
@@ -1163,60 +1163,38 @@ class Model:
             m = np.hypot(Hh, dzr) <= lmax
             s1, s2, s3 = (np.hypot(h, dzr * h / Hh) for h in (h1, h2, h3))
             sinb = Hh / np.hypot(Hh, dzr)
-            r = w[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
             kd = Pz(kinds[:, None], m.shape)
             remaining = None
             if self.match_reflection_order:
                 orders = np.array([len(a.walls) + len(b.walls) + len(c.walls) for _, _, a, b, c in d2])
                 remaining = Pz((self.pf.max_order - orders)[:, None], m.shape)
-            if not preview and not self.btm:
-                mu = m & along[:, None]
-                if mu.any():
-                    x, y, z = s1[mu], s2[mu], s3[mu]
-                    sb = sinb[mu]
-                    budget = None if remaining is None else remaining[mu]
-
-                    def edge(face, outer, corner, left, right):
-                        a, b, ci = (Pz(v[:, None], m.shape)[mu] for v in (face, outer, corner))
-                        angle = np.where(a == 0., b, 1.5 * np.pi - b)
-                        r0, rn, delta = single_faces(a, b, sb, ci, left, right)
-                        return angle, np.where(a == 0., r0, rn), np.where(a == 0., rn, r0), delta
-
-                    a = edge(pa, pap, cA, x, y + z)
-                    b = edge(pbp, pb, cB, z, x + y)
-                    pair = _shared_utd(xp, k, (x, y, z), sb, a, b, budget, sphere)
-                    gain, factors = wall_factors(C, sinb, s1 + s2 + s3, mu, pair)
-                    amp = w[:, None] * gain * zfac(sinb)
-                    spread = 1 / np.sqrt(x * y * z * (x + y + z))
-                    parts["d2"] += phase_sum(amp[mu] * spread, x + y + z, factors, **reduction(d2, ends, mu))
-            mu = m & (kd == 0) & ~along[:, None]
-            if not preview and mu.any():
-                L1 = (s1 * s2 * sinb ** 2 / (s1 + s2))[mu]
-                L2 = (s3 * (s1 + s2) * sinb ** 2 / (s1 + s2 + s3))[mu]
-                # Only the two legs adjacent to the second corner set its clearance.
-                clearance = Pz(h2 * h3 / (h2 + h3), m.shape)[mu]
-                spread = ((1 / s1) * np.sqrt(s1 / (s2 * (s1 + s2))) * np.sqrt((s1 + s2) / (s3 * (s1 + s2 + s3))))[mu]
+            for shared in (True, False):
+                mu = m & (kd == 0) & (along[:, None] == shared)
+                if preview or not mu.any():
+                    continue
+                x, y, z = s1[mu], s2[mu], s3[mu]
                 sb = sinb[mu]
-                A_ = [Pz(x[:, None], m.shape)[mu] for x in (pa, pap, pb, pbp)]
-                Ra0, Ran, dla = utd_faces(A_[0], A_[1], sb, Pz(cA[:, None], m.shape)[mu], s1[mu], s2[mu])
-                Rb0, Rbn, dlb = utd_faces(A_[2], A_[3], sb, Pz(cB[:, None], m.shape)[mu], s2[mu], s3[mu])
-                if remaining is None or np.all(remaining[mu] >= 2):
-                    DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
-                                     * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, grazing_distance=clearance))
-                else:
-                    budget = remaining[mu]
+                budget = None if remaining is None else remaining[mu]
 
-                    def DD(sl):
-                        a, ar = utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla, split=True)
-                        b, br = utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, split=True,
-                                      grazing_distance=clearance)
-                        one = T((budget[sl] >= 1).astype(float))[:, None]
-                        two = T((budget[sl] >= 2).astype(float))[:, None]
-                        return a * b + one * (a * br + ar * b) + two * ar * br
+                def edge(inner, outer, corner, left, right):
+                    a, b, ci = (Pz(v[:, None], m.shape)[mu] for v in (inner, outer, corner))
+                    r0, rn, delta = single_faces(a, b, sb, ci, left, right)
+                    if not shared:
+                        return a - b, a + b, r0, rn, delta
+                    # Measure the outer angle from the shared face at either end.
+                    angle = np.where(a == 0., b, 1.5 * np.pi - b)
+                    return angle, angle, np.where(a == 0., r0, rn), np.where(a == 0., rn, r0), delta
 
-                parts["d2"] += phase_sum(r[mu] * spread, (s1 + s2 + s3)[mu], DD, **reduction(d2, ends, mu))
+                a = edge(pa, pap, cA, x, y + z)
+                b = edge(pbp, pb, cB, z, x + y)
+                pair = _utd_pair(xp, k, (x, y, z), sb, a, b, budget, sphere, shared)
+                gain, factors = wall_factors(C, sinb, s1 + s2 + s3, mu, pair)
+                amp = w[:, None] * gain * zfac(sinb)
+                spread = 1 / np.sqrt(x * y * z * (x + y + z))
+                parts["d2"] += phase_sum(amp[mu] * spread, x + y + z, factors, **reduction(d2, ends, mu))
             mb = m & (kd > 0)
             if mb.any():
+                r = w[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
                 cols.append(Pz(zi[None, :], m.shape)[mb])
                 cols.append(np.full(int(mb.sum()), zr))

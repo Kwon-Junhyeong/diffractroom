@@ -301,8 +301,8 @@ class Room:
         `xi_from_absorption` converts a random-incidence absorption coefficient.
     wall_reflection : {"plane", "spherical"}, optional
         For vertical walls, use plane or spherical reflection coefficients on specular paths
-        and single diffraction. Also applies to UTD pairs along a shared face. The default
-        is "plane". Other paths and floor and ceiling images retain their usual coefficients.
+        and paths with one or two UTD edges. The default is "plane". BTM integrals,
+        higher orders and floor and ceiling images retain their usual coefficients.
     match_reflection_order : bool, optional
         For one or two edges, use max_reflections for the whole path. Each
         reflected term at an edge counts as one additional reflection. Higher

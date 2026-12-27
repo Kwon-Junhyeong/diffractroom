@@ -223,8 +223,8 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False,
     return scale * terms
 
 
-def _shared_utd(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere):
-    """Two UTD edges on one face, using local and continued path lengths at each edge."""
+def _utd_pair(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere, shared):
+    """Reciprocal UTD product using local and continued path lengths at both edges."""
     x, y, z = legs
     total = x + y + z
     ha = x * y / (x + y) * sinb
@@ -236,7 +236,7 @@ def _shared_utd(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere):
     gap = (x / (x + y)) * (z / (y + z))
     coupling = np.divide(rho * (1 + rho), gap, out=np.zeros_like(gap), where=gap > xp.finfo(k.dtype).eps)
     limited = remaining is not None and np.any(remaining < 2)
-    split = limited or sphere is not None
+    split = limited or (shared and sphere is not None)
     scale = -_E_M4 / (3 * xp.sqrt(2 * math.pi * k)[None, :])
 
     def column(v):
@@ -249,29 +249,39 @@ def _shared_utd(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere):
         size = len(sb)
 
         def edge(data, h, extended):
-            angle, common, other, delta = (v[sl] for v in data)
-            # With one leg on the face the four cotangent terms reduce to two.
+            direct_angle, reflected_angle, c0, cn, delta = (v[sl] for v in data)
             lengths = np.concatenate((h[sl] * sb, extended[sl]))
-            args = xp, k, lengths, np.tile(h[sl], 2), np.tile(angle, 2), 1.5
-            plus, minus = _cot_F(*args, 1), _cot_F(*args, -1)
-            if sphere is None:
-                r0, rn = column(common), column(other)
-            else:
-                r0, rn = sphere(common, total[sl]), sphere(other, total[sl])
+            clearance = np.tile(h[sl], 2)
+
+            def cot(angle, sign):
+                return _cot_F(xp, k, lengths, clearance, np.tile(angle, 2), 1.5, sign)
+
+            plus = cot(direct_angle, 1)
+            minus = cot(direct_angle, -1)
             direct = plus[:size] + minus[:size] + column(delta)
+            change = (plus[size:] - plus[:size]) + (minus[size:] - minus[:size])
+            # A leg on the face makes the direct and reflected angles equal.
+            if not shared:
+                plus = cot(reflected_angle, 1)
+                minus = cot(reflected_angle, -1)
+            if sphere is None:
+                r0, rn = column(c0), column(cn)
+            else:
+                r0, rn = sphere(c0, total[sl]), sphere(cn, total[sl])
             reflected = r0 * minus[:size] + rn * plus[:size]
-            dp = plus[size:] - plus[:size]
-            dm = minus[size:] - minus[:size]
+            dr = r0 * (minus[size:] - minus[:size]) + rn * (plus[size:] - plus[:size])
             if not split:
-                return direct + reflected, (1 + r0) * dm + (1 + rn) * dp
-            return (direct, reflected), (dp + dm, r0 * dm + rn * dp)
+                return direct + reflected, change + dr
+            return (direct, reflected), (change, dr)
 
         def product(a, b):
             if not split:
-                return .5 * a * b
+                return .5 * a * b if shared else a * b
             da, ra = a
             db, rb = b
             direct = da * db
+            if not shared:
+                return direct + one * (da * rb + ra * db) + two * ra * rb
             # Subtract the common grazing contribution before counting a second reflection.
             cross = da * rb + ra * db - q * direct
             return direct + one * cross + .5 * two * (ra - q * da) * (rb - q * db)
@@ -280,7 +290,7 @@ def _shared_utd(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere):
         if limited:
             one = column((remaining[sl] >= 1).astype(float))
             two = column((remaining[sl] >= 2).astype(float))
-        if sphere is not None:
+        if shared and sphere is not None:
             q = sphere(np.zeros_like(sb), total[sl])
         a, diff_a = edge(edge_a, ha, la)
         b, diff_b = edge(edge_b, hb, lb)
