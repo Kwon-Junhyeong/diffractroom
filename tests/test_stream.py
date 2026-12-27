@@ -2048,6 +2048,29 @@ def test_scattered_float32_point_on_a_tilted_face():
         grid.sample(np.stack([p[0], q * .99 + p[3] * .01]))
 
 
+@pytest.mark.parametrize("shift", [0., .05])
+def test_scattered_height_outside_two_sloping_faces(shift):
+    p = np.array([[1.1, 2., 1.5], [1.1 + shift, 2.1, 1.5], [1.2, 2., 1.6], [1., 2., 1.6]])
+    grid = ResponseGrid(p, p, layout="scattered")
+    x = 1. + shift / 4
+    for height in (1.5, 1.5 + 1e-9):
+        q = MicArray.circle([x, 2.025, height], np.float32(.1), 1)
+        h = grid.sample(q)[0]
+        assert abs(h[0] - q.positions[0, 0]) <= np.spacing(np.float32(.1)) / 2
+        np.testing.assert_allclose(h[1:], [2.025, height], rtol=0, atol=5e-15)
+    with pytest.raises(ValueError, match="convex hull"):
+        grid.sample(MicArray.circle([x, 2.025, 1.5 - 1e-9], np.float32(.1), 1))
+
+
+@pytest.mark.parametrize("count", [2, 3, 4])
+def test_scattered_rounded_radius_preserves_height(count):
+    p = np.array([[1., 2., 1.5], [1.1, 2., 1.6], [1., 2.1, 1.5], [1., 2., 1.6]])[:count]
+    y = 2. if count == 2 else 2.025
+    q = MicArray.circle([.925, y, 1.525], np.float32(.1), 1)
+    grid = ResponseGrid(p, p, layout="scattered")
+    np.testing.assert_allclose(grid.sample(q)[0], [1.025, y, 1.525], rtol=0, atol=5e-15)
+
+
 def test_scattered_distance_near_a_vertex():
     t = [1.125, 2., 1.5] + .125 * np.array([[0, 0, 0], [1, 0, 1], [0, 1, 1], [-1, -1, 1]])
     q = MicArray.circle([1., 2., 1.5 + 1e-9], np.float32(.125), 1)

@@ -117,6 +117,28 @@ def _face_weights(vertices, target, error):
     return None
 
 
+def _boundary_weights(vertices, target, error, active, negative):
+    """Keep a point on a shared edge if possible, then try the adjacent faces."""
+    if len(active) == 2:
+        a, b = vertices[active]
+        t = _segment_fraction(b - a, target - a, error)
+        if t is not None:
+            weights = np.zeros(len(vertices))
+            weights[active] = 1. - t, t
+            return weights
+    if len(vertices) == 3:
+        return _face_weights(vertices, target, error)
+    # A segment from outside to inside a tetrahedron crosses a face opposite a negative weight.
+    faces = (active,) if len(active) == 3 else (np.delete(np.arange(4), i) for i in negative)
+    for face in faces:
+        w = _face_weights(vertices[face], target, error)
+        if w is not None:
+            weights = np.zeros(4)
+            weights[face] = w
+            return weights
+    return None
+
+
 class _Scattered:
     """Linear interpolation in the line, plane or volume spanned by the microphones."""
 
@@ -138,6 +160,7 @@ class _Scattered:
         axes = np.max(np.abs(scaled @ basis.T), axis=0) > self.tol + np.abs(basis) @ error
         self.basis = basis[axes].T
         self.normals = basis[~axes].T
+        self.tilted = np.count_nonzero(delta.any(axis=0)) > self.basis.shape[1]
         self.residual = np.max(np.abs(scaled @ self.normals), axis=0)
         coords = scaled @ self.basis
         self.order = order
@@ -192,9 +215,19 @@ class _Scattered:
             tol = self.tol + error @ np.abs(self.basis[:, 0])
             if np.any((x < self.line[0] - tol) | (x > self.line[-1] + tol)):
                 raise ValueError("positions must lie within the measured interval")
-            ids, weights = _grid_weights(self.line, x.clip(self.line[0], self.line[-1]), False)
+            x = x.clip(self.line[0], self.line[-1])
+            if self.tilted:
+                direction = self.basis[:, 0]
+                bounds = error + self.tol + np.abs(self.normals) @ self.residual
+                length = self.line[-1] - self.line[0]
+                for i in np.flatnonzero(np.any(np.abs(x[:, None] * direction - delta) > bounds, axis=1)):
+                    t = _segment_fraction(length * direction, delta[i] - self.line[0] * direction, bounds[i])
+                    if t is None:
+                        raise ValueError("positions must lie within the measured interval")
+                    x[i] = min(self.line[-1], self.line[0] + t * length)
+            ids, weights = _grid_weights(self.line, x, False)
         else:
-            ids, weights = self._simplex_weights(q, error)
+            ids, weights = self._simplex_weights(q, delta, error)
         if not snapped.any():
             return self.order[ids], weights
         rows = np.broadcast_to(closest[:, None], (len(points), ids.shape[1])).copy()
@@ -204,7 +237,7 @@ class _Scattered:
         mix[snapped, 0] = 1.
         return rows, mix
 
-    def _barycentric(self, idx, q, error):
+    def _barycentric(self, idx, q, target, error):
         transform = self.transform[idx]
         grad = transform[:, :-1]
         a = np.einsum("mij,mj->mi", grad, q - transform[:, -1])
@@ -216,38 +249,38 @@ class _Scattered:
         tol = np.minimum(tol, _MAX_ROUNDING)
         valid = (weights >= -tol).all(axis=1) & resolved
         small = weights <= tol
-        # Removing a small weight can move a point along a more precise axis.
-        check = np.flatnonzero(valid & np.any(small & (weights > self.tol), axis=1))
+        # Projection and removing small weights of either sign can move a more precise coordinate.
+        moved = np.any(small & (np.abs(weights) > self.tol), axis=1)
+        if self.tilted:
+            moved |= np.any(np.abs(q @ self.basis.T - target) > error, axis=-1)
+        check = np.flatnonzero(valid & moved)
         if len(check):
-            vertices = self.mesh.points[self.mesh.simplices[idx[check]]]
+            ids = self.order[self.mesh.simplices[idx[check]]]
+            vertices = (self.tree.data[ids] - self.origin) / self.scale
             kept = np.where(small[check], 0., weights[check])
-            centre = np.broadcast_to(q, (len(idx), self.basis.shape[1]))[check]
-            delta = np.einsum("ij,ijk->ik", kept, vertices - centre[:, None, :]) @ self.basis.T
-            bounds = np.broadcast_to(error, (len(idx), 3))[check] * kept.sum(axis=1, keepdims=True)
-            mismatch = np.any(np.abs(delta) > bounds + self.tol, axis=1)
+            centre = np.broadcast_to(target, (len(idx), 3))[check]
+            delta = np.einsum("ij,ijk->ik", kept, vertices - centre[:, None, :])
+            bounds = np.broadcast_to(error, (len(idx), 3))[check] + self.tol
+            mismatch = np.any(np.abs(delta) > bounds * kept.sum(axis=1, keepdims=True), axis=1)
             for j in np.flatnonzero(mismatch):
                 row = check[j]
                 active = np.flatnonzero(kept[j])
-                allowed = bounds[j] / kept[j].sum() + self.tol
-                if len(active) == 3:
-                    w = _face_weights(vertices[j, active] @ self.basis.T, centre[j] @ self.basis.T, allowed)
-                    if w is not None:
-                        weights[row, active] = w
-                        continue
-                if len(active) == 2:
-                    a, b = vertices[j, active]
-                    t = _segment_fraction((b - a) @ self.basis.T, (centre[j] - a) @ self.basis.T, allowed)
-                    if t is not None:
-                        weights[row, active] = 1. - t, t
-                        continue
-                small[row] = weights[row] <= self.tol
+                negative = np.flatnonzero(weights[row] < -self.tol)
+                w = _boundary_weights(vertices[j], centre[j], bounds[j], active, negative)
+                if w is not None:
+                    weights[row] = w
+                    small[row] = False
+                elif len(negative) or len(weights[row]) == 3:
+                    valid[row] = False
+                else:
+                    small[row] = weights[row] <= self.tol
         weights[small] = 0.
         return weights, valid
 
-    def _simplex_weights(self, q, error):
+    def _simplex_weights(self, q, target, error):
         idx = self.mesh.find_simplex(q, tol=self.tol)
         error = error + self.tol
-        weights, valid = self._barycentric(idx, q, error)
+        weights, valid = self._barycentric(idx, q, target, error)
         missing = np.flatnonzero((idx < 0) | ~valid)
         if len(missing):
             # Rounded boundary points can form nearly flat cells next to a valid simplex.
@@ -257,7 +290,7 @@ class _Scattered:
             hi = corners.max(axis=1) + margin
             for i in missing:
                 candidates = np.flatnonzero(np.all((q[i] >= lo) & (q[i] <= hi), axis=1))
-                w, ok = self._barycentric(candidates, q[i], error[i:i + 1])
+                w, ok = self._barycentric(candidates, q[i], target[i], error[i:i + 1])
                 if not ok.any():
                     raise ValueError("positions must lie within the convex hull of the measurements")
                 best = np.argmax(np.where(ok, w.min(axis=1), -np.inf))
