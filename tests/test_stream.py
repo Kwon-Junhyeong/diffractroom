@@ -293,6 +293,44 @@ def test_moving_pulse_near_recording_ends(first):
         np.testing.assert_allclose(a.step(512), 0., atol=1e-12)
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_precomputed_playback_tracks_motion_and_decay(layout):
+    rng = np.random.default_rng(42)
+    p = np.array([[1., 1., 1.], [2., 1., 1.], [3., 1., 1.]])
+    grid = ResponseGrid(p, rng.normal(size=(3, 256)).astype("f"), layout=layout)
+    signals = rng.normal(size=(2, 400))
+    with Auralizer(fs=FS, duration=256 / FS) as a, Auralizer(fs=FS, duration=256 / FS) as b:
+        for i, x in enumerate(signals):
+            a.add_measured_source(i, SRC, x, grid, loop=False)
+            b.add_measured_source(i, SRC, x, grid, loop=False, precompute=i == 0)
+        for j, n in enumerate([128, 64, 256, 80, 180, 128]):
+            q = p[:2] + [.25 * (j % 3), 0., 0.]
+            a.set_array(q)
+            b.set_array(q)
+            if j == 1:
+                b.set_array(q - [2., 0., 0.])
+                with pytest.raises(ValueError):
+                    b.step(n)
+                b.set_array(q)
+            np.testing.assert_allclose(a.step(n), b.step(n), atol=1e-12)
+            for key in ("recording_indices", "microphones"):
+                np.testing.assert_array_equal(a.response(0)[key], b.response(0)[key])
+        assert b.estimate(128)["precomputed_bytes"] == 3 * (400 + 256 - 1) * 8
+        assert b.estimate(128)["plan_bytes"] > 0
+        b.remove_source(0)
+        assert b.estimate(128)["plan_bytes"] == 0
+        np.testing.assert_allclose(b.step(32), 0., atol=1e-12)
+
+
+def test_precomputed_playback_validation_preserves_source():
+    grid = ResponseGrid([SRC], np.eye(1, 32))
+    with Auralizer(fs=FS, duration=32 / FS) as player:
+        player.set_array(SRC)
+        player.add_measured_source("x", SRC, [1.], grid)
+        for opts in ({}, {"loop": False, "align": True}, {"loop": False, "max_bytes": 255}):
+            with pytest.raises(ValueError, match="precompute"):
+                player.add_measured_source("x", SRC, [0.], grid, precompute=True, **opts)
+        np.testing.assert_allclose(player.step(32), 1., atol=1e-12)
 
 
 @pytest.mark.parametrize("length", [16384, 16411, 48000])
