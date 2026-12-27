@@ -119,6 +119,25 @@ def test_screen_uniform_band_matches_individual_frequencies(count, reverse):
     assert_allclose(actual[:, selected], expected, atol=2e-13, rtol=0)
 
 
+@pytest.mark.parametrize("tilted", [False, True])
+def test_screen_band_with_ray_at_quadrature_node(tilted):
+    vertices = PLATE[:, [0, 2, 1]]
+    x = .5 if tilted else np.nextafter(.5, 1.)
+    y = .5 * np.polynomial.legendre.leggauss(16)[0][8]
+    src, rec = np.array([[x, y, 1.25], [x, y, -1.25]])
+    if tilted:
+        rotate = Rotation.from_euler("xyz", [65, 22, 13], degrees=True).apply
+        vertices = rotate(vertices)
+        src, rec = rotate([src, rec])
+    f = np.linspace(100., 500., 513)
+    result = screen_transfer(src, rec, f, vertices)[0]
+    direct = np.concatenate([screen_transfer(src, rec, block, vertices)[0] for block in np.array_split(f, 5)])
+    assert_allclose(result, direct, atol=2e-13, rtol=0)
+    keep = [0, 48, 256, 512]
+    expected = _surface(src, rec, f[keep], vertices, 343.)
+    assert_allclose(result[keep], expected, atol=2e-13, rtol=0)
+
+
 def test_screen_frequency_order_and_cutoff():
     freqs = np.array([-20., 0., .99, 300., 1700.])[::-1]
     actual = screen_transfer(-MIC, MIC, freqs, PLATE)

@@ -96,7 +96,8 @@ def _uniform_band(k, excess, amplitude):
     cells = np.rint(angle * (size / (2 * np.pi)))
     offset = (angle - (2 * np.pi / size) * cells) * count
     bins = cells.astype(np.intp) % size
-    gains = amplitude * np.exp(-1j * k[centre] * excess)
+    phase = -1j * k[centre] * excess
+    gains = amplitude * np.exp(phase)
 
     # The nearest FFT bin leaves a phase error of at most pi/4 over
     # the centred band. The 17th-order remainder is below 5e-17.
@@ -105,6 +106,10 @@ def _uniform_band(k, excess, amplitude):
         row.real = np.bincount(bins, gains.real, minlength=size)
         row.imag = np.bincount(bins, gains.imag, minlength=size)
         gains *= offset / (order + 1)
+    # On the direct ray, the weight can grow as the phase vanishes.
+    # Subtract the constant term in the zero bin before the transform.
+    zero = bins == 0
+    grid[0, 0] = np.expm1(phase[zero]) @ amplitude[zero] - amplitude[~zero].sum()
     coeff = fft(grid, overwrite_x=True)
     n = np.arange(count) - centre
     factor = (-1j / count) * n
@@ -112,7 +117,7 @@ def _uniform_band(k, excess, amplitude):
     for row in coeff[::-1]:
         result *= factor
         result += row[n]
-    return result - amplitude.sum()
+    return result
 
 
 def _edge_spectrum(k, excess, amplitude):
