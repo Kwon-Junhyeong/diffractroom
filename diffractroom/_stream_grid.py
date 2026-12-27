@@ -402,6 +402,19 @@ class ResponseGrid:
         self._bounds = [_sample_bounds(axis) for axis in axes]
         self._coords = [_sample_axis(axis, self._precision) for axis in axes]
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "_grid" in state and "_h" not in state:
+            # rows[z, y, x] indexes the recordings in their original order.
+            x, y, z = self._axes
+            rows = self._rows
+            positions = np.full((rows.size, 3), np.nan, dtype=self._precision)
+            positions[rows, 0] = x
+            positions[rows, 1] = y[:, None]
+            positions[rows, 2] = z[:, None, None]
+            ResponseGrid.__init__(self, positions, self._grid.h)
+            del self._grid
+
     def _prepare_playback(self, align):
         """Compile the playback loops even if the first position is a recording."""
         if self._mix is _mix_rows:
