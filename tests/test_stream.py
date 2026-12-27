@@ -665,6 +665,93 @@ def test_interpolated_arrivals(background):
         assert a.computed == 2
 
 
+def test_source_patterns_share_only_matching_responses():
+    class Pattern:
+        __hash__ = None
+
+        def __init__(self, sign):
+            self.sign = sign
+
+        def __call__(self, direction, frequencies):
+            return (1. + self.sign * direction[:, 0]) / 2.
+
+        def __eq__(self, other):
+            raise AssertionError("pattern equality is undefined")
+
+    r = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    kw = dict(fs=FS, duration=.02, fmax=1500., lmax=1.5)
+    src = [3., 3., 1.]
+    mics = [[4., 3., 1.], [2., 3., 1.]]
+    left, right = Pattern(-1), Pattern(1)
+    impulse = np.r_[1., np.zeros(159)]
+    with Auralizer(r, **kw, source_directivity=left) as a:
+        a.set_array(mics)
+        a.add_source("left", src, impulse)
+        a.add_source("right", src, 2 * impulse, source_directivity=right)
+        a.add_source("same", src, 3 * impulse, source_directivity=left)
+        a.preload()
+        assert a.computed == 2
+        with pytest.raises(ValueError, match="source_directivity"):
+            a.add_source("right", src, impulse, source_directivity=False)
+        ref = r.rir(src, mics, **kw)
+        np.testing.assert_allclose(a.step(160), ref * [[2.], [4.]], atol=1e-12)
+        a.add_source("right", src, impulse)
+        np.testing.assert_allclose(a.step(160), ref * [[0.], [5.]], atol=1e-12)
+        assert a.computed == 2
+
+
+@pytest.mark.parametrize("moving_source", [False, True])
+def test_directional_routes_at_the_same_position(moving_source):
+    r = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    kw = dict(fs=FS, duration=.02, fmax=1500., lmax=1.5)
+    src = np.array([3., 3., 1.])
+    mics = np.array([[4., 3., 1.], [2., 3., 1.]])
+    signal = np.r_[1., np.zeros(159)]
+    shift = np.array([.025, 0., 0.])
+    poses = [src + i * shift if moving_source else mics - i * shift for i in range(3)]
+    with Auralizer(r, **kw, interpolate=True, tol=.1, cache=4) as a:
+        a.set_array(mics)
+        a.add_source("a", src, signal, source_directivity=lambda d, f: (1 + d[:, 0]) / 2)
+        a.add_source("b", src, 2 * signal, source_directivity=lambda d, f: (1 - d[:, 0]) / 2)
+        if moving_source:
+            for name in ("a", "b"):
+                a.preload_source_route(name, poses)
+            a.move_source("a", poses[1])
+            a.move_source("b", poses[1])
+        else:
+            assert a.preload_route(poses, split_on_visibility=True) == 2
+            a.set_array(poses[1])
+        h = a.step(160)
+        ref = r.rir(src, mics - shift, **kw) * [[1.], [2.]]
+        assert np.linalg.norm(h - ref) < .01 * np.linalg.norm(ref)
+        assert a.computed == 4
+        assert all(a.response(name)["interpolated"] for name in ("a", "b"))
+
+
+@pytest.mark.parametrize("moving_source", [False, True])
+def test_directional_grids_and_replacement(moving_source):
+    r = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    kw = dict(fs=FS, duration=.02, fmax=1500., lmax=1.5)
+    src = [3., 3., 1.]
+    mics = [[4., 3., 1.]]
+    impulse = np.r_[1., np.zeros(159)]
+    with Auralizer(r, **kw, interpolate=True, background=True) as a:
+        a.set_array(mics)
+        a.add_source("a", src, impulse)
+        a.add_source("b", src, impulse, source_directivity=lambda d, f: .5)
+        load = a.preload_source_grid if moving_source else a.preload_grid
+        x = 3. if moving_source else 4.
+        for name in ("a", "b"):
+            load(name, [x, x + .05], [3., 3.05], 1., wait=False).result(timeout=10)
+        ref = r.rir(src, mics, **kw)
+        np.testing.assert_allclose(a.step(160), 1.5 * ref, atol=1e-12)
+        count = a.computed
+        a.add_source("b", src, impulse)
+        load("b", [x, x + .05], [3., 3.05], 1.)
+        np.testing.assert_allclose(a.step(160), 2 * ref, atol=1e-12)
+        assert a.computed == count
+
+
 @pytest.mark.parametrize("moving_source", [False, True])
 def test_route_with_one_microphone_in_a_source_null(moving_source):
     r = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
