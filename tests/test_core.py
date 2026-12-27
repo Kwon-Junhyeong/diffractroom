@@ -250,6 +250,84 @@ def test_direct_floor_and_ceiling_images():
     assert np.allclose(G[0], sum(np.exp(-1j * k * L) / L for L in (L1, L2, L3)), rtol=1e-12, atol=0)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_omit_floor_and_ceiling(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    room = Room(box(30, 30), height=3., backend=backend, device="cpu", double_diffraction="utd",
+                floor_ceiling_order=None, max_reflections=0, use_numba=False)
+    src = np.array([1.1, 1.2, 2.8])
+    mics = np.array([[2.1, 2.2, .2], [4., 1., 1.2]])
+    f = np.array([100., 500., 1000.])
+    distance = np.linalg.norm(mics - src, axis=1)[:, None]
+    expected = np.exp(-2j * np.pi * f * distance / C_SOUND) / distance
+    paths = room.prepare(src, mics)
+    np.testing.assert_allclose(paths.transfer(f, channel_batch=2), expected, atol=1e-12)
+    np.testing.assert_allclose(sum(row["transfer"] for row in paths.path_transfers(f)), expected, atol=1e-12)
+    h = room.rir(src, mics, fs=16000, duration=.02)
+    np.testing.assert_equal(np.argmax(abs(h), axis=1), np.rint(distance[:, 0] * 16000 / C_SOUND))
+
+
+@pytest.mark.parametrize("order", [False, True, np.bool_(False), -1, .5, np.nan])
+def test_invalid_image_order(order):
+    with pytest.raises(ValueError, match="floor_ceiling_order"):
+        presets.resolve("fast", floor_ceiling_order=order)
+
+
+def test_rir_without_images_is_independent_of_room_height():
+    src = (4.5, 4.5, 1.3)
+    mic = (5.5, 4.5, .6)
+    kwargs = dict(fs=8000, duration=.005, lmax=np.inf, fmin=0)
+    signals = []
+    for height in (2.5, 5.):
+        room = Room(np.zeros((20, 20)), cell=.5, height=height, max_length=2., max_reflections=0,
+                    backend="numpy", double_diffraction="utd", floor_ceiling_order=None, use_numba=False)
+        with pytest.warns(UserWarning, match="early response is silent"):
+            assert not room.rir(src, mic, fmax=60, **kwargs).any()
+        h = room.rir(src, mic, fmax=500, **kwargs)
+        assert h.any()
+        np.testing.assert_array_equal(room.rirs([src], [mic], fmax=500, **kwargs)[0], h)
+        signals.append(h)
+    np.testing.assert_array_equal(*signals)
+
+
+def test_unequal_heights_without_images():
+    room = Room(np.zeros((20, 20)), cell=.5, height=5., max_length=2., max_reflections=0,
+                backend="numpy", double_diffraction="utd", floor_ceiling_order=None, use_numba=False)
+    sources = [(4.5, 4.5, 1.3), (4.5, 4.5, 4.8)]
+    mics = [(5.5, 4.5, .6), (5.5, 4.5, 4.1)]
+    kwargs = dict(fs=8000, duration=.005, lmax=np.inf, fmax=500)
+    expected = np.array([[room.rir(s, m, **kwargs)[0] for m in mics] for s in sources])
+    np.testing.assert_array_equal(room.rirs(sources, mics, **kwargs), expected)
+    parts, paths = room.rir(sources[0], mics, components=True, return_paths=True, **kwargs)
+    np.testing.assert_array_equal(sum(parts.values()), expected[0])
+    assert paths.array_paths()
+    with pytest.warns(UserWarning, match="early response is silent"):
+        short = room.rirs(sources, mics, fs=8000, duration=.005, lmax=np.inf, fmin=0, fmax=60)
+    assert not short[0, 0].any() and short[1, 0].any()
+
+
+def test_doorway_without_floor_and_ceiling():
+    pytest.importorskip("torch")
+    occ = np.zeros((60, 60))
+    occ[29, :27] = occ[29, 32:] = 1
+    options = dict(device="cpu", cell=.2, xi=18., double_diffraction="btm", max_reflections=1,
+                   diffraction_reflections=0, btm_span=.9, btm_margin=0., third_order=False,
+                   fourth_order=False, use_numba=False)
+
+    def transfer(height, z, order):
+        room = Room(occ, height=height, floor_ceiling_order=order, **options)
+        paths = room.prepare((4.5, 4.5, z), [(3., 7.6, z), (6., 7.6, z)], lmax=7.2)
+        return paths.transfer([130., 415.], components=True, channel_batch=2)
+
+    # In the taller room the shortest floor and ceiling reflections exceed the length limit.
+    reference = transfer(10., 5., 0)
+    actual = transfer(2.5, 1.4, None)
+    assert np.linalg.norm(reference["d2"]) > 0.
+    for kind in reference:
+        np.testing.assert_allclose(actual[kind], reference[kind], atol=1e-12)
+
+
 @pytest.mark.parametrize("speed", [0, -1, np.nan, np.inf, None, "343", True, [343], 343 + 1j])
 def test_invalid_sound_speed(speed):
     with pytest.raises(ValueError, match="sound_speed"):

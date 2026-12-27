@@ -23,6 +23,13 @@ def free_field(mics, f):
     return np.exp(-2j * np.pi * f[None] * L[:, None] / ev.C) / L[:, None]
 
 
+def test_floor_ceiling_override():
+    assert ev._value("None") is None
+    assert ev._value("null") is None
+    assert type(ev._value("0")) is int
+    assert ev._value("false") is False
+
+
 def test_srp_five_degree_boundary():
     xy = .03 * np.array([[1, 1], [1, -1], [-1, -1], [-1, 1]])
     f = np.array([300., 500., 900., 1200.])

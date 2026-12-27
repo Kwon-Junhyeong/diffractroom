@@ -252,7 +252,7 @@ def _as_arrays(arrays):
 
 
 class _RIRPlan(NamedTuple):
-    """Sampling and frequency grid shared by all source and receiver pairs in a call."""
+    """Sampling and frequency grid for a group of impulse responses."""
 
     fs: float
     n: int
@@ -265,6 +265,18 @@ class _RIRPlan(NamedTuple):
     dtype: object
     channel_batch: int
     source_directivity: object
+
+    @staticmethod
+    def band(nfft, fs, fmin, fmax):
+        f = np.fft.rfftfreq(nfft, 1 / fs)
+        band = f[1:np.searchsorted(f, fmax, side="right")].copy()
+        return band, _band_taper(band, fmin, fmax)
+
+    def with_padding(self, nfft):
+        if nfft == self.nfft:
+            return self
+        freqs, taper = self.band(nfft, self.fs, self.fmin, self.fmax)
+        return self._replace(nfft=nfft, freqs=freqs, taper=taper)
 
     def inverse(self, values):
         spectrum = np.zeros((len(values), self.nfft // 2 + 1), complex)
@@ -1625,13 +1637,14 @@ class Room:
                 grids["total"][j, valid] = sum(parts.values())
         return grids if components else grids["total"]
 
-    def _rir_nfft(self, n, fs, lm):
+    def _rir_nfft(self, n, fs, lm, dz=0.):
         # A path leg lies within the room diagonal between consecutive reflections.
         model = self.model
         diagonal = math.hypot(*self.geometry.occ.shape) * self.cell
         segments = max(int(self.params["max_reflections"]) + 1, 5 * (max(model.mod, model.mod3) + 1))
         plan = diagonal * segments if math.isfinite(lm) else float(self.params["max_length"])
-        distance = min(lm, math.hypot(plan, (2 * model.mz + 2) * self.height))
+        vertical = min(dz, self.height) if model.mz is None else (2 * model.mz + 2) * self.height
+        distance = min(lm, math.hypot(plan, vertical))
         if model.btm and self.geometry.corners:
             # Each integrated edge can lengthen both adjacent legs by at most one span.
             span = model.btm_span
@@ -1663,6 +1676,8 @@ class Room:
         fmax : float, optional
             Highest frequency computed, Hz; default fs / 2, and a higher value (inf included) is taken as fs / 2. Left
             to a default above 4 kHz while the BTM terms run on the CPU, it gives a warning.
+            If the band contains no frequency with nonzero gain, the early response is silent
+            and a warning gives the frequency of the first positive FFT bin.
         fmin : float, optional
             Corner of the high-pass, Hz, below fmax; 0 turns it off.
         tail : bool, optional
@@ -1766,13 +1781,34 @@ class Room:
         lm = self._rir_limit(duration, lmax)
         channel_batch = _batch_size(channel_batch)
         nfft = self._rir_nfft(n, fs, lm)
-        f = np.fft.rfftfreq(nfft, 1 / fs)
-        band = np.nonzero((f > 0) & (f <= fmax))[0]
-        fb = f[band]
-        roll = _band_taper(fb, fmin, fmax)
+        fb, roll = _RIRPlan.band(nfft, fs, fmin, fmax)
         return _RIRPlan(fs, n, lm, fmin, fmax, nfft, fb, roll, dtype, channel_batch, source_directivity)
 
     def _early(self, s, arr, plan, components=False, paths=None):
+        if self.model.mz is not None or self._rir_nfft(plan.n, plan.fs, plan.lmax, self.height) == plan.nfft:
+            return self._early_block(s, arr, plan, components, paths)
+
+        # A distant microphone must not change the frequency grid of the other channels.
+        sizes = [self._rir_nfft(plan.n, plan.fs, plan.lmax, abs(z - s[2])) for z in arr.positions[:, 2]]
+        if min(sizes) == max(sizes):
+            return self._early_block(s, arr, plan.with_padding(sizes[0]), components, paths)
+        blocks = []
+        cuts = [0, *(np.flatnonzero(np.diff(sizes)) + 1), len(arr)]
+        for start, stop in zip(cuts, cuts[1:]):
+            sl = slice(start, stop)
+            subset = None
+            if paths is not None:
+                subset = PreparedPaths(self, s, paths._mics[sl], paths._paths[sl], paths._lmax, paths._seconds)
+            group = plan.with_padding(sizes[start])
+            blocks.append(self._early_block(s, MicArray(arr.positions[sl]), group, components, subset))
+        if components:
+            return {k: np.concatenate([b[k] for b in blocks]) for k in self.model.components}
+        return np.concatenate(blocks)
+
+    def _early_block(self, s, arr, plan, components, paths):
+        if not np.any(plan.taper):
+            warnings.warn("No frequency below fmax has nonzero gain. The early response is silent. "
+                          f"Increase duration or set fmax above {plan.fs / plan.nfft:.8g} Hz.", stacklevel=4)
         if paths is None:
             parts = self._array_transfer(s, arr, plan.freqs, plan.lmax, plan.dtype, plan.channel_batch,
                                          plan.source_directivity)

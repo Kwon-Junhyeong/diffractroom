@@ -1,11 +1,13 @@
 """Path search and diffraction settings for each preset."""
 import math
 
+import numpy as np
+
 PARAMETERS = {
     "max_reflections": "wall reflections of a specular path",
     "diffraction_reflections": "wall reflections per leg of a diffraction path",
     "floor_ceiling_order": "order m of the floor/ceiling images (up to 2m + 1 reflections; 4m + 3 images per path "
-                           "before the length cut)",
+                           "before the length cut), or None to omit floor and ceiling reflections",
     "double_diffraction": "'btm' (every corner pair by BTM), 'hybrid' (BTM for pairs along a shared face and pairs "
                           "closer than btm_near, UTD for the others), 'utd' (UTD only and no third or fourth order; no "
                           "PyTorch needed)",
@@ -61,7 +63,8 @@ def resolve(preset="fast", **overrides):
         raise ValueError("shortest_fifth must be a boolean")
     if p["shortest_fifth"] and p["double_diffraction"] == "utd":
         raise ValueError("shortest_fifth requires double_diffraction='btm' or 'hybrid'")
-    for k in ("max_reflections", "diffraction_reflections", "floor_ceiling_order", "third_order_reflections"):
+    p["floor_ceiling_order"] = _image_order(p["floor_ceiling_order"])
+    for k in ("max_reflections", "diffraction_reflections", "third_order_reflections"):
         if not (_number(k, p[k]) >= 0 and float(p[k]).is_integer()):
             raise ValueError("%s must be a whole number, 0 or more" % k)
     for k in ("btm_span", "btm_ppw", "max_length"):
@@ -71,6 +74,14 @@ def resolve(preset="fast", **overrides):
         if not _number(k, p[k]) >= 0:
             raise ValueError("%s must be 0 or more" % k)
     return p
+
+
+def _image_order(value, name="floor_ceiling_order"):
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not (_number(name, value) >= 0 and float(value).is_integer()):
+        raise ValueError("%s must be a nonnegative integer or None to omit floor and ceiling reflections" % name)
+    return int(value)
 
 
 def _number(name, v):
@@ -84,7 +95,7 @@ def model_kwargs(p):
     """Keyword arguments of model.Model for the parameters p (see resolve)."""
     mode = p["double_diffraction"]
     return dict(max_order=int(p["max_reflections"]), max_order_diff=int(p["diffraction_reflections"]),
-                max_len=float(p["max_length"]), mz=int(p["floor_ceiling_order"]), btm=mode != "utd",
+                max_len=float(p["max_length"]), mz=p["floor_ceiling_order"], btm=mode != "utd",
                 btm_near=math.inf if mode == "btm" else float(p["btm_near"]), btm_span=float(p["btm_span"]),
                 btm_ppw=float(p["btm_ppw"]), btm_margin=float(p["btm_margin"]), order3=bool(p["third_order"]),
                 mod3=int(p["third_order_reflections"]), d3_far=float(p["third_order_far"]),

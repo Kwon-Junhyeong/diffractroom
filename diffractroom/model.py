@@ -14,6 +14,7 @@ from .diffraction import _btm_kernel, _integration_stats, _sum_rows
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, utd_D
 from .geometry import C_SOUND, _sound_speed
 from .paths import Leg, PathFinder
+from .presets import _image_order
 
 _COMPONENTS = ("spec", "d1", "d2", "d3", "d4")
 FC_WEIGHT = 550.0                     # Face weighting frequency (Hz)
@@ -39,6 +40,8 @@ def _once(paths, pair_length):
 def z_images(zs, H, mz):
     """(height, number of floor and ceiling reflections) of every image of a source at height zs with up to 2 mz + 1
     reflections, whichever of the two planes comes first."""
+    if mz is None:
+        return [(zs, 0)]
     out = [(2 * (mz + 1) * H - zs, 2 * mz + 1)]
     for m in range(-mz, mz + 1):
         out.append((2 * m * H + zs, 2 * abs(m)))
@@ -137,9 +140,10 @@ class Model:
         Wall reflections per leg of a diffraction path.
     max_len : float, optional
         Longest plan path length searched, m.
-    mz : int, optional
+    mz : int or None, optional
         Include up to `2 * mz + 1` reflections between the floor and ceiling.
         At `mz=0`, include the source and its first floor and ceiling images.
+        At `mz=None`, omit floor and ceiling reflections.
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
     wall_reflection : {"plane", "spherical"}, optional
@@ -208,7 +212,8 @@ class Model:
             raise ValueError("match_reflection_order must be a boolean")
         self.match_reflection_order = bool(match_reflection_order)
         self.sound_speed = _sound_speed(sound_speed)
-        self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
+        self.g, self.H, self.xi = geo, float(H), xi
+        self.mz = _image_order(mz, "mz")
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
         self.btm, self.btm_near, self.btm_span = bool(btm), btm_near, btm_span

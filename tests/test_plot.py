@@ -425,7 +425,8 @@ def test_rir_paths_components_and_empty_band(room):
         assert len(p.array_paths(limit=1)[0]["points"]) == len(arrays[i])
         for key in expected[i]:
             np.testing.assert_array_equal(parts[i][key], expected[i][key])
-    h, p = room.rir(src, arrays[0], fs=8000, duration=.01, lmax=8., fmin=0, fmax=5, return_paths=True)
+    with pytest.warns(UserWarning, match="early response is silent"):
+        h, p = room.rir(src, arrays[0], fs=8000, duration=.01, lmax=8., fmin=0, fmax=5, return_paths=True)
     assert not np.any(h) and p.array_paths(limit=1)
     with pytest.raises(ValueError):
         room.rirs([src], arrays[0].positions, return_paths=True)

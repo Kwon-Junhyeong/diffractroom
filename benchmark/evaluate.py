@@ -252,7 +252,9 @@ def package_transfer(preset="fast", kinds=None, device=None, **params):
 
 
 def _value(text):
-    """Parameter value from the command line: true / false, a number or a string."""
+    """Parse a preset override."""
+    if text.lower() in ("none", "null"):
+        return None
     if text.lower() in ("true", "false"):
         return text.lower() == "true"
     for kind in (int, float):
