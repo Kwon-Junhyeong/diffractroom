@@ -53,139 +53,139 @@ def _beta_parts(p, e):
 
 
 @nb.njit(cache=True, error_model="numpy")
-def _merge_grid(u, rows, ca, cb, off_a, off_b, on_a, on_b, dz, span):
-    """Merge the base grid and two sorted refinements. Keep only nonzero weights."""
-    n, nr = rows.shape
-    width = off_a.shape[1]
-    shape = (n, nr, len(u) + 2 * width)
-    v, da, db, w = np.empty(shape), np.empty(shape), np.empty(shape), np.empty(shape)
-    counts = np.empty((n, nr), np.int32)
-    for i in range(n):
-        # Repeated points on an inactive line have zero weight except at the two ends.
-        count_a = width if on_a[i] else min(2, width)
-        count_b = width if on_b[i] else min(2, width)
-        for j in range(nr):
-            a, b = ca[i, j], cb[i, j]
-            base = rows[i, j]
-            ia = ib = iu = size = 0
-            last = -1
-            prev = prev_a = prev_b = left = 0.
-            # The final step closes the weight of the last point.
-            for k in range(len(u) + count_a + count_b + 1):
-                x = u[iu] if iu < len(u) else math.inf
-                xa = xb = math.inf
-                if ia < count_a:
-                    xa = a + off_a[i, ia] if on_a[i] else base
-                if ib < count_b:
-                    xb = b + off_b[i, ib] if on_b[i] else base
-                if x <= xa and x <= xb:
-                    line, dx, dy = 0, x - a, x - b
-                    iu += 1
-                elif xa <= xb:
-                    line, x = 1, xa
-                    dx = off_a[i, ia] if on_a[i] else x - a
-                    dy = x - b
-                    ia += 1
-                else:
-                    line, x = 2, xb
-                    dx = x - a
-                    dy = off_b[i, ib] if on_b[i] else x - b
-                    ib += 1
-                # Use local offsets when subtracting two close points on one line.
-                gap = x - prev
-                if last == line == 1:
-                    gap = dx - prev_a
-                elif last == line == 2:
-                    gap = dy - prev_b
-                if k and abs(prev) < span:
-                    weight = .5 * (left + gap)
-                    if not width:
-                        weight = dz
-                    elif k == 1:
-                        weight = gap
-                    elif x == math.inf:
-                        weight = left
-                    if abs(prev) > .8 * span:
-                        weight *= .5 + .5 * math.cos(math.pi * ((abs(prev) / span - .8) / .2))
-                    if weight:
-                        v[i, j, size] = prev
-                        da[i, j, size] = prev_a
-                        db[i, j, size] = prev_b
-                        w[i, j, size] = weight
-                        size += 1
-                prev, prev_a, prev_b, left, last = x, dx, dy, gap, line
-            counts[i, j] = size
-    return v, da, db, w, counts
+def _merge_line(u, base, a, b, off_a, off_b, on_a, on_b, dz, span, v, da, db, w):
+    """Merge two refinements into one row of quadrature points."""
+    width = len(off_a)
+    # Repeated points on an inactive line have zero weight except at the two ends.
+    count_a = width if on_a else min(2, width)
+    count_b = width if on_b else min(2, width)
+    ia = ib = iu = size = 0
+    last = -1
+    prev = prev_a = prev_b = left = 0.
+    # The final step closes the weight of the last point.
+    for k in range(len(u) + count_a + count_b + 1):
+        x = u[iu] if iu < len(u) else math.inf
+        xa = xb = math.inf
+        if ia < count_a:
+            xa = a + off_a[ia] if on_a else base
+        if ib < count_b:
+            xb = b + off_b[ib] if on_b else base
+        if x <= xa and x <= xb:
+            line, dx, dy = 0, x - a, x - b
+            iu += 1
+        elif xa <= xb:
+            line, x = 1, xa
+            dx = off_a[ia] if on_a else x - a
+            dy = x - b
+            ia += 1
+        else:
+            line, x = 2, xb
+            dx = x - a
+            dy = off_b[ib] if on_b else x - b
+            ib += 1
+        # Use local offsets when subtracting two close points on one line.
+        gap = x - prev
+        if last == line == 1:
+            gap = dx - prev_a
+        elif last == line == 2:
+            gap = dy - prev_b
+        if k and abs(prev) < span:
+            weight = .5 * (left + gap)
+            if not width:
+                weight = dz
+            elif k == 1:
+                weight = gap
+            elif x == math.inf:
+                weight = left
+            if abs(prev) > .8 * span:
+                weight *= .5 + .5 * math.cos(math.pi * ((abs(prev) / span - .8) / .2))
+            if weight:
+                v[size] = prev
+                da[size] = prev_a
+                db[size] = prev_b
+                w[size] = weight
+                size += 1
+        prev, prev_a, prev_b, left, last = x, dx, dy, gap, line
+    return size
 
 
 @nb.njit(parallel=True, cache=True, error_model="numpy")
 def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, both):
-    v, da, db, w, counts, index = grid
-    uniform = len(index) == 0
-    for task in nb.prange(len(p) * parts):
-        i, part = divmod(np.int64(task), parts)
-        u = offsets[0 if len(offsets) == 1 else i]
-        tap = weights[0 if len(weights) == 1 else i]
-        rs, mid, rr, zs, zr, gain = p[i, :6]
-        pa, pb = p[i, 6:14], p[i, 14:22]
-        h = rs + mid + rr
-        z = zr - zs
-        row = 0 if uniform else index[i]
-        count = len(u) if uniform else v.shape[2]
-        lengths = np.empty(count, np.float64)
-        amplitudes = np.empty(count, np.float64)
-        for j in range(part * len(u) // parts, (part + 1) * len(u) // parts):
-            a = z * rs / h + u[j]
-            m = math.sqrt(rs * rs + a * a)
-            if tap[j] == 0.0 or m + mid + rr > cut:
-                continue
-            if uniform:
-                centre_a = u[j] * (rs + mid) / rs
-                centre_b = u[j] * rr / (rr + mid)
-            else:
-                count = counts[row, j]
-            for k in range(count):
-                if uniform:
-                    z2 = u[k]
-                    diff_a = z2 - centre_a
-                    diff_b = z2 - centre_b
-                    weight = dz * tap[k]
-                else:
-                    z2 = v[row, j, k]
-                    diff_a = da[row, j, k]
-                    diff_b = db[row, j, k]
-                    weight = w[row, j, k]
-                weight *= dz * tap[j]
-                b = z * mid / h + z2 - u[j]
-                c = z * rr / h - z2
-                leg = math.sqrt(mid * mid + b * b)
-                r = math.sqrt(rr * rr + c * c)
-                length = m + leg + r
-                ea = (rs * diff_a) ** 2 / ((m * leg + a * b + rs * mid) * rs * mid)
-                eb = ((rr + mid) * diff_b) ** 2 / ((leg * r + b * c + mid * rr) * mid * rr)
-                if both is None:
-                    amp = gain * _beta(pa, ea) * _beta(pb, eb) / (m * leg * r) * weight
-                else:
-                    va, ra = _beta_parts(pa, ea)
-                    vb, rb = _beta_parts(pb, eb)
-                    amp = gain * (va * (vb + rb) + ra * (vb + both[i] * rb)) / (m * leg * r) * weight
-                lengths[k] = length
-                amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
-            # Bin updates can overlap. Keep them outside the vector loop.
-            for k in range(count):
-                amp = amplitudes[k]
-                if amp == 0.0:
+    nodes, first, rows, ca, cb, off_a, off_b, on_a, on_b, span = grid
+    uniform = len(first) == 0
+    groups = len(p) if uniform else len(first) - 1
+    for task in nb.prange(groups * parts):
+        row, part = divmod(np.int64(task), parts)
+        start = row if uniform else first[row]
+        stop = row + 1 if uniform else first[row + 1]
+        nr = offsets.shape[1]
+        width = nr if uniform else len(nodes) + 2 * off_a.shape[1]
+        lengths = np.empty(width, np.float64)
+        amplitudes = np.empty(width, np.float64)
+        size = 0 if uniform else width
+        v, da, db, w = np.empty(size), np.empty(size), np.empty(size), np.empty(size)
+        for j in range(part * nr // parts, (part + 1) * nr // parts):
+            # All height images of a path use the same row on the second edge.
+            count = nr if uniform else _merge_line(nodes, rows[row, j], ca[row, j], cb[row, j],
+                                                   off_a[row], off_b[row], on_a[row], on_b[row],
+                                                   dz, span, v, da, db, w)
+            for i in range(start, stop):
+                u = offsets[0 if len(offsets) == 1 else i]
+                tap = weights[0 if len(weights) == 1 else i]
+                rs, mid, rr, zs, zr, gain = p[i, :6]
+                pa, pb = p[i, 6:14], p[i, 14:22]
+                h = rs + mid + rr
+                z = zr - zs
+                a = z * rs / h + u[j]
+                m = math.sqrt(rs * rs + a * a)
+                if tap[j] == 0.0 or m + mid + rr > cut:
                     continue
-                pos = (lengths[k] / speed - t0[i]) / dtb
-                lo = math.floor(pos)
-                frac = pos - lo
-                ix = min(max(lo, 0), ir.shape[1] - 2)
-                ir[task, ix] += amp * (1 - frac)
-                ir[task, ix + 1] += amp * frac
+                if uniform:
+                    centre_a = u[j] * (rs + mid) / rs
+                    centre_b = u[j] * rr / (rr + mid)
+                for k in range(count):
+                    if uniform:
+                        z2 = u[k]
+                        diff_a = z2 - centre_a
+                        diff_b = z2 - centre_b
+                        weight = dz * tap[k]
+                    else:
+                        z2 = v[k]
+                        diff_a = da[k]
+                        diff_b = db[k]
+                        weight = w[k]
+                    weight *= dz * tap[j]
+                    b = z * mid / h + z2 - u[j]
+                    c = z * rr / h - z2
+                    leg = math.sqrt(mid * mid + b * b)
+                    r = math.sqrt(rr * rr + c * c)
+                    length = m + leg + r
+                    ea = (rs * diff_a) ** 2 / ((m * leg + a * b + rs * mid) * rs * mid)
+                    eb = ((rr + mid) * diff_b) ** 2 / ((leg * r + b * c + mid * rr) * mid * rr)
+                    if both is None:
+                        amp = gain * _beta(pa, ea) * _beta(pb, eb) / (m * leg * r) * weight
+                    else:
+                        va, ra = _beta_parts(pa, ea)
+                        vb, rb = _beta_parts(pb, eb)
+                        amp = gain * (va * (vb + rb) + ra * (vb + both[i] * rb)) / (m * leg * r) * weight
+                    lengths[k] = length
+                    amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
+                # Bin updates can overlap. Keep them outside the vector loop.
+                for k in range(count):
+                    amp = amplitudes[k]
+                    if amp == 0.0:
+                        continue
+                    pos = (lengths[k] / speed - t0[i]) / dtb
+                    lo = math.floor(pos)
+                    frac = pos - lo
+                    ix = min(max(lo, 0), ir.shape[1] - 2)
+                    ir[i * parts + part, ix] += amp * (1 - frac)
+                    ir[i * parts + part, ix + 1] += amp * frac
 
 
 # A single array signature keeps uniform and refined grids in one compiled kernel.
-_UNIFORM_GRID = (np.empty((0, 0, 0)),) * 4 + (np.empty((0, 0), np.int32), np.empty(0, np.int32))
+_UNIFORM_GRID = ((np.empty(0), np.empty(0, np.int64)) + (np.empty((0, 0)),) * 5
+                 + (np.empty(0, np.bool_),) * 2 + (0.,))
 
 
 def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
@@ -195,8 +195,9 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     # Split short path batches along the first edge. Each task owns its time bins.
     workers = nb.get_num_threads()
     parts = 1
-    if 0 < len(p) < 2 * workers:
-        parts = max(1, min(workers // math.gcd(workers, len(p)), u.shape[1] // 16, (8 << 20) // out.nbytes))
+    groups = len(grid[1]) - 1 if len(grid[1]) else len(p)
+    if 0 < groups < 2 * workers:
+        parts = max(1, min(workers // math.gcd(workers, groups), u.shape[1] // 16, (8 << 20) // out.nbytes))
     bins = out if parts == 1 else np.zeros((len(p) * parts, out.shape[1]), dtype=out.dtype)
     _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), grid, speed, parts,
                 p[:, 22].numpy() if p.shape[1] == 23 else None)

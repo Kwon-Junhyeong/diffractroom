@@ -160,6 +160,21 @@ def test_numba_split_edge(monkeypatch, paths):
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
 
 
+def test_numba_split_height_groups(monkeypatch):
+    nb = pytest.importorskip("numba")
+    items = [[r, .2, 3., z, 1.2, .8, 1.5 * math.pi, 0., math.pi + .01, .5, 1., .6, .8, .4]
+             for r, heights in [(3., [1., -1., 2.]), (2.9, [1.4]), (3.1, [1.4, 1.1])]
+             for z in heights]
+    args = (items, np.array([200., 900., 1750.]), 1., "cpu")
+    expected = diffraction.btm2_each(*args, lcut=6.5)
+    kernel = diffraction._btm_kernel("numba", "cpu")
+    monkeypatch.setattr(nb, "get_num_threads", lambda: 4)
+    result = diffraction.btm2_each(*args, lcut=6.5, kernel=kernel)
+    assert not expected[1].any()
+    assert expected[[0, 2, 3, 4, 5]].abs().sum(dim=1).min() > 0
+    torch.testing.assert_close(result, expected, rtol=1e-10, atol=1e-14)
+
+
 @pytest.mark.parametrize("limit", [3.2, 3.201, 3.35])
 def test_numba_path_length_cut(limit):
     pytest.importorskip("numba")
@@ -191,7 +206,7 @@ def test_numba_includes_path_at_exact_cut():
 @pytest.mark.parametrize("depth", [0, 7, 42])
 def test_numba_coincident_grid_points(depth):
     pytest.importorskip("numba")
-    from diffractroom._numba_btm import _merge_grid
+    from diffractroom._numba_btm import _merge_line
 
     dz, span = 1 / 32, .5
     u = torch.arange(-span + dz / 2, span, dz, dtype=torch.float64)
@@ -204,12 +219,14 @@ def test_numba_coincident_grid_points(depth):
     weight *= diffraction._taper(v, span)
     off = diffraction._line_offsets(u, steps, torch.arange(depth, dtype=u.dtype), dz).numpy()
     centres = [line[..., 0].numpy() for line, _, _ in lines]
-    *result, counts = _merge_grid(u.numpy(), rows[..., 0].numpy(), *centres, off, off, a, b, dz, span)
     keep = weight.numpy() != 0.
-    np.testing.assert_array_equal(counts, keep.sum(axis=2))
-    packed = np.arange(v.shape[2]) < counts[..., None]
-    for got, ref in zip(result, (v, da, db, weight), strict=True):
-        np.testing.assert_allclose(got[packed], ref.numpy()[keep], rtol=1e-13, atol=1e-15)
+    result = [np.empty(v.shape[-1]) for _ in range(4)]
+    for i, j in np.ndindex(keep.shape[:2]):
+        count = _merge_line(u.numpy(), rows[i, j, 0].item(), centres[0][i, j], centres[1][i, j],
+                            off[i], off[i], a[i], b[i], dz, span, *result)
+        assert count == keep[i, j].sum()
+        for got, ref in zip(result, (v, da, db, weight), strict=True):
+            np.testing.assert_allclose(got[:count], ref.numpy()[i, j, keep[i, j]], rtol=1e-13, atol=1e-15)
 
 
 def test_numba_uniform_grid(monkeypatch):

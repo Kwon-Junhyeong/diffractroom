@@ -725,13 +725,12 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
             v, (da, db), w = _line_grid(u, rows, lines, K, dz)
             grid = v, da, db, w * _taper(v, span), torch.as_tensor(index, device=u.device)
         else:
-            from ._numba_btm import _merge_grid
             k = torch.arange(K, dtype=u.dtype)
             centres = [centre[..., 0].numpy() for centre, _, _ in lines]
             offsets = [_line_offsets(u, a, k, dz).numpy() for _, a, _ in lines]
             active = [mask for _, _, mask in lines]
             base = rows[..., 0].contiguous().numpy()
-            grid = (*_merge_grid(u.numpy(), base, *centres, *offsets, *active, dz, span), index)
+            grid = (u.numpy(), np.r_[first, len(it)], base, *centres, *offsets, *active, span)
     ir = u.new_zeros((n, nloc))
     accumulate(p, first_u, first_tap, dz, dtb, lcut, ir, t0, grid, sound_speed)
     stats = _integration_stats.get()
