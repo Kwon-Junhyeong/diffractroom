@@ -160,7 +160,7 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     return out
 
 
-def _boundary_length(row, ratio, level):
+def _boundary_length(row, level):
     # Put the samples over a common power of two so even the smallest echo
     # contributes to the integer energy sum at the cutoff.
     indices = np.flatnonzero(row)
@@ -170,12 +170,11 @@ def _boundary_length(row, ratio, level):
         energy = [(a * (scale // b)) ** 2 for a, b in fractions]
     else:
         energy = [int(row[i]) ** 2 for i in indices]
-    if np.finfo(float).tiny <= ratio < 1.:
-        limit = Decimal(str(ratio))
-    else:
-        with localcontext() as ctx:
-            ctx.prec = 350
-            limit = Decimal(10) ** (Decimal(str(level)) / 10)
+    # Adjacent dB values can round to the same ratio in double precision.
+    db = Decimal.from_float(float(level))
+    with localcontext() as ctx:
+        ctx.prec = 34 + max(0, -db.adjusted())
+        limit = Decimal(10) ** (db / 10)
     num, den = limit.as_integer_ratio()
     budget = sum(energy) * num // den
     for i, value in zip(reversed(indices), reversed(energy)):
@@ -214,6 +213,8 @@ def response_length(responses, *, tail_db):
     if level.ndim or level.dtype.kind not in "fi" or not np.isfinite(level) or level >= 0:
         raise ValueError("tail_db must be a finite negative number")
     ratio = 10. ** (float(level) / 10)
+    # Allow for rounding in the exponent and in both cumulative energy sums.
+    tol = (h.shape[-1] + abs(float(level)) + 4) * np.finfo(float).eps * 2
     keep = 0
     for idx in np.ndindex(h.shape[:-1]):
         energy = np.abs(h[idx][::-1], dtype=np.result_type(h.dtype, float))
@@ -223,7 +224,7 @@ def response_length(responses, *, tail_db):
         if not peak:
             continue
         if ratio < np.finfo(float).tiny or ratio == 1.:
-            cut = _boundary_length(h[idx], ratio, level)
+            cut = _boundary_length(h[idx], level)
         else:
             with np.errstate(under="ignore"):
                 energy /= peak
@@ -231,10 +232,8 @@ def response_length(responses, *, tail_db):
             np.cumsum(energy, out=energy)
             limit = ratio * energy[-1]
             k = int(energy.searchsorted(limit, side="right"))
-            # The rounding error in a sum of positive terms grows with its length.
-            tol = (len(energy) + 4) * np.finfo(float).eps * 2
             if any(math.isclose(v, limit, rel_tol=tol) for v in energy[max(k - 1, 0):k + 1]):
-                cut = _boundary_length(h[idx], ratio, level)
+                cut = _boundary_length(h[idx], level)
             else:
                 cut = len(energy) - k
         keep = max(keep, cut)

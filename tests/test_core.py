@@ -1593,7 +1593,18 @@ def test_response_length_matches_direct_energy_sums(dtype):
         threshold = e.sum(axis=1) * 10. ** (db / 10)
         expected = next(i for i in range(h.shape[1] + 1) if (e[:, i:].sum(axis=1) <= threshold).all())
         assert tail.response_length(h, tail_db=db) == expected
-    assert tail.response_length([1., 1.], tail_db=10 * np.log10(.5)) == 1
+
+
+@pytest.mark.parametrize("h, stricter, looser, keep", [
+    ([1, 1], -3.010299956639812, -3.0102999566398116, 1),
+    ([27, 1], -28.63322860120456, -28.633228601204557, 1),
+    ([37, 3], -21.850067081322823, -21.85006708132282, 1),
+    (np.ones(27), -11.303337684950062, -11.30333768495006, 25),
+])
+def test_response_length_resolves_adjacent_db_limits(h, stricter, looser, keep):
+    assert np.nextafter(stricter, 0.) == looser
+    assert tail.response_length(h, tail_db=stricter) == keep + 1
+    assert tail.response_length(h, tail_db=looser) == keep
 
 
 @pytest.mark.parametrize("dtype", [np.int16, np.int32, np.float32, np.float64])
