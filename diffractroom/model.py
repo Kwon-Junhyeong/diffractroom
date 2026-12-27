@@ -3,6 +3,7 @@
 Wall reflections unfold in the floor plan. Floor and ceiling reflections use source images along z.
 """
 import math
+from functools import partial
 
 import numpy as np
 from scipy.special import wofz
@@ -755,7 +756,13 @@ class Model:
                 out.append(1 + fade * (T - 1))
         return tuple(out)
 
-    def _triple_items(self, sel, A, hs, m, zi, zr, zfac):
+    def _face_functions(self, cache):
+        functions = self.utd_faces, self.btm_faces, self._spherical_faces
+        if cache is None or self.xi is None:
+            return functions
+        return tuple(partial(cache.face_terms, fn) for fn in functions)
+
+    def _triple_items(self, sel, A, hs, m, zi, zr, zfac, btm_faces):
         """Build third-order BTM items for the selected paths and height images.
 
         Return the items, sin(beta) [P, Z] and a function that selects the masked entries.
@@ -777,10 +784,10 @@ class Model:
         rS, d0, d1, rR = X[ia, A], hs[ia, A + 1], hs[ia, A + 2], Ht[:, 0] - X[ia, A + 2]
         cA, cB, cC = (P_([sel[n_][1][A[n_] + j] for n_ in ia]).astype(int) for j in range(3))
         sb = sinb[m]
-        fA0, fAn, fB0, fBn = self.btm_faces(P_(tS), P_(tA), P_(tB0), P_(tB1), sb, cA, cB, P_(rS) / sb, P_(d0) / sb,
-                                            P_(d1) / sb)
-        _, _, fC0, fCn = self.btm_faces(P_(tB0), P_(tB1), P_(tC), P_(tR), sb, cB, cC, P_(d0) / sb, P_(d1) / sb,
-                                        P_(rR) / sb)
+        fA0, fAn, fB0, fBn = btm_faces(P_(tS), P_(tA), P_(tB0), P_(tB1), sb, cA, cB, P_(rS) / sb, P_(d0) / sb,
+                                       P_(d1) / sb)
+        _, _, fC0, fCn = btm_faces(P_(tB0), P_(tB1), P_(tC), P_(tR), sb, cB, cC, P_(d0) / sb, P_(d1) / sb,
+                                   P_(rR) / sb)
         items = np.stack([P_(rS), P_(d0), P_(d1), P_(rR), np.broadcast_to(zi[None, :], m.shape)[m],
                           np.full(int(m.sum()), zr), P_(tS), P_(tA), P_(tB0), P_(tB1), P_(tC), P_(tR), r[m],
                           fA0, fAn, fB0, fBn, fC0, fCn], 1)
@@ -789,6 +796,7 @@ class Model:
     def _fifth_images(self, row, f, k, zi, zr, nzr, lmax, cache, grid_hz):
         """Approximate one five-bend path, retaining a row per admissible height image."""
         torch = require_torch()
+        utd_faces, btm_faces, _ = self._face_functions(cache)
         _, ids, legs = row
         corners = [self.g.corners[i] for i in ids]
         incoming = [c.phi(*leg.virt_a) for c, leg in zip(corners, legs[:-1], strict=True)]
@@ -832,7 +840,7 @@ class Model:
                             i += 1
                             continue
                         left, right = a / sb, b / sb
-                        R0, Rn, dl = self.utd_faces(ph, php, sb, ci, left, right)
+                        R0, Rn, dl = utd_faces(ph, php, sb, ci, left, right)
                         L = left * right / (left + right) * sb ** 2
                         D = utd_D(torch, k, ph, php, L, sb, tensor(R0), tensor(Rn), delta=tensor(dl))
                         relative = D * tensor(np.sqrt((left + right) / (left * right)))[:, None]
@@ -842,7 +850,7 @@ class Model:
                         far = rise * ((a + b + c) / total)
                         second = column(src[i + 1])
                         angles = (php, self._btm_out(php, ph), second, self._btm_out(second, column(rec[i + 1])))
-                        faces = self.btm_faces(*angles, sb, ci, column(indices[i + 1]), a / sb, b / sb, c / sb)
+                        faces = btm_faces(*angles, sb, ci, column(indices[i + 1]), a / sb, b / sb, c / sb)
                         items = np.stack([column(a), column(b), column(c), column(0.), far, *angles,
                                           column(1.), *faces], axis=1)
                         G = btm2_each(items, f, self.btm_span, k.device, dtype=k.dtype, ppw=self.btm_ppw,
@@ -909,6 +917,7 @@ class Model:
         if peak < 1.0:
             return {key: np.zeros(shape, complex) for key in self.components}
         grid_hz = self._grid_frequency(grid_hz if grid_hz is not None else peak)
+        utd_faces, btm_faces, spherical_faces = self._face_functions(cache)
         k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
         rows = max(1, int(chunk_elems // max(nf, 1)))
         Z = np.array(z_images(source[2], self.H, self.mz), float)
@@ -1027,14 +1036,14 @@ class Model:
                 orders = np.array([len(a.walls) + len(b.walls) for _, a, b in d1])
                 reflect = Pz(orders[:, None] < self.pf.max_order, m.shape)[m]
             if sphere is None:
-                R0, Rn, dl = self.utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
+                R0, Rn, dl = utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
                 if reflect is not None:
                     R0, Rn = R0 * reflect, Rn * reflect
 
                 def single(sl):
                     return utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl)
             else:
-                c0, cn, dl = self._spherical_faces(phm, phpm, sb, cim, spv[m], sv[m])
+                c0, cn, dl = spherical_faces(phm, phpm, sb, cim, spv[m], sv[m])
                 distances = length[m]
 
                 def single(sl):
@@ -1082,8 +1091,8 @@ class Model:
                 spread = ((1 / s1) * np.sqrt(s1 / (s2 * (s1 + s2))) * np.sqrt((s1 + s2) / (s3 * (s1 + s2 + s3))))[mu]
                 sb = sinb[mu]
                 A_ = [Pz(x[:, None], m.shape)[mu] for x in (pa, pap, pb, pbp)]
-                Ra0, Ran, dla = self.utd_faces(A_[0], A_[1], sb, Pz(cA[:, None], m.shape)[mu], s1[mu], s2[mu])
-                Rb0, Rbn, dlb = self.utd_faces(A_[2], A_[3], sb, Pz(cB[:, None], m.shape)[mu], s2[mu], s3[mu])
+                Ra0, Ran, dla = utd_faces(A_[0], A_[1], sb, Pz(cA[:, None], m.shape)[mu], s1[mu], s2[mu])
+                Rb0, Rbn, dlb = utd_faces(A_[2], A_[3], sb, Pz(cB[:, None], m.shape)[mu], s2[mu], s3[mu])
                 if remaining is None or np.all(remaining[mu] >= 2):
                     DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
                                      * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, grazing_distance=clearance))
@@ -1115,9 +1124,9 @@ class Model:
                     weight[shared & (left == 0)] = 1.0
                     weight[shared & (left == 1)] = 2.0 / 3.0
                 cols.append(weight * r[mb])
-                cols += list(self.btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
-                                            Pz(cA[:, None], m.shape)[mb], Pz(cB[:, None], m.shape)[mb],
-                                            s1[mb], s2[mb], s3[mb]))
+                cols += list(btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
+                                       Pz(cA[:, None], m.shape)[mb], Pz(cB[:, None], m.shape)[mb],
+                                       s1[mb], s2[mb], s3[mb]))
                 cols.append(Pz(noref[:, None], m.shape)[mb].astype(float))
                 btm_rows = np.stack(cols, 1)
         if len(btm_rows):
@@ -1177,12 +1186,12 @@ class Model:
             s_in, s_out = hin / sb, hout / sb
             Lu = s_in * s_out / (s_in + s_out) * sb ** 2
             phm, phpm = P3(ph), P3(php)
-            R0, Rn, dl = self.utd_faces(phm, phpm, sb, P3(cf).astype(int), s_in, s_out)
+            R0, Rn, dl = utd_faces(phm, phpm, sb, P3(cf).astype(int), s_in, s_out)
             corr = np.sqrt((s_in + s_out) / (s_in * s_out))
             items = np.stack([P3(rS), P3(d0), P3(rR), np.broadcast_to(zi[None, :], m.shape)[m],
                               np.full(int(m.sum()), zr), P3(tS), P3(tA), P3(tB), P3(tR), r[m],
-                              *self.btm_faces(P3(tS), P3(tA), P3(tB), P3(tR), sb, P3(cpa).astype(int),
-                                              P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
+                              *btm_faces(P3(tS), P3(tA), P3(tB), P3(tR), sb, P3(cpa).astype(int),
+                                         P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
             parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                         ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
@@ -1227,8 +1236,8 @@ class Model:
             cpb = np.array([sel[n_][1][A[n_] + 1] for n_ in ia])
             items = np.stack([P4(rS), P4(d0), P4(rR), np.broadcast_to(zi[None, :], m.shape)[m],
                               np.full(int(m.sum()), zr), P4(tS), P4(tA), P4(tB), P4(tR), r[m],
-                              *self.btm_faces(P4(tS), P4(tA), P4(tB), P4(tR), sb, P4(cpa).astype(int),
-                                              P4(cpb).astype(int), P4(rS) / sb, P4(d0) / sb, P4(rR) / sb)], 1)
+                              *btm_faces(P4(tS), P4(tA), P4(tB), P4(tR), sb, P4(cpa).astype(int),
+                                         P4(cpb).astype(int), P4(rS) / sb, P4(d0) / sb, P4(rR) / sb)], 1)
             if group == ("PP",):
                 zl = np.broadcast_to(zi[None, :], m.shape) + (zr - zi[None, :]) * X[:, 1:2] / Ht   # [P, Z]
                 u = [phi(n_, 2, sel[n_][2][2], "a") for n_ in ia], [phi(n_, 2, sel[n_][2][3], "b") for n_ in ia], \
@@ -1240,8 +1249,8 @@ class Model:
                 pw2 = [self._pair_weight(sel[n_][1][2], sel[n_][1][3], sel[n_][2][3]) for n_ in ia]
                 loc = np.stack([P4(g2), P4(g3), P4(g4), zl[m], np.full(int(m.sum()), zr), *(P4(x) for x in u),
                                 P4(pw2),
-                                *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
-                                                P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
+                                *btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
+                                           P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
                 G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
                                kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed, grid_hz=grid_hz,
                                channel_ends=None if ends is None else np.searchsorted(np.nonzero(m)[0], ends))
@@ -1258,7 +1267,7 @@ class Model:
                     php_ = P4([phi(n_, ii[n_], sel[n_][2][ii[n_]], "a") for n_ in ia])
                     ph_ = P4([phi(n_, ii[n_], sel[n_][2][ii[n_] + 1], "b") for n_ in ia])
                     cj = P4([sel[n_][1][ii[n_]] for n_ in ia]).astype(int)
-                    R0, Rn, dl = self.utd_faces(ph_, php_, sb, cj, s_in, s_out)
+                    R0, Rn, dl = utd_faces(ph_, php_, sb, cj, s_in, s_out)
                     slots.append((ph_, php_, s_in * s_out / (s_in + s_out) * sb ** 2, R0, Rn, dl,
                                   np.sqrt((s_in + s_out) / (s_in * s_out))))
 
@@ -1282,7 +1291,7 @@ class Model:
             if not m.any():
                 continue
             A = np.array([anchor if anchor is not None else (1 if p[0] == "CT" else 0) for p in sel])
-            items, sinb, P_ = self._triple_items(sel, A, hs, m, zi, zr, zfac)
+            items, sinb, P_ = self._triple_items(sel, A, hs, m, zi, zr, zfac, btm_faces)
             fac = None
             if kind == "d4":
                 ia = np.arange(len(sel))
@@ -1296,7 +1305,7 @@ class Model:
                 php_ = P_([cor(n_, ii[n_], sel[n_][2][ii[n_]], "a") for n_ in ia])
                 ph_ = P_([cor(n_, ii[n_], sel[n_][2][ii[n_] + 1], "b") for n_ in ia])
                 cj = P_([sel[n_][1][ii[n_]] for n_ in ia]).astype(int)
-                R0, Rn, dl = self.utd_faces(ph_, php_, sb, cj, s_in, s_out)
+                R0, Rn, dl = utd_faces(ph_, php_, sb, cj, s_in, s_out)
                 Lu = s_in * s_out / (s_in + s_out) * sb ** 2
                 corr = np.sqrt((s_in + s_out) / (s_in * s_out))
 

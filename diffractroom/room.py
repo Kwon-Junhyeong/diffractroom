@@ -2041,8 +2041,8 @@ class PreparedPaths:
         profile : bool, optional
             Return the response and execution statistics as a pair.
         cache_bytes : int, optional
-            Byte limit for binned edge responses and geometry keys shared across blocks
-            of one channel batch. Defaults to 32 MiB. Zero disables reuse.
+            Byte limit for binned edge responses, wall factors and their geometry keys
+            within a microphone batch. Defaults to 32 MiB. Zero disables reuse.
         channel_batch : int, optional
             Maximum consecutive microphones at the same height per batch, as in Room.transfer.
         source_directivity : callable, optional
@@ -2053,7 +2053,8 @@ class PreparedPaths:
         ndarray or dict, optionally paired with a dict
             Complex pressure of shape (M, F) or one such array per path kind.
             Statistics include preparation and evaluation times in seconds, output bytes,
-            device, precision, second-order and third-order block counts, cache hits and peak cache bytes.
+            device, precision and block counts. cache_hits counts reused impulse responses.
+            face_cache_hits counts reused wall factors. peak_cache_bytes includes both and their keys.
 
         Raises
         ------
@@ -2071,7 +2072,7 @@ class PreparedPaths:
         if isinstance(cache_bytes, bool) or not isinstance(cache_bytes, (int, np.integer)) or cache_bytes < 0:
             raise ValueError("cache_bytes must be a nonnegative integer")
         cache = None
-        if block_size < len(f) and cache_bytes and self._room.model.btm:
+        if block_size < len(f) and cache_bytes and (self._room.model.btm or self._room.model.xi is not None):
             cache = _BinCache(int(cache_bytes))
         if profile:
             stats = _IntegrationStats()
@@ -2102,6 +2103,7 @@ class PreparedPaths:
                             btm_blocks=stats.blocks, btm3_blocks=stats.triple_blocks,
                             integration=stats.grids, grid_hz=model._grid_frequency(f.max()), fallback=fallback,
                             cache_hits=cache.hits if cache else 0,
+                            face_cache_hits=cache.face_hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
 
     def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity):

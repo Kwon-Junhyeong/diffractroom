@@ -35,16 +35,17 @@ class _IntegrationStats:
 
 
 class _BinCache:
-    """Binned impulse responses for one microphone and one frequency sweep."""
+    """Binned impulse responses and wall factors for one microphone batch."""
 
     def __init__(self, limit):
         self.limit = limit
-        self.hits = self.peak = 0
+        self.hits = self.face_hits = self.peak = 0
         self.clear()
 
     def clear(self):
         self.bins = {}
-        self.size = 0
+        self.faces = {}
+        self.size = self.face_bytes = 0
 
     def get(self, key):
         ir = self.bins.get(key)
@@ -54,10 +55,35 @@ class _BinCache:
 
     def put(self, key, ir):
         size = sum(len(a) for a in key if isinstance(a, bytes)) + ir.numel() * ir.element_size()
+        if self.size - self.face_bytes + size > self.limit:
+            return
+        # Keep the more expensive edge integrals when space is tight.
+        while self.size + size > self.limit:
+            _, (_, removed) = self.faces.popitem()
+            self.size -= removed
+            self.face_bytes -= removed
+        self.bins[key] = ir
+        self.size += size
+        self.peak = max(self.peak, self.size)
+
+    def face_terms(self, evaluate, *args):
+        arrays = tuple(np.asarray(a) for a in args)
+        size = sum(a.nbytes for a in arrays)
+        if size > self.limit - self.size + self.face_bytes:
+            return evaluate(*args)
+        key = (evaluate, *((a.shape, a.dtype, a.tobytes()) for a in arrays))
+        cached = self.faces.get(key)
+        if cached is not None:
+            self.face_hits += 1
+            return cached[0]
+        terms = evaluate(*args)
+        size += sum(a.nbytes for a in terms)
         if self.size + size <= self.limit:
-            self.bins[key] = ir
+            self.faces[key] = terms, size
+            self.face_bytes += size
             self.size += size
             self.peak = max(self.peak, self.size)
+        return terms
 
 
 def require_torch(*, optional=False):

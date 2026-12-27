@@ -390,6 +390,24 @@ def test_reflected_triple_blocks(integral):
         assert error <= max(tol, 1.e-5) * np.max(abs(ref["d3"]))
 
 
+def test_bins_take_priority_over_wall_factors():
+    cache = diffraction._BinCache(128)
+    angles = np.arange(4, dtype=float)
+
+    def factors(x):
+        return x + 1., x + 2.
+
+    cache.face_terms(factors, angles)
+    assert cache.size == 96
+    bins = torch.zeros(10, dtype=torch.float64)
+    key = (b"edge",)
+    cache.put(key, bins)
+    assert cache.get(key) is bins
+    np.testing.assert_array_equal(cache.face_terms(factors, angles)[0], angles + 1.)
+    assert cache.face_hits == 0
+    assert cache.size == 84 and cache.peak == 96
+
+
 def test_triple_bins():
     row = [3., .2, .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., 1.5 * math.pi, 0., 3.4, .25] + [1.] * 6
     items = [row, [2.5] + row[1:], [2.] + row[1:]]

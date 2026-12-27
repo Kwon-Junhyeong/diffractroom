@@ -190,6 +190,28 @@ def test_invalid_grid_frequency(bad):
         Room(door_grid(), device="cpu", btm_grid_hz=bad)
 
 
+@pytest.mark.parametrize("backend, reflection", [("numpy", "plane"), ("torch", "spherical")])
+def test_wall_factors_across_frequency_blocks(backend, reflection):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    mode = "utd" if backend == "numpy" else "hybrid"
+    room = Room(door_grid(), device="cpu", backend=backend, double_diffraction=mode, use_numba=False,
+                xi=18., wall_reflection=reflection, max_reflections=1, match_reflection_order=True)
+    paths = room.prepare([4.5, 4.5, 1.4], [[3., 7.6, .2], [3.1, 7.6, .2]], lmax=8.)
+    f = [250., 600., 0., 500., 700.]
+    expected = paths.transfer(f, components=True)
+    for budget in (0, 1, 4096, 1 << 20):
+        parts, stats = paths.transfer(f, components=True, channel_batch=2, block_size=1,
+                                      cache_bytes=budget, profile=True)
+        assert stats["peak_cache_bytes"] <= budget
+        if budget <= 1:
+            assert stats["face_cache_hits"] == 0
+        if budget == 1 << 20:
+            assert stats["face_cache_hits"] > 0
+        for key in parts:
+            np.testing.assert_allclose(parts[key], expected[key], rtol=1e-10, atol=1e-13)
+
+
 def test_estimate_at_the_shortest_path():
     pytest.importorskip("torch")
     room = Room(door_grid(), device="cpu", use_numba=False, xi=18., match_reflection_order=True,
