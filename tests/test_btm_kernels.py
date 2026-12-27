@@ -30,6 +30,13 @@ def test_transfer_precision(dtype):
         room.model.transfer([0.], source, mic, {}, dtype=dtype)
 
 
+@pytest.mark.parametrize("span", [1.e-8, .5, 1., 2.])
+def test_low_frequency_taper(span):
+    dz, _, u, taper = diffraction._edge_grid([63.], span, 5., torch.float64, "cpu", 333.)
+    assert torch.all(u.abs() <= span)
+    assert dz * taper.sum().item() == pytest.approx(1.8 * span, rel=1.e-12, abs=0.)
+
+
 def test_beta_offset():
     pytest.importorskip("numba")
     from diffractroom._numba_btm import _beta_offset

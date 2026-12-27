@@ -1160,6 +1160,22 @@ def test_reflected_triples_require_reflections_and_btm():
             Room(l_room(), reflected_triples=True, **kw)
 
 
+def test_low_frequency_through_slit():
+    pytest.importorskip("torch")
+    src, rec = (5., 4.2, 1.4), (8., 1.6, .2)
+    room = Room(slit_room(), preset="fast", device="cpu", close_triples=True, third_order_far=3.,
+                third_order_pairs="face", btm_span=.5, btm_ppw=5., sound_speed=333., use_numba=False)
+    first = room.first_arrival(src, rec)
+    assert first["modelled"] and first["corners"] == 3
+    paths = room.prepare(src, rec, lmax=first["length"] + .001)
+    low, stats = paths.transfer([63.], components=True, profile=True)
+    wide = paths.transfer([63., 2500.], components=True)
+    assert stats["integration"] == paths.estimate([63.])["integration"]
+    assert stats["integration"]["btm3"]["points"] > 0
+    assert np.linalg.norm(wide["d3"][:, 0]) > 0
+    np.testing.assert_allclose(low["d3"][:, 0], wide["d3"][:, 0], rtol=.005, atol=0.)
+
+
 def test_close_triples_slit():
     pytest.importorskip("torch")
     src, rec = (5.0, 4.2, 1.4), (8.0, 1.6, 0.2)

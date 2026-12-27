@@ -9,7 +9,7 @@ from contextvars import ContextVar
 import numpy as np
 from scipy.special import fresnel
 
-from .geometry import C_SOUND, grazing_limit
+from .geometry import C_SOUND, GRAZE, grazing_limit
 
 NU_W = 2.0 / 3.0                          # pi divided by the exterior angle
 _integration_stats = ContextVar("integration_stats", default=None)
@@ -309,20 +309,24 @@ def _transform(ir, ft, tl, E, budget=2 ** 24):
 
 
 def _edge_spacing(f, span, ppw, sound_speed):
-    """Shift the grid by half a step when it would sample the singular peak."""
+    """Set the edge steps and the half-open interval shared by the estimator and integrator."""
     fmax = float(np.max(f))
     dz = sound_speed / (ppw * fmax)
     dtb = 1.0 / (32.0 * fmax)              # Bin width (s)
+    if span < GRAZE and dz > 2 * span:
+        # The midpoint represents the integral of the flat part and both cosine tapers.
+        return 1.8 * span, dtb, 0., span
+    dz = min(dz, span / 10)              # At least two samples across each 20% taper
     r = span / dz
     u0 = -span + (0.5 * dz if round(r) >= 1 and abs(r - round(r)) < 1e-6 else 0.0)
-    return dz, dtb, u0
+    return dz, dtb, u0, span + min(1e-9, .25 * dz)
 
 
 def _edge_grid(f, span, ppw, dt, device, sound_speed=C_SOUND):
     """Return edge spacing, time bin width, grid offsets and cosine taper."""
     torch = require_torch()
-    dz, dtb, u0 = _edge_spacing(f, span, ppw, sound_speed)
-    u = torch.arange(u0, span + 1e-9, dz, dtype=dt, device=device)
+    dz, dtb, u0, end = _edge_spacing(f, span, ppw, sound_speed)
+    u = torch.arange(u0, end, dz, dtype=dt, device=device)
     tap = 0.5 + 0.5 * torch.cos(math.pi * torch.clamp((torch.abs(u) / span - 0.8) / 0.2, 0, 1))
     return dz, dtb, u, tap
 
@@ -401,14 +405,14 @@ def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None
     return out
 
 
-def _first_edge_depths(it, wA, wB, dz, ppw):
+def _first_edge_depths(it, wA, wB, dz, wavelength):
     """Resolve the phase along a narrow peak and the overlap of the two peaks."""
     p, q, r = it[:, :3].T
     # The peak centres separate by (1 + q/p - r/(q+r)) per metre along z1.
     width = (wA + wB) * (p / (p + q + r)) * ((q + r) / q)
     # Along a narrow first peak, the path length changes by at most 2 (p + q) / p
     # per metre. A phase change of pi sets the largest step along z1.
-    phase_step = (dz * ppw / 4) * p / (p + q)
+    phase_step = (.25 * wavelength) * p / (p + q)
     width = np.minimum(width, np.maximum(phase_step, wA))
     depth = np.zeros(len(it), dtype=int)
     blend = np.zeros((len(it), 2))
@@ -460,8 +464,8 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     stats = _integration_stats.get()
     preview = stats is not None and stats.preview
     if preview:
-        dz, _, u0 = _edge_spacing(f, span, ppw, sound_speed)
-        N = math.ceil((span + 1e-9 - u0) / dz)
+        dz, _, u0, end = _edge_spacing(f, span, ppw, sound_speed)
+        N = math.ceil((end - u0) / dz)
     else:
         dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device, sound_speed)
         N = len(u)
@@ -482,7 +486,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
     wA[~active] = wB[~active] = np.inf
     (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
-    outer, blend = _first_edge_depths(it, wA, wB, dz, ppw)
+    outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / float(np.max(f)))
     outer[~(onA | onB)] = 0
     max_outer = int(outer.max())
     points = (N + 2 * max_outer) * (N + 4 * K)
@@ -707,9 +711,9 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
     it = np.asarray(items, float)
     stats = _integration_stats.get()
     if stats is not None and stats.preview:
-        dz, _, u0 = _edge_spacing(f, span, ppw, sound_speed)
+        dz, _, u0, end = _edge_spacing(f, span, ppw, sound_speed)
         for start in range(0, len(it), group):
-            _triple_grids(it[start:start + group], math.ceil((span + 1e-9 - u0) / dz), dz)
+            _triple_grids(it[start:start + group], math.ceil((end - u0) / dz), dz)
         return
     dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device, sound_speed)
     H = it[:, 0] + it[:, 1] + it[:, 2] + it[:, 3]
