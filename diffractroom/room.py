@@ -1971,23 +1971,35 @@ class Room:
         """
         from scipy.signal import oaconvolve
 
-        src = np.atleast_2d(sources)
+        src = np.atleast_2d(_measurement(sources, "source positions"))
         if isinstance(signals, (list, tuple)) and signals and np.ndim(signals[0]) > 0:
-            tracks = [np.asarray(signal) for signal in signals]
+            tracks = [_measurement(signal, "signals") for signal in signals]
         else:
-            x = np.asarray(signals)
+            x = _measurement(signals, "signals")
             tracks = x if x.ndim == 2 else [x]
         if not len(tracks) or len(tracks) != len(src) or any(x.ndim != 1 or not x.size for x in tracks):
             raise ValueError("signals must contain one nonempty mono signal per source")
         if any(x.dtype.kind not in "iuf" or not np.isfinite(x).all() for x in tracks):
             raise ValueError("signals must contain finite real samples")
         positions = receivers.positions if isinstance(receivers, MicArray) else receivers
-        h = self.rirs(src, positions, fs=fs, duration=duration, **kwargs)
-        out = np.zeros((h.shape[1], max(map(len, tracks)) + h.shape[2] - 1))
-        for signal, responses in zip(tracks, h, strict=True):
+        custom_rirs = getattr(self.rirs, "__func__", None) is not Room._default_rirs
+        if custom_rirs or kwargs.get("source_directivity") is not None:
+            # Keep callback evaluation and custom rirs implementations ahead of mixing.
+            h = self.rirs(src, positions, fs=fs, duration=duration, **kwargs)
+            if len(h) != len(tracks):
+                raise ValueError("rirs must return one response per source")
+            shape, responses = h.shape, iter(h)
+        else:
+            shape, responses = self._rir_sources(src, positions, fs, duration, **kwargs)
+        out = np.zeros((shape[1], max(map(len, tracks)) + shape[2] - 1))
+
+        def mix(signal, impulse):
             signal = np.asarray(signal, float)
-            for channel, response in zip(out, responses, strict=True):
+            for channel, response in zip(out, impulse, strict=True):
                 channel[:len(signal) + len(response) - 1] += oaconvolve(signal, response)
+
+        for signal in tracks:
+            mix(signal, next(responses))
         return out
 
 
