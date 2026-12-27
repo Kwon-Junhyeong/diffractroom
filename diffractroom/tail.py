@@ -3,12 +3,14 @@
 The envelope uses the Jing and Xiang boundary condition. See docs/method.md, "Diffuse tail".
 """
 import math
+from decimal import Decimal, localcontext
 
 import numpy as np
 from scipy import ndimage
 
 from .geometry import C_SOUND, ON_WALL, _sound_speed, _wall_distance
 from .impedance import random_incidence_absorption
+from .model import _measurement
 
 # Envelope calibration from docs/method.md, "Diffuse tail".
 LEVEL_DB = -2.3
@@ -156,6 +158,87 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
         col += len(w)
         out.append(nz * np.sqrt(env / fs) * ramp)
     return out
+
+
+def _boundary_length(row, ratio, level):
+    # Put the samples over a common power of two so even the smallest echo
+    # contributes to the integer energy sum at the cutoff.
+    indices = np.flatnonzero(row)
+    if row.dtype.kind == "f":
+        fractions = [row[i].as_integer_ratio() for i in indices]
+        scale = max(b for a, b in fractions)
+        energy = [(a * (scale // b)) ** 2 for a, b in fractions]
+    else:
+        energy = [int(row[i]) ** 2 for i in indices]
+    if np.finfo(float).tiny <= ratio < 1.:
+        limit = Decimal(str(ratio))
+    else:
+        with localcontext() as ctx:
+            ctx.prec = 350
+            limit = Decimal(10) ** (Decimal(str(level)) / 10)
+    num, den = limit.as_integer_ratio()
+    budget = sum(energy) * num // den
+    for i, value in zip(reversed(indices), reversed(energy)):
+        if value > budget:
+            return int(i) + 1
+        budget -= value
+    return 0
+
+
+def response_length(responses, *, tail_db):
+    """Find a common cutoff for impulse responses by their remaining energy.
+
+    Parameters
+    ----------
+    responses : array_like, shape (..., N)
+        Real impulse responses with time along the last axis.
+    tail_db : float
+        Negative upper limit on discarded energy in dB relative to the total
+        energy of each response. At -40 dB each retains at least 99.99%.
+
+    Returns
+    -------
+    int
+        Shortest prefix length in samples that meets the limit for every
+        response. Silent responses impose no limit. Returns zero for silence.
+
+    Notes
+    -----
+    The limit applies to the supplied responses. The error after convolution
+    depends on the signal. Use the full recordings for decay measurements.
+    """
+    h = _measurement(responses, "responses")
+    if not h.ndim or not h.size or h.dtype.kind not in "fiu":
+        raise ValueError("responses must contain real impulse responses")
+    level = _measurement(tail_db, "tail_db")
+    if level.ndim or level.dtype.kind not in "fi" or not np.isfinite(level) or level >= 0:
+        raise ValueError("tail_db must be a finite negative number")
+    ratio = 10. ** (float(level) / 10)
+    keep = 0
+    for idx in np.ndindex(h.shape[:-1]):
+        energy = np.abs(h[idx][::-1], dtype=np.result_type(h.dtype, float))
+        peak = energy.max()
+        if not np.isfinite(peak):
+            raise ValueError("responses must contain only finite samples")
+        if not peak:
+            continue
+        if ratio < np.finfo(float).tiny or ratio == 1.:
+            cut = _boundary_length(h[idx], ratio, level)
+        else:
+            with np.errstate(under="ignore"):
+                energy /= peak
+                np.square(energy, out=energy)
+            np.cumsum(energy, out=energy)
+            limit = ratio * energy[-1]
+            k = int(energy.searchsorted(limit, side="right"))
+            # The rounding error in a sum of positive terms grows with its length.
+            tol = (len(energy) + 4) * np.finfo(float).eps * 2
+            if any(math.isclose(v, limit, rel_tol=tol) for v in energy[max(k - 1, 0):k + 1]):
+                cut = _boundary_length(h[idx], ratio, level)
+            else:
+                cut = len(energy) - k
+        keep = max(keep, cut)
+    return keep
 
 
 def _energy_samples(e, dt):

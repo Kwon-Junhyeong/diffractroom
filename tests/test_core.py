@@ -1572,6 +1572,56 @@ def test_tail_one_field_for_all_arrays():
     assert np.allclose(h[0]["tail"][0], h[1]["tail"][0], rtol=0, atol=1e-12 * np.max(np.abs(h[0]["tail"])))
 
 
+def test_response_length_keeps_delayed_and_quiet_channels():
+    h = np.zeros((2, 3, 14))
+    h[0, 0, 1] = 1e250
+    h[0, 0, 13] = 1e247
+    h[1, 2, 9] = 1e-250
+    h.flags.writeable = False
+    assert tail.response_length(h, tail_db=-40) == 10
+    assert tail.response_length(h, tail_db=-61) == 14
+    assert tail.response_length(h[0, 0], tail_db=-40) == 2
+    assert tail.response_length(h[0, 1], tail_db=-40) == 0
+    assert tail.response_length([1e200, 1e-100], tail_db=-7000) == 2
+
+
+@pytest.mark.parametrize("dtype", [np.int16, np.float32, np.float64])
+def test_response_length_matches_direct_energy_sums(dtype):
+    h = np.random.default_rng(806).integers(-300, 300, (5, 53)).astype(dtype)[:, ::-2]
+    e = h.astype(float) ** 2
+    for db in (-.5, -3., -20., -50.):
+        threshold = e.sum(axis=1) * 10. ** (db / 10)
+        expected = next(i for i in range(h.shape[1] + 1) if (e[:, i:].sum(axis=1) <= threshold).all())
+        assert tail.response_length(h, tail_db=db) == expected
+    assert tail.response_length([1., 1.], tail_db=10 * np.log10(.5)) == 1
+
+
+@pytest.mark.parametrize("dtype", [np.int16, np.int32, np.float32, np.float64])
+def test_response_length_includes_the_energy_limit(dtype):
+    h = np.zeros(48000, dtype=dtype)
+    h[37999] = 1
+    for peaks in ([99, 14, 1, 1], [1, 1, 14, 99]):
+        h[200:204] = peaks
+        assert tail.response_length(h, tail_db=-40) == 204
+    h[201] = 0
+    assert tail.response_length(h, tail_db=-40) == 38000
+
+
+def test_response_length_counts_small_echoes_at_the_limit():
+    h = np.zeros(20000, dtype=np.int32)
+    h[[0, 2001, 19999]] = [300000000, 1, 100000000]
+    assert tail.response_length(h, tail_db=-10) == 2002
+
+
+def test_response_length_rejects_invalid_recordings_and_levels():
+    for bad in (None, 0, 1, -np.inf, np.nan, True, [-1], "-20", 1j, np.ma.masked):
+        with pytest.raises(ValueError, match="tail_db"):
+            tail.response_length([1., 0.], tail_db=bad)
+    for h in ([], 1., [1j], [[1., 1.], [0., np.inf]], [[1., np.nan]], np.ma.masked_equal([1., 2.], 2.)):
+        with pytest.raises(ValueError, match="responses"):
+            tail.response_length(h, tail_db=-20.)
+
+
 def test_clarity_uses_arrival_and_excludes_split_sample():
     e = np.zeros(120)
     e[[0, 20, 69, 70, 99, 100]] = [100., 3., 1., 2., 1., 1.]
