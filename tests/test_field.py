@@ -246,6 +246,21 @@ def test_reversed_directivity_gains():
         np.testing.assert_allclose(result, expected, atol=1e-12)
 
 
+def test_long_sweep_and_frequency_blocks():
+    pytest.importorskip("torch")
+    room = Room(door_grid(), device="cpu", use_numba=False, max_reflections=1)
+    paths = room.prepare([4.5, 4.5, 1.4], [3., 7.6, .2], lmax=6.)
+    f = np.linspace(100., 1500., 2049)
+    response, stats = paths.transfer(f, profile=True, components=True)
+    assert stats["transforms"]["zoom_fft"] > 0
+    blocks, info = paths.transfer(f, profile=True, components=True, block_size=64)
+    assert info["transforms"]["zoom_fft"] == 0
+    assert info["transforms"]["direct"] > 0
+    assert np.any(response["d2"])
+    for key in response:
+        np.testing.assert_allclose(blocks[key], response[key], rtol=1e-11, atol=1e-13)
+
+
 def test_frequency_blocks_keep_the_requested_frequencies():
     pytest.importorskip("torch")
     room = Room(door_grid(), device="cpu", use_numba=False, max_reflections=1)

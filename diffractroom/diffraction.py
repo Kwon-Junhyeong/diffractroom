@@ -7,6 +7,7 @@ import sys
 from contextvars import ContextVar
 
 import numpy as np
+from scipy.fft import next_fast_len
 from scipy.special import fresnel
 
 from .geometry import C_SOUND, GRAZE, grazing_limit
@@ -22,6 +23,7 @@ class _IntegrationStats:
         self.preview = preview
         self.blocks = dict(torch=0, numba=0, triton=0)
         self.triple_blocks = self.blocks.copy()
+        self.transforms = dict(direct=0, blocked=0, zoom_fft=0)
         self.grids = {name: dict(rows=0, points=0, max_block_points=0) for name in ("btm2", "btm3")}
 
     def add(self, name, rows, points, peak=None):
@@ -313,10 +315,51 @@ def _taper(v, span):
     return torch.where(torch.abs(v) <= span, t, torch.zeros_like(t))
 
 
-def _phases(ft, tl, budget=2 ** 24, *, real_trig=False):
-    """exp(-2 pi j f t) [F, nloc] for the frequencies ft and the time bins tl, or None when it would hold more than
-    budget elements; _transform then builds it in blocks of frequencies."""
+class _ZoomFFT:
+    """Bluestein transform on a uniformly spaced frequency band."""
+
+    def __init__(self, n, m, start, step, dtb, ft):
+        torch = require_torch()
+        ct = torch.complex128 if ft.dtype == torch.float64 else torch.complex64
+        j = np.arange(max(n, m), dtype=float)
+        # 2 j k = j² + k² - (j - k)² turns the phase product into a convolution.
+        chirp = np.exp((-1j * math.pi * dtb * step) * j ** 2)
+        offset = np.exp((-2j * math.pi * dtb * start) * j[:n])
+        weights = np.concatenate((chirp[n - 1:0:-1], chirp[:m])).conj()
+        self.pre = torch.tensor(chirp[:n] * offset, device=ft.device, dtype=ct)
+        self.post = torch.tensor(chirp[:m], device=ft.device, dtype=ct)
+        kernel = torch.tensor(weights, device=ft.device, dtype=ct)
+        self.kernel = torch.fft.fft(kernel, n=next_fast_len(len(weights)))
+        self.take = slice(n - 1, n - 1 + m)
+
+    def _block(self, ir):
+        torch = require_torch()
+        spectrum = torch.fft.fft(ir * self.pre, n=len(self.kernel))
+        return torch.fft.ifft(spectrum.mul_(self.kernel))[:, self.take] * self.post
+
+    def apply(self, ir, budget=2 ** 19):
+        # Limit the padded FFT workspace when many paths share the same transform.
+        rows = max(1, budget // len(self.kernel))
+        if len(ir) <= rows:
+            return self._block(ir)
+        out = ir.new_empty((len(ir), len(self.post)))
+        for start in range(0, len(ir), rows):
+            out[start:start + rows] = self._block(ir[start:start + rows])
+        return out
+
+
+def _phases(ft, tl, f, dtb, budget=2 ** 24, *, real_trig=False):
+    """Prepare the time-to-frequency transform for a group of edge integrals."""
     torch = require_torch()
+    n, m = len(tl), len(ft)
+    threshold = 2 ** 21 if ft.is_cuda else 2 ** 18
+    if min(n, m) >= 128 and n * m >= threshold and ft.device.type in ("cpu", "cuda"):
+        f = np.asarray(f, float)
+        step = (f[-1] - f[0]) / (m - 1)
+        tol = 4 * np.finfo(float).eps * max(f[0], f[-1])
+        if (step and min(f[0], f[-1]) >= 0.
+                and np.all(np.abs(f - (f[0] + step * np.arange(m))) <= tol)):
+            return _ZoomFFT(n, m, f[0], step, dtb, ft)
     if len(ft) * len(tl) > budget:
         return None
     if real_trig:
@@ -327,9 +370,14 @@ def _phases(ft, tl, budget=2 ** 24, *, real_trig=False):
 
 
 def _transform(ir, ft, tl, E, budget=2 ** 24):
-    """ir [n, nloc] complex (binned impulse responses) -> [n, F]: sum over the bins of ir exp(-2 pi j f t), with E
-    from _phases or, when that is None, the exponential built for a block of frequencies at a time."""
+    """Transform one block of binned responses into complex pressure gains."""
     torch = require_torch()
+    stats = _integration_stats.get()
+    if stats is not None:
+        mode = "zoom_fft" if isinstance(E, _ZoomFFT) else "blocked" if E is None else "direct"
+        stats.transforms[mode] += 1
+    if isinstance(E, _ZoomFFT):
+        return E.apply(ir)
     if E is not None:
         return ir @ E.T
     out = torch.empty((ir.shape[0], len(ft)), dtype=ir.dtype, device=ir.device)
@@ -545,9 +593,9 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     points = int(np.max(N + 2 * outer + N * project)) * (N + 4 * K)
     chunk = chunk or max(1, int(4e6 // points))
     if not preview:
-        ft = torch.tensor(np.asarray(f, float), dtype=dt, device=device)
+        ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
         tl = dtb * torch.arange(nloc, dtype=dt, device=device)
-        E = _phases(ft, tl, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
+        E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
         sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
         t0t = torch.tensor(t0, dtype=dt, device=device)
         lc = math.inf if lcut is None else float(lcut)
@@ -569,8 +617,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     groups = 2 * (depths * (max_outer + 1) + outer) + project
     for s0 in range(0, len(it), chunk):
         n = min(chunk, len(it) - s0)
-        if not preview:
-            G = torch.zeros((n, len(ft)), dtype=ct, device=device)
+        G = None
         level = groups[s0:s0 + n]
         valid = active[s0:s0 + n]
         for group in np.unique(level[valid]).tolist():
@@ -599,10 +646,20 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                            outer=_first_edge_grid(u, dz, span, first, blend[g], scale))
                 if cache is not None and ir is not None:
                     cache.put(key, ir)
-            if ir is not None:
+            if ir is None:
+                continue
+            if len(sel) == n:
+                G = _transform(ir.to(ct), ft, tl, E)
+            else:
+                if G is None:
+                    G = torch.zeros((n, len(ft)), dtype=ct, device=device)
                 G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
         if not preview:
-            yield slice(s0, s0 + n), G * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]) / sinc2
+            if G is None:
+                G = torch.zeros((n, len(ft)), dtype=ct, device=device)
+            else:
+                G.mul_((-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]).exp_()).div_(sinc2)
+            yield slice(s0, s0 + n), G
 
 
 def _btm_kernel(name, device, *, triple=False):
@@ -785,11 +842,11 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
     if lcut is not None:
         t1 = np.minimum(t1, lcut / sound_speed)
     nloc = int(np.max(t1 - t0) / dtb) + 3
-    ft = torch.tensor(np.asarray(f, float), dtype=dt, device=device)
+    ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
     if dt != (torch.float32 if u.is_cuda else torch.float64):
         kernel = None
-    E = _phases(ft, tl, real_trig=kernel is not None and not u.is_cuda)
+    E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and not u.is_cuda)
     sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
     cut = math.inf if lcut is None else float(lcut)
     t0t = torch.tensor(t0, dtype=dt, device=device)
@@ -803,8 +860,9 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
             ir = _btm3_block(it[sl], u, tap, dz, dtb, span, cut, nloc, t0[sl], sound_speed, kernel)
             if cache is not None:
                 cache.put(key, ir)
-        G = _transform(ir.to(ct), ft, tl, E) * torch.exp(-2j * math.pi * ft[None, :] * t0t[sl, None])
-        yield sl, G / sinc2
+        G = _transform(ir.to(ct), ft, tl, E)
+        G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
+        yield sl, G
 
 
 def _triple_grids(it, N, dz):

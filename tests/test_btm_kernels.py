@@ -81,6 +81,54 @@ def integral(request):
     return "cuda", "triton", torch.float32, 1e-3
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_uniform_band_transform(reverse):
+    f = np.linspace(127.5, 2700., 2051)
+    if reverse:
+        f = f[::-1].copy()
+    dt = 1 / (32 * f.max())
+    t = torch.arange(731, dtype=torch.float64) * dt
+    ft = torch.tensor(f)
+    ir = torch.zeros((2, len(t)), dtype=torch.complex128)
+    bins = [0, 175, 387, len(t) - 1]
+    ir[:, bins] = torch.tensor([[1., 0., -.5, .25], [-.5, .1, .7, 1.]], dtype=ir.dtype)
+    phase = diffraction._phases(ft, t, f, dt)
+    assert isinstance(phase, diffraction._ZoomFFT)
+    actual = diffraction._transform(ir, ft, t, phase).numpy()
+    np.testing.assert_allclose(phase.apply(ir, budget=1024).numpy(), actual, atol=1e-12, rtol=1e-12)
+    expected = ir.numpy()[:, bins] @ np.exp(-2j * np.pi * t.numpy()[bins, None] * f)
+    np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
+
+
+def test_uneven_frequency_spacing():
+    f = np.linspace(300., 1500., 1200)
+    f[521] += .0001
+    dt = 1 / (32 * f.max())
+    t = torch.arange(257, dtype=torch.float64) * dt
+    ft = torch.tensor(f)
+    ir = torch.zeros((1, len(t)), dtype=torch.complex128)
+    ir[0, -1] = 1.
+    for budget in (8192, 2 ** 24):
+        phase = diffraction._phases(ft, t, f, dt, budget)
+        actual = diffraction._transform(ir, ft, t, phase, budget).numpy()[0]
+        np.testing.assert_allclose(actual, np.exp(-2j * np.pi * t[-1].item() * f), atol=1e-13, rtol=0.)
+
+
+def test_long_diffraction_sweep(integral):
+    device, name, dt, _ = integral
+    f = np.linspace(100., 1800., 4097)[::-1]
+    pair = [[3., .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., math.pi + .2, .5, 1., 1., 1., 1.]]
+    triple = [[.61, .13, .20, .49, 1., 1.12, 1.2, 2., .4, 3.31, .3, 2.1, .7, .9, .6, .8, .9, .4, .7]]
+    for items, func in [(pair, diffraction.btm2_weighted), (triple, diffraction.btm3_weighted)]:
+        kernel = diffraction._btm_kernel(name, device, triple=items is triple)
+        options = dict(dtype=dt, kernel=kernel, grid_hz=f.max())
+        sweep = func(items, f, 1., device, None, **options)
+        selected = func(items, f[::64], 1., device, None, **options)
+        assert selected.abs().max() > 0
+        tol = 2.e-5 if dt == torch.float32 else 1.e-11
+        assert (sweep[::64] - selected).abs().max() <= tol * selected.abs().max()
+
+
 @pytest.mark.parametrize("cut", [None, 6.4, 1.0])
 def test_edge_grid(integral, cut):
     device, name, dt, tol = integral

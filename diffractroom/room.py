@@ -2045,6 +2045,7 @@ class PreparedPaths:
             Statistics include preparation and evaluation times in seconds, output bytes,
             device, precision and block counts. cache_hits counts reused impulse responses.
             face_cache_hits counts reused wall factors. peak_cache_bytes includes both and their keys.
+            transforms counts direct, blocked and zoom FFT evaluations of binned edge responses.
 
         Raises
         ------
@@ -2092,6 +2093,7 @@ class PreparedPaths:
                             search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
                             btm_blocks=stats.blocks, btm3_blocks=stats.triple_blocks,
                             integration=stats.grids, grid_hz=model._grid_frequency(f.max()), fallback=fallback,
+                            transforms=stats.transforms,
                             cache_hits=cache.hits if cache else 0,
                             face_cache_hits=cache.face_hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
