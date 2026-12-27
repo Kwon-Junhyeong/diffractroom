@@ -137,6 +137,59 @@ def test_prepared_sweeps(backend, monkeypatch):
     assert not prepared.transfer([0., -1.]).any()
 
 
+def test_common_diffraction_grid():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    s = [.425, .68, 1.25]
+    m = [[1.175, .84 + dy, 1.25] for dy in (-1e-6, 1e-6)]
+    opts = dict(cell=.02, btm_span=.5, btm_ppw=6, device="cpu", use_numba=False, reflected_triples=True)
+    room = Room(occ, btm_grid_hz=1600., **opts)
+    paths = room.prepare(s, m, lmax=1.31)
+    f = [400., 250., 400., 0., 850.]
+    sweep = Room(occ, **opts).prepare(s, m, lmax=1.31)
+    expected = sweep.transfer(f + [1600.], components=True)
+    work = paths.estimate(f, channel_batch=2)
+    assert work["max_frequency"] == max(f) and work["grid_hz"] == 1600.
+    assert paths.estimate([.2])["grid_hz"] is None
+    assert paths.estimate([1800.])["grid_hz"] == 1800.
+    assert all(a["points"] > 0 for a in work["integration"].values())
+    data, stats = paths.transfer(f, channel_batch=2, components=True, profile=True)
+    assert stats["grid_hz"] == 1600. and stats["integration"] == work["integration"]
+    for kind in data:
+        np.testing.assert_allclose(data[kind], expected[kind][:, :-1], atol=1e-12)
+    values = sum(data.values())
+    np.testing.assert_allclose(paths.transfer(f, block_size=1, cache_bytes=0), values, atol=1e-12)
+    np.testing.assert_allclose(room.transfer(s, m, f, lmax=1.31), values, atol=1e-12)
+    rows = paths.path_transfers(f)
+    np.testing.assert_allclose(sum(row["transfer"] for row in rows), values, atol=1e-12)
+    np.testing.assert_allclose(paths.transfer([1800.]), sweep.transfer([1800.]), atol=1e-12)
+
+
+def test_frequency_blocks_keep_the_requested_frequencies():
+    pytest.importorskip("torch")
+    room = Room(door_grid(), device="cpu", use_numba=False, max_reflections=1)
+    paths = room.prepare([4.5, 4.5, 1.4], [3., 7.6, .2], lmax=8.)
+    frequencies = [250., 400., 1000., 500.]
+    seen = set()
+
+    def pattern(directions, f):
+        assert len(f) == 1
+        seen.add(f[0])
+        return np.ones(len(directions))
+
+    actual = paths.transfer(frequencies, block_size=1, source_directivity=pattern)
+    assert seen == set(frequencies)
+    np.testing.assert_allclose(actual, paths.transfer(frequencies), atol=1e-12)
+
+
+@pytest.mark.parametrize("bad", [True, "100", [400.], 0., .5, np.nan, np.inf, 3j, np.ma.masked])
+def test_invalid_grid_frequency(bad):
+    with pytest.raises(ValueError, match="btm_grid_hz"):
+        Room(door_grid(), device="cpu", btm_grid_hz=bad)
+
+
 def test_estimate_at_the_shortest_path():
     pytest.importorskip("torch")
     room = Room(door_grid(), device="cpu", use_numba=False, xi=18., match_reflection_order=True,

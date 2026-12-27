@@ -1395,7 +1395,8 @@ def test_restore_prepared_paths_with_missing_options():
     paths = room.prepare(src, mic, lmax=7.)
     f = [300., 500.]
     ref = paths.transfer(f)
-    for key in ("match_reflection_order", "reflected_triples", "wall_reflection", "_length_tol", "_accumulate_triple"):
+    for key in ("match_reflection_order", "reflected_triples", "wall_reflection", "btm_grid_hz",
+                "_length_tol", "_accumulate_triple"):
         delattr(paths._room.model, key)
     loaded = pickle.loads(pickle.dumps(paths))
     assert loaded.estimate(f)["integration"]["btm2"]["points"] > 0

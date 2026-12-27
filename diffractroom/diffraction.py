@@ -332,7 +332,7 @@ def _edge_grid(f, span, ppw, dt, device, sound_speed=C_SOUND):
 
 
 def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
-               record=None, cache=None, *, sound_speed=C_SOUND):
+               record=None, cache=None, *, sound_speed=C_SOUND, grid_hz=None):
     """Sum second-order BTM transfer functions at frequencies f (Hz) into a complex array [F].
 
     Each item contains (rS, d0, rR, zs, zr, thS, thA, thB, thR, weight[, fA0, fAn, fB0, fBn]).
@@ -347,7 +347,8 @@ def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=Non
         return total
     if it.shape[1] < 14:
         it = np.concatenate([it[:, :10], np.ones((len(it), 4))], 1)
-    for sl, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel, cache, sound_speed=sound_speed):
+    for sl, G in _btm2_items(it, f, span, device, dt, lcut, ppw, chunk, kernel, cache, sound_speed=sound_speed,
+                             grid_hz=grid_hz):
         if record is not None:
             record(sl, G)
         total += G.sum(0).cpu().numpy().astype(complex)
@@ -370,7 +371,7 @@ def _sum_rows(total, sl, values, ends):
 
 
 def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
-                  record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None):
+                  record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None, grid_hz=None):
     """Sum second-order BTM responses with frequency weights into a complex tensor [F].
 
     Each item has the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
@@ -384,7 +385,7 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     shape = len(f) if channel_ends is None else (len(channel_ends), len(f))
     total = torch.zeros(shape, dtype=ct, device=device)
     for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends,
-                             sound_speed, face_order):
+                             sound_speed, face_order, grid_hz):
         values = G if factor is None else factor(sl) * G
         if record is not None:
             record(sl, values)
@@ -394,13 +395,14 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
 
 
 def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None, cache=None,
-              channel_ends=None, *, sound_speed=C_SOUND):
+              channel_ends=None, *, sound_speed=C_SOUND, grid_hz=None):
     """The second-order BTM transfer function of every item (as btm2_weighted): [n, F] complex tensor."""
     torch = require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     out = torch.zeros((len(items), len(f)), dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends, sound_speed):
+    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends, sound_speed,
+                             grid_hz=grid_hz):
         out[sl] = G
     return out
 
@@ -470,7 +472,7 @@ def _first_edge_grid(u, dz, span, depth, blend, projection):
 
 
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
-                sound_speed=C_SOUND, face_order=None):
+                sound_speed=C_SOUND, face_order=None, grid_hz=None):
     """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
     torch = require_torch()
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
@@ -482,11 +484,12 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
         return
     stats = _integration_stats.get()
     preview = stats is not None and stats.preview
+    peak = max(float(np.max(f)), grid_hz or 0.)
     if preview:
-        dz, _, u0, end = _edge_spacing(f, span, ppw, sound_speed)
+        dz, _, u0, end = _edge_spacing(peak, span, ppw, sound_speed)
         N = math.ceil((end - u0) / dz)
     else:
-        dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device, sound_speed)
+        dz, dtb, u, tap = _edge_grid(peak, span, ppw, dt, device, sound_speed)
         N = len(u)
         H = it[:, 0] + it[:, 1] + it[:, 2]
         t0 = np.hypot(H, it[:, 4] - it[:, 3]) / sound_speed
@@ -505,7 +508,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
     wA[~active] = wB[~active] = np.inf
     (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
-    outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / float(np.max(f)), span)
+    outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / peak, span)
     project = blend[:, 2] > 0
     max_outer = int(outer.max())
     points = int(np.max(N + 2 * outer + N * project)) * (N + 4 * K)
@@ -698,7 +701,7 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
 
 
 def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5, record=None, cache=None,
-                  channel_ends=None, *, sound_speed=C_SOUND, kernel=None):
+                  channel_ends=None, *, sound_speed=C_SOUND, kernel=None, grid_hz=None):
     """Sum third-order BTM transfer functions with optional frequency weights [n, F] into a complex tensor [F].
 
     Each item contains (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight, fA0, fAn, fB0, fBn, fC0, fCn).
@@ -712,7 +715,7 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
     shape = len(f) if channel_ends is None else (len(channel_ends), len(f))
     total = torch.zeros(shape, dtype=ct, device=device)
     for sl, G in _btm3_items(items, f, span, device, dt, lcut, ppw, cache=cache, sound_speed=sound_speed,
-                             kernel=kernel):
+                             kernel=kernel, grid_hz=grid_hz):
         values = G if factor is None else factor(sl) * G
         if record is not None:
             record(sl, values)
@@ -721,7 +724,7 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
     return total
 
 
-def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sound_speed=C_SOUND, kernel=None):
+def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sound_speed=C_SOUND, kernel=None, grid_hz=None):
     """(slice, G [n, F]) per group of items: their third-order BTM transfer functions (see btm3_weighted)."""
     torch = require_torch()
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
@@ -729,12 +732,13 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
         return
     it = np.asarray(items, float)
     stats = _integration_stats.get()
+    peak = max(float(np.max(f)), grid_hz or 0.)
     if stats is not None and stats.preview:
-        dz, _, u0, end = _edge_spacing(f, span, ppw, sound_speed)
+        dz, _, u0, end = _edge_spacing(peak, span, ppw, sound_speed)
         for start in range(0, len(it), group):
             _triple_grids(it[start:start + group], math.ceil((end - u0) / dz), dz)
         return
-    dz, dtb, u, tap = _edge_grid(f, span, ppw, dt, device, sound_speed)
+    dz, dtb, u, tap = _edge_grid(peak, span, ppw, dt, device, sound_speed)
     H = it[:, 0] + it[:, 1] + it[:, 2] + it[:, 3]
     t0 = np.hypot(H, it[:, 5] - it[:, 4]) / sound_speed
     t1 = (H + np.abs(it[:, 5] - it[:, 4]) + 6 * span) / sound_speed

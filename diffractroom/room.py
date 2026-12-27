@@ -327,6 +327,9 @@ class Room:
         (``double_diffraction="utd"``).
     use_numba : bool, optional
         Compiled path search and response grid interpolation. Enabled by default when Numba is installed.
+    btm_grid_hz : float, optional
+        Set a common BTM integration grid for separate frequency sweeps. The grid uses
+        the higher of this value and the highest frequency in each sweep.
     btm_kernel : {"torch", "numba", "triton"}, optional
         Second- and third-order edge integrals. The default is "torch". "numba" runs on the CPU in float64
         and "triton" on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
@@ -365,7 +368,8 @@ class Room:
 
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
                  backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
-                 wall_reflection="plane", match_reflection_order=False, reflected_triples=False, **params):
+                 wall_reflection="plane", match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
+                 **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -397,7 +401,7 @@ class Room:
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
                            btm_kernel=btm_kernel, sound_speed=sound_speed, wall_reflection=wall_reflection,
                            match_reflection_order=match_reflection_order, reflected_triples=reflected_triples,
-                           **_presets.model_kwargs(self.params))
+                           btm_grid_hz=btm_grid_hz, **_presets.model_kwargs(self.params))
         self._lock = threading.RLock()
 
     def __getstate__(self):
@@ -1515,9 +1519,9 @@ class Room:
         arrays : MicArray, array_like of shape (M, 3), or list of MicArray
             The microphones. With a list, the legs from the source are computed once for all arrays.
         freqs : array_like, shape (F,)
-            Frequencies, Hz; the response is 0 below 1 Hz. The BTM terms are summed on an edge grid set by
-            the highest of them (btm_ppw points per wavelength), so a frequency asked for with higher ones differs
-            slightly (of the order of 1e-3 relative) from the same frequency asked for alone.
+            Frequencies in Hz. The response is zero below 1 Hz. The highest frequency
+            sets the BTM grid. Set btm_grid_hz when creating the room to use the same
+            grid for separate sweeps up to that frequency.
         lmax : float, optional
             Paths longer than this (3D, m) are left out, and the plan path search stops there; default
             max_length. With inf no path is left out for its length and the search stops at max_length.
@@ -1975,7 +1979,7 @@ class PreparedPaths:
         Parameters
         ----------
         freqs : array_like, shape (F,)
-            Frequencies in Hz. The highest frequency sets the edge grid.
+            Frequencies in Hz. The edge grid also respects the room's btm_grid_hz setting.
         components : bool, optional
             Include one output array per path kind.
         channel_batch : int, optional
@@ -1984,6 +1988,8 @@ class PreparedPaths:
         Returns
         -------
         dict
+            max_frequency is the highest requested frequency. grid_hz sets the BTM
+            resolution, or is None when BTM is disabled or all frequencies are below 1 Hz.
             output_bytes counts the returned arrays. integration gives rows,
             points and max_block_points for two- and three-edge integrals. A row
             is one integral for one height image. Points include candidates
@@ -2014,7 +2020,8 @@ class PreparedPaths:
                 _integration_stats.reset(token)
         if components:
             size *= len(model.components)
-        return dict(frequencies=len(f), max_frequency=peak, output_bytes=size, integration=stats.grids)
+        return dict(frequencies=len(f), max_frequency=peak, grid_hz=model._grid_frequency(peak),
+                    output_bytes=size, integration=stats.grids)
 
     def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20,
                  channel_batch=1, source_directivity=None):
@@ -2029,8 +2036,8 @@ class PreparedPaths:
         dtype : torch.dtype, optional
             Computation precision as in Room.transfer.
         block_size : int, optional
-            Number of output frequencies per block. The highest frequency of the full
-            sweep sets the edge grid for every block.
+            Maximum number of frequencies per block. All blocks share the BTM grid
+            set by the full sweep and the room's btm_grid_hz setting.
         profile : bool, optional
             Return the response and execution statistics as a pair.
         cache_bytes : int, optional
@@ -2093,7 +2100,7 @@ class PreparedPaths:
                             backend=model.backend, device=str(model.device), precision=precision,
                             search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
                             btm_blocks=stats.blocks, btm3_blocks=stats.triple_blocks,
-                            integration=stats.grids, fallback=fallback,
+                            integration=stats.grids, grid_hz=model._grid_frequency(f.max()), fallback=fallback,
                             cache_hits=cache.hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
 
@@ -2111,15 +2118,13 @@ class PreparedPaths:
             for start in range(0, len(f), block_size):
                 sl = slice(start, start + block_size)
                 block = f[sl]
-                n = len(block)
-                if self._room.model.btm and block.max() < peak:
-                    block = np.append(block, peak)
                 with self._room._lock:
                     parts = self._room.model._transfer_channels(block, self._source, mic[2], paths, self._lmax, dtype,
-                                                                cache=cache, source_directivity=source_directivity)
+                                                                cache=cache, source_directivity=source_directivity,
+                                                                grid_hz=peak)
                 if components:
                     for k in keys:
-                        result[k][i, sl] = parts[k][..., :n]
+                        result[k][i, sl] = parts[k]
                 else:
-                    result[i, sl] = sum(parts.values())[..., :n]
+                    result[i, sl] = sum(parts.values())
         return result

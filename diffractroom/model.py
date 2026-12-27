@@ -110,6 +110,8 @@ class Model:
         Half length of the edge integration around the stationary points, m.
     btm_ppw : float, optional
         Edge grid points per wavelength at the highest frequency.
+    btm_grid_hz : float, optional
+        Minimum frequency used to set the BTM grid spacing and time bins, Hz.
     btm_margin : float, optional
         BTM points arriving up to lmax + btm_margin are summed, m (all BTM terms but the second pair of a
         fourth-order chain of two pairs, which is summed whole).
@@ -155,7 +157,7 @@ class Model:
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
                  btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane",
-                 match_reflection_order=False, reflected_triples=False):
+                 match_reflection_order=False, reflected_triples=False, btm_grid_hz=None):
         if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
             raise ValueError("wall_reflection must be 'plane' or 'spherical'")
         self.wall_reflection = wall_reflection
@@ -168,6 +170,13 @@ class Model:
         self.mod = max_order_diff
         self.btm, self.btm_near, self.btm_span = bool(btm), btm_near, btm_span
         self.btm_ppw, self.btm_margin = btm_ppw, btm_margin
+        if btm_grid_hz is not None:
+            if (isinstance(btm_grid_hz, (bool, np.bool_)) or np.ndim(btm_grid_hz) != 0
+                    or np.asarray(btm_grid_hz).dtype.kind not in "fiu" or np.ma.is_masked(btm_grid_hz)
+                    or not 1 <= float(btm_grid_hz) < math.inf):
+                raise ValueError("btm_grid_hz must be a finite frequency of at least 1 Hz")
+            btm_grid_hz = float(btm_grid_hz)
+        self.btm_grid_hz = btm_grid_hz
         self.order3, self.mod3, self.d3_far = bool(order3), mod3, d3_far
         self.order4, self.triples = bool(order4), bool(triples)
         if not isinstance(reflected_triples, (bool, np.bool_)):
@@ -205,6 +214,11 @@ class Model:
             if not torch.cuda.is_available():
                 raise ValueError("CUDA is unavailable. Use the CPU or install PyTorch with CUDA support.")
 
+    def _grid_frequency(self, peak):
+        if self.btm and peak >= 1.:
+            return max(float(peak), self.btm_grid_hz or 0.)
+        return None
+
     def _configure_integrals(self):
         self._length_tol = 8 * math.ulp(self.g.cell * max(self.g.occ.shape))
         self._accumulate = _btm_kernel(self.btm_kernel, self.device)
@@ -212,6 +226,7 @@ class Model:
 
     def __setstate__(self, state):
         self.wall_reflection = "plane"
+        self.btm_grid_hz = None
         self.match_reflection_order = False
         self.reflected_triples = False
         self.__dict__.update(state)
@@ -771,7 +786,7 @@ class Model:
                           fA0, fAn, fB0, fBn, fC0, fCn], 1)
         return items, sinb, P_
 
-    def _fifth_images(self, row, f, k, zi, zr, nzr, lmax, cache):
+    def _fifth_images(self, row, f, k, zi, zr, nzr, lmax, cache, grid_hz):
         """Approximate one five-bend path, retaining a row per admissible height image."""
         torch = require_torch()
         _, ids, legs = row
@@ -831,7 +846,8 @@ class Model:
                         items = np.stack([column(a), column(b), column(c), column(0.), far, *angles,
                                           column(1.), *faces], axis=1)
                         G = btm2_each(items, f, self.btm_span, k.device, dtype=k.dtype, ppw=self.btm_ppw,
-                                      kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed)
+                                      kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed,
+                                      grid_hz=grid_hz)
                         # Divide out the free field already present in the accumulated path.
                         distance = tensor((a + b + c) / sb)[:, None]
                         relative = G * distance * torch.exp(1j * distance * k)
@@ -867,7 +883,7 @@ class Model:
                                        source_directivity)
 
     def _transfer_channels(self, f, source, zr, channels, lmax, dtype, chunk_elems=1.5e6, collect=None, cache=None,
-                           source_directivity=None):
+                           source_directivity=None, grid_hz=None):
         """Sum paths for receivers at one height, keeping each channel separate."""
         self._check_dtype(dtype)
         preview = _estimating()
@@ -889,8 +905,10 @@ class Model:
         fa = np.asarray(f, float)
         nf = len(fa)
         shape = (len(channels), nf) if len(channels) > 1 else nf
-        if not nf or fa.max() < 1.0:
+        peak = fa.max() if nf else 0.
+        if peak < 1.0:
             return {key: np.zeros(shape, complex) for key in self.components}
+        grid_hz = self._grid_frequency(grid_hz if grid_hz is not None else peak)
         k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
         rows = max(1, int(chunk_elems // max(nf, 1)))
         Z = np.array(z_images(source[2], self.H, self.mz), float)
@@ -1109,7 +1127,8 @@ class Model:
                 sub = btm_rows[keep, :14]
                 if len(sub):
                     options = dict(dtype=dt, lcut=lc, ppw=self.btm_ppw, kernel=self._accumulate,
-                                   cache=cache, sound_speed=self.sound_speed, **reduction(d2, ends, mb, keep))
+                                   cache=cache, sound_speed=self.sound_speed, grid_hz=grid_hz,
+                                   **reduction(d2, ends, mb, keep))
                     if remaining is not None:
                         options["face_order"] = remaining[mb][keep]
                     if ends is None and remaining is None:
@@ -1167,7 +1186,8 @@ class Model:
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
             parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                         ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
-                                        sound_speed=self.sound_speed, **reduction(d3, ends, m)).to(ct)
+                                        sound_speed=self.sound_speed, grid_hz=grid_hz,
+                                        **reduction(d3, ends, m)).to(ct)
         for group in (("PP",), ("PCC", "CPC", "CCP")):
             if not (self.order4 and self.btm):
                 break
@@ -1223,7 +1243,7 @@ class Model:
                                 *self.btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
                                                 P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
                 G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
-                               kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed,
+                               kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed, grid_hz=grid_hz,
                                channel_ends=None if ends is None else np.searchsorted(np.nonzero(m)[0], ends))
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
                 Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
@@ -1250,7 +1270,8 @@ class Model:
                     return out_
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                                       ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
-                                                      sound_speed=self.sound_speed, **reduction(sel, ends, m)).to(ct)
+                                                      sound_speed=self.sound_speed, grid_hz=grid_hz,
+                                                      **reduction(sel, ends, m)).to(ct)
         for kind, labels, anchor in (("d3", (3,), 0), ("d4", ("CT", "TC"), None)):
             sel, ends = select(kind, labels)
             if not (sel and (self.triples or self.reflected_triples) and self.btm):
@@ -1283,11 +1304,12 @@ class Model:
                     return T(corr[sl])[:, None] * utd_t(ph_, php_, Lu, sb, sl, R0, Rn, dl)
             parts[kind] = parts[kind] + btm3_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                                       ppw=self.btm_ppw, kernel=self._accumulate_triple, cache=cache,
-                                                      sound_speed=self.sound_speed, **reduction(sel, ends, m)).to(ct)
+                                                      sound_speed=self.sound_speed, grid_hz=grid_hz,
+                                                      **reduction(sel, ends, m)).to(ct)
         if self.shortest_fifth:
             for i, paths in enumerate(channels):
                 for row in paths.get("d5", ()):
-                    result = self._fifth_images(row, fa, k, zi, zr, nzr, lmax, cache)
+                    result = self._fifth_images(row, fa, k, zi, zr, nzr, lmax, cache, grid_hz)
                     if result is None:
                         continue
                     values, keep = result
