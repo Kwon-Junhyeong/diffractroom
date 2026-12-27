@@ -2512,6 +2512,20 @@ def test_measured_source_configuration():
         np.testing.assert_allclose(player.step(4), [[1., 2., 1., 2.], [0., 1., 2., 1.]], atol=1e-12)
 
 
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_wall_error_identifies_query_and_original_recording(layout):
+    occ = np.zeros((10, 10))
+    occ[:7, 5] = 1
+    r = Room(occ, cell=.1, backend="numpy", double_diffraction="utd", use_numba=False)
+    p = np.array([[.75, .45, 1.], [.25, .45, 1.]])
+    grid = ResponseGrid(p, np.eye(2), layout=layout)
+    queries = np.tile(p[1], (2050, 1))
+    queries[-1, 0] = .35
+    with pytest.raises(ValueError, match="microphone 2049 and recording 0"):
+        grid.sample(queries, room=r)
+    np.testing.assert_array_equal(grid.sample(p, room=r), np.eye(2))
+
+
 @pytest.mark.parametrize("align", [False, True])
 def test_measured_playback_wall(align):
     occ = np.zeros((10, 10))
@@ -2522,7 +2536,7 @@ def test_measured_playback_wall(align):
     with Auralizer(r, fs=FS, duration=.01) as player:
         player.add_measured_source("s", [.1, .45, 1.], [1.], grid, align=align)
         player.set_array([.35, .45, 1.])
-        with pytest.raises(ValueError, match="through a wall"):
+        with pytest.raises(ValueError, match="source 's'.*through a wall.*recording 1"):
             player.step(16)
         player.set_array(p[0])
         np.testing.assert_allclose(player.step(16), 1., atol=1e-12)
