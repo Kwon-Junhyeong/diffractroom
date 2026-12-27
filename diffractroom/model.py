@@ -10,7 +10,7 @@ import numpy as np
 from scipy.special import wofz
 
 from . import impedance
-from .diffraction import _btm_kernel, _integration_stats, _sum_rows
+from .diffraction import _btm_kernel, _integration_stats, _shared_utd, _sum_rows
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, utd_D
 from .geometry import C_SOUND, _sound_speed, grazing_limit
 from .paths import Leg, PathFinder
@@ -165,7 +165,7 @@ class Model:
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
     wall_reflection : {"plane", "spherical"}, optional
-        Vertical wall model for specular paths and paths with one diffracting edge.
+        Vertical wall model for specular paths, single diffraction and UTD pairs on a shared face.
     btm : bool, optional
         Second-order BTM for corner pairs whose middle leg runs without reflection along a face both share or is
         shorter than btm_near, UTD for the others; False: UTD for every pair and no third- or fourth-order paths.
@@ -1177,7 +1177,27 @@ class Model:
             if self.match_reflection_order:
                 orders = np.array([len(a.walls) + len(b.walls) + len(c.walls) for _, _, a, b, c in d2])
                 remaining = Pz((self.pf.max_order - orders)[:, None], m.shape)
-            mu = m & (kd == 0)
+            if not preview and not self.btm:
+                mu = m & along[:, None]
+                if mu.any():
+                    x, y, z = s1[mu], s2[mu], s3[mu]
+                    sb = sinb[mu]
+                    budget = None if remaining is None else remaining[mu]
+
+                    def edge(face, outer, corner, left, right):
+                        a, b, ci = (Pz(v[:, None], m.shape)[mu] for v in (face, outer, corner))
+                        angle = np.where(a == 0., b, 1.5 * np.pi - b)
+                        r0, rn, delta = single_faces(a, b, sb, ci, left, right)
+                        return angle, np.where(a == 0., r0, rn), np.where(a == 0., rn, r0), delta
+
+                    a = edge(pa, pap, cA, x, y + z)
+                    b = edge(pbp, pb, cB, z, x + y)
+                    pair = _shared_utd(xp, k, (x, y, z), sb, a, b, budget, sphere)
+                    gain, factors = wall_factors(C, sinb, s1 + s2 + s3, mu, pair)
+                    amp = w[:, None] * gain * zfac(sinb)
+                    spread = 1 / np.sqrt(x * y * z * (x + y + z))
+                    parts["d2"] += phase_sum(amp[mu] * spread, x + y + z, factors, **reduction(d2, ends, mu))
+            mu = m & (kd == 0) & ~along[:, None]
             if not preview and mu.any():
                 L1 = (s1 * s2 * sinb ** 2 / (s1 + s2))[mu]
                 L2 = (s3 * (s1 + s2) * sinb ** 2 / (s1 + s2 + s3))[mu]
@@ -1202,8 +1222,7 @@ class Model:
                         two = T((budget[sl] >= 2).astype(float))[:, None]
                         return a * b + one * (a * br + ar * b) + two * ar * br
 
-                half = np.where(Pz(along[:, None], m.shape)[mu], 0.5, 1.0)
-                parts["d2"] += phase_sum(half * r[mu] * spread, (s1 + s2 + s3)[mu], DD, **reduction(d2, ends, mu))
+                parts["d2"] += phase_sum(r[mu] * spread, (s1 + s2 + s3)[mu], DD, **reduction(d2, ends, mu))
             mb = m & (kd > 0)
             if mb.any():
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]

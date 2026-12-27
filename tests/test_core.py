@@ -1036,6 +1036,51 @@ def test_single_edge_at_reflection_boundary(reflection, angle):
     np.testing.assert_allclose(h, response((src[1], src[0], src[2]), mics[:, [1, 0, 2]]), atol=1e-11)
 
 
+@pytest.mark.parametrize("reflection", ["plane", "spherical"])
+@pytest.mark.parametrize("xi", [2., 18.])
+def test_utd_shared_face_boundary(xi, reflection):
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    src = [.24, 4.55, 1.7]
+    mics = [[1.4, 4. + dy, .65] for dy in (-1e-6, 0., 1e-6)]
+    freqs = [100., 200., 540., 800., 1200., 1600.]
+    for order in (0, 1, 2):
+        room = Room(occ, cell=.2, height=3.4, xi=xi, use_numba=False, backend="numpy",
+                    double_diffraction="utd", wall_reflection=reflection, floor_ceiling_order=0,
+                    max_reflections=order, diffraction_reflections=order, match_reflection_order=True)
+        # Only the single-edge path and its continuation along the shared face fit this length.
+        paths = room.prepare(src, mics, lmax=1.95)
+        parts = paths.transfer(freqs, components=True, channel_batch=3, block_size=4)
+        assert np.max(abs(parts["d1"][0])) > .01
+        assert not np.any(parts["d1"][2])
+        h = sum(parts.values())
+        assert np.max(abs(np.diff(h, axis=0))) < 1e-5 * np.max(abs(h))
+        reverse = np.concatenate([room.transfer(m, src, freqs, lmax=1.95) for m in mics])
+        np.testing.assert_allclose(h, reverse, atol=1e-12)
+        rows = paths.path_transfers(freqs)
+        np.testing.assert_allclose(h, sum(row["transfer"] for row in rows), atol=1e-12)
+
+
+def test_utd_shared_face_short_outer_legs():
+    torch = pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    room = Room(occ, cell=.2, height=3.4, use_numba=False, double_diffraction="utd",
+                backend="torch", device="cpu", max_reflections=0, diffraction_reflections=0)
+    # Each outer leg is about 1e-5 of the middle leg.
+    a = 4.05246e-6
+    src = [.6 - .6 * a, 4. + .8 * a, 1.]
+    mic = [1. + .6 * a, 4. + .8 * a, 1.]
+    paths = room.prepare(src, mic, lmax=.9)
+
+    def response(dtype):
+        return paths.transfer(np.linspace(100., 6000., 257), components=True, dtype=dtype)["d2"]
+
+    reference = response(torch.float64)
+    assert np.max(abs(reference)) > .01
+    np.testing.assert_allclose(response(torch.float32), reference, atol=2e-5 * np.max(abs(reference)), rtol=0.)
+
+
 def test_short_wall_at_grazing_limit():
     occ = np.zeros((60, 60))
     occ[30:, 30:31] = 1
