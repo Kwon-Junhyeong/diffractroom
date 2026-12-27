@@ -1975,6 +1975,8 @@ class Room:
         ValueError
             If signals are empty, nonfinite or not real, their shape does not match the sources,
             or positions or response options are invalid as in `rirs`.
+        FloatingPointError
+            If the mixed samples are outside the finite range.
         """
         from scipy.signal import oaconvolve
 
@@ -2000,13 +2002,24 @@ class Room:
             shape, responses = self._rir_sources(src, positions, fs, duration, **kwargs)
         out = np.zeros((shape[1], max(map(len, tracks)) + shape[2] - 1))
 
+        @np.errstate(over="raise", invalid="raise")
         def mix(signal, impulse):
             signal = np.asarray(signal, float)
+            # Leave headroom for the FFT and restore the input scale after convolution.
+            peak = max(abs(signal.min()), abs(signal.max()))
+            shift = math.frexp(peak)[1] if peak > math.sqrt(np.finfo(float).max) else 0
+            if shift:
+                signal = np.ldexp(signal, -shift)
             for channel, response in zip(out, impulse, strict=True):
-                channel[:len(signal) + len(response) - 1] += oaconvolve(signal, response)
+                samples = oaconvolve(signal, response)
+                if shift:
+                    np.ldexp(samples, shift, out=samples)
+                channel[:len(samples)] += samples
 
         for signal in tracks:
             mix(signal, next(responses))
+        if not np.isfinite(out).all():
+            raise FloatingPointError("mixed samples exceed the finite range")
         return out
 
 
