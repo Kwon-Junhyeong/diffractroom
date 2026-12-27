@@ -860,6 +860,35 @@ def test_btm2_reflected_terms(kernel):
     np.testing.assert_allclose(grouped.numpy(), np.array([.25, .75, 1., 1.])[:, None] * full, atol=1e-12)
 
 
+def test_shared_face_reflection_count():
+    torch = pytest.importorskip("torch")
+    occ = np.zeros((40, 8))
+    occ[20:, 3:5] = 1
+    src = [.24, 4.55, 1.7]
+    mics = [[1.4, 4. + y, 1.7] for y in (-1e-6, 0., 1e-6)]
+    f = np.arange(200., 1800., 100.)
+    reference = {}
+    for order in (3, 2, 1, 0):
+        room = Room(occ, cell=.2, height=3.4, max_length=2.2, device="cpu", use_numba=False,
+                    max_reflections=order, match_reflection_order=True, third_order=False)
+        paths = room.prepare(src, mics)
+        h = paths.transfer(f, channel_batch=3, dtype=torch.float64)
+        assert np.linalg.norm(h[0] - h[2]) < .07 * np.linalg.norm(h[1])
+        rows = paths.path_transfers(f)
+        np.testing.assert_allclose(sum(row["transfer"] for row in rows), h, atol=1e-12)
+        counts = set()
+        for row in rows:
+            if row["kind"] != "d2":
+                continue
+            key = row["events"]
+            walls = len(key) - 2
+            counts.add(walls)
+            full = reference.setdefault(key, row["transfer"])
+            # When the outer legs use all the reflections, only the direct term remains.
+            np.testing.assert_allclose(row["transfer"], full * (.5 if walls == order else 1.), atol=1e-12)
+        assert counts == ({0, 1} if order else {0})
+
+
 def test_matched_order_at_two_edges():
     torch = pytest.importorskip("torch")
     occ = np.zeros((40, 20))

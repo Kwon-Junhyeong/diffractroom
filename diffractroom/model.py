@@ -469,7 +469,7 @@ class Model:
 
     def pair_kind(self, ca, cb, lm):
         """0: UTD; 1: BTM (middle leg, unfolded, shorter than btm_near: close corners, or a corner and the image of
-        a close corner in a wall between them); 2: BTM with the middle leg along the shared face (factor 1/2)."""
+        a close corner in a wall between them); 2: BTM along a shared face."""
         if not self.btm:
             return 0
         if self.shares_face(ca, cb, lm):
@@ -477,7 +477,7 @@ class Model:
         return 1 if lm.length < self.btm_near - self._length_tol else 0
 
     def shares_face(self, ca, cb, lm):
-        """Test whether the unreflected middle leg follows a shared face, giving the pair half weight."""
+        """Test whether the unreflected middle leg follows a shared face."""
         A, B = self.g.corners[ca], self.g.corners[cb]
         return bool(not lm.walls and A.faces & B.faces)
 
@@ -1089,7 +1089,14 @@ class Model:
                 cols.append(np.full(int(mb.sum()), zr))
                 for x in (pap, self._btm_out(pap, pa), pbp, self._btm_out(pbp, pb)):
                     cols.append(Pz(x[:, None], m.shape)[mb])
-                cols.append(np.where(kd[mb] == 2, 0.5, 1.0) * r[mb])
+                shared = kd[mb] == 2
+                weight = np.where(shared, 0.5, 1.0)
+                if remaining is not None and self.xi is None:
+                    # The two single-reflection terms coincide along a rigid shared face.
+                    left = remaining[mb]
+                    weight[shared & (left == 0)] = 1.0
+                    weight[shared & (left == 1)] = 2.0 / 3.0
+                cols.append(weight * r[mb])
                 cols += list(self.btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
                                             Pz(cA[:, None], m.shape)[mb], Pz(cB[:, None], m.shape)[mb],
                                             s1[mb], s2[mb], s3[mb]))
