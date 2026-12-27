@@ -91,8 +91,9 @@ if AVAILABLE:
         dx, dy = bx - ax, by - ay
         s = GRAZE / math.sqrt(dx * dx + dy * dy)
         sx, sy = -dy * s, dx * s
-        return (_open(occ, pin, cell, ax + sx, ay + sy, bx + sx, by + sy) == 2
-                or _open(occ, pin, cell, ax - sx, ay - sy, bx - sx, by - sy) == 2)
+        tol = 8 * np.finfo(np.float64).eps * cell * max(occ.shape)
+        return (_open(occ, pin, cell, ax + sx, ay + sy, bx + sx, by + sy, tol) == 2
+                or _open(occ, pin, cell, ax - sx, ay - sy, bx - sx, by - sy, tol) == 2)
 
     @nb.njit(cache=True)
     def clear_segments(occ, pin, cell, a, b, graze, tol):

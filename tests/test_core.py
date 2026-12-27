@@ -141,7 +141,8 @@ def test_line_of_sight():
     assert g.clear(np.array([0.5, 0.5]), np.array([3.5, 0.5]))
     assert not g.clear(np.array([3.0, 1.0]), np.array([3.0, 3.0]))
     h = 1e-4
-    for d, free in ((-1e-6, True), (0.0, True), (1e-7, True), (2e-7, False), (1e-6, False), (5e-4, False)):
+    for d, free in ((-1e-6, True), (0.0, True), (1e-7, True), (1.001e-7, False), (2e-7, False),
+                    (1e-6, False), (5e-4, False)):
         e = h + d * math.sqrt(2)                             # Penetration depth d (m)
         for clear in (g.clear, g._clear_fn()):
             assert clear(np.array([2.2 - h, 2.2 + e]), np.array([2.2 + e, 2.2 - h])) is free
@@ -883,6 +884,23 @@ def test_matched_order_at_two_edges():
     np.testing.assert_allclose(sum(r["transfer"] for r in rows), h[:1], atol=1e-12)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_double_diffraction_grazing_distance(compiled):
+    if compiled and not numba_available():
+        pytest.skip("numba unavailable")
+    occ = np.zeros((40, 20))
+    occ[20:, 3:] = 1
+    occ[19:, 5:] = 1
+    src = [.24, 4.55, 1.7]
+    mics = [[1.4, 3.6 + dy, 1.7] for dy in (-2e-7, 2e-7)]
+    room = Room(occ, cell=.2, height=3.4, max_reflections=0, max_length=1.7,
+                backend="numpy", double_diffraction="utd", match_reflection_order=True, use_numba=compiled)
+    components = room.transfer(src, mics, np.arange(200., 1800., 100.), components=True)
+    for name in ("d1", "d2"):
+        a, b = components[name]
+        assert np.linalg.norm(a - b) < 1e-4 * np.linalg.norm(a)
+
+
 def test_matching_reflections_preserves_specular_paths():
     torch = pytest.importorskip("torch")
     occ = np.zeros((40, 20))
@@ -1047,6 +1065,21 @@ def test_absorbing_wall_step_near_grazing():
         for name in ("d2", "d3"):
             a, b = forward[name][i], reverse[name][0]
             assert np.linalg.norm(a - b) < .02 * np.linalg.norm(b)
+
+
+def test_grazing_wall_step_after_transpose():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:39] = 1
+    occ[44:49, :37] = 1
+    src = np.array([.425, .68, 1.25])
+    mic = np.array([1.175, .840001, 1.25])
+    opts = dict(cell=.02, btm_span=.65, btm_ppw=6, device="cpu", max_length=1.31, reflected_triples=True)
+    f = np.arange(500., 1501., 250.)
+    forward = Room(occ, **opts).transfer(src, mic, f, components=True)
+    reverse = Room(occ.T, **opts).transfer(src[[1, 0, 2]], mic[[1, 0, 2]], f, components=True)
+    for name in forward:
+        np.testing.assert_allclose(reverse[name], forward[name], atol=1e-11)
 
 
 def test_reflected_triples_distance_threshold():

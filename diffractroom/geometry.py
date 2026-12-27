@@ -68,7 +68,11 @@ class Corner:
             dx = 0.
         elif abs(dy) <= ON_LINE and abs(dx) > ON_LINE:
             dy = 0.
-        return (math.atan2(dy, dx) - (self.a + 0.5 * math.pi)) % (2 * math.pi)
+        angle = (math.atan2(dy, dx) - (self.a + 0.5 * math.pi)) % (2 * math.pi)
+        # A grazing path may enter the solid quadrant within the clearance tolerance.
+        if angle > 1.5 * math.pi:
+            return 0. if angle > 1.75 * math.pi else 1.5 * math.pi
+        return angle
 
 
 class Geometry:
@@ -286,7 +290,9 @@ class Geometry:
         L = math.dist(a, b)
         s = np.array([-(b[1] - a[1]), b[0] - a[0]]) * (GRAZE / L)
         a, b = np.asarray(a, float), np.asarray(b, float)
-        return self._open(a + s, b + s) == 2 or self._open(a - s, b - s) == 2
+        # The shift already accounts for the full grazing tolerance.
+        tol = 8 * np.finfo(float).eps * self.cell * max(self.occ.shape)
+        return self._open(a + s, b + s, tol) == 2 or self._open(a - s, b - s, tol) == 2
 
     def _open(self, a, b, tol=ON_LINE):
         """2 when the open segment a-b is free, 1 when it is only with every point moved by up to GRAZE, 0 when it is

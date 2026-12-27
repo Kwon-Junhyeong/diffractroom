@@ -159,20 +159,23 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
     return xp.where(near[:, None], _cast(xp, nearv, far), far)
 
 
-def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False):
+def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False,
+          grazing_distance=None):
     """Return the Kouyoumjian-Pathak wedge coefficient [P, F] for wavenumbers k [F].
 
     phi and phip are receiver and source angles from face 0 (rad). L and sinb0 have shape [P].
     R0 and Rn are reflection factors [P] or [P, F]. delta is the impedance correction [P].
     With split=True, return the direct and reflected terms separately.
+    grazing_distance converts an angular offset into a clearance in the floor plan.
     """
     phi, phip, L, sinb0 = (np.asarray(v, float) for v in (phi, phip, L, sinb0))
+    h = L / sinb0 if grazing_distance is None else grazing_distance
     terms = 0
     for idx, beta in enumerate((phi - phip, phi + phip)):
         if split and idx == 1:
             direct, terms = terms, 0
         for sgn in (+1, -1):
-            c = _cot_F(xp, k, L, L / sinb0, beta, n, sgn)
+            c = _cot_F(xp, k, L, h, beta, n, sgn)
             if idx == 0:
                 terms = terms + c
             else:

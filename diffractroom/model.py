@@ -938,9 +938,10 @@ class Model:
                 _sum_rows(out, slice(s0, s0 + rows), term, channel_ends)
             return out
 
-        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp, split=False):
+        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp, split=False, grazing_distance=None):
             return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
-                         delta=T(dlp[sl]), split=split)
+                         delta=T(dlp[sl]), split=split,
+                         grazing_distance=None if grazing_distance is None else grazing_distance[sl])
 
         sphere = None
         if not preview and self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
@@ -1047,6 +1048,8 @@ class Model:
             if not preview and mu.any():
                 L1 = (s1 * s2 * sinb ** 2 / (s1 + s2))[mu]
                 L2 = (s3 * (s1 + s2) * sinb ** 2 / (s1 + s2 + s3))[mu]
+                # Only the two legs adjacent to the second corner set its clearance.
+                clearance = Pz(h2 * h3 / (h2 + h3), m.shape)[mu]
                 spread = ((1 / s1) * np.sqrt(s1 / (s2 * (s1 + s2))) * np.sqrt((s1 + s2) / (s3 * (s1 + s2 + s3))))[mu]
                 sb = sinb[mu]
                 A_ = [Pz(x[:, None], m.shape)[mu] for x in (pa, pap, pb, pbp)]
@@ -1054,13 +1057,14 @@ class Model:
                 Rb0, Rbn, dlb = self.utd_faces(A_[2], A_[3], sb, Pz(cB[:, None], m.shape)[mu], s2[mu], s3[mu])
                 if remaining is None or np.all(remaining[mu] >= 2):
                     DD = lambda sl: (utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla)
-                                     * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb))
+                                     * utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, grazing_distance=clearance))
                 else:
                     budget = remaining[mu]
 
                     def DD(sl):
                         a, ar = utd_t(A_[0], A_[1], L1, sb, sl, Ra0, Ran, dla, split=True)
-                        b, br = utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, split=True)
+                        b, br = utd_t(A_[2], A_[3], L2, sb, sl, Rb0, Rbn, dlb, split=True,
+                                      grazing_distance=clearance)
                         one = T((budget[sl] >= 1).astype(float))[:, None]
                         two = T((budget[sl] >= 2).astype(float))[:, None]
                         return a * b + one * (a * br + ar * b) + two * ar * br
