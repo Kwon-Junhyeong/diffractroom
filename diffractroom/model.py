@@ -802,9 +802,11 @@ class Model:
             gap = np.where(inside, np.maximum(-offset - overlap, 0.), np.abs(offset))
             # Reserve the tolerance at each end of the projected face.
             t = (gap - margin) / np.maximum(width - 2 * margin, margin)
-            weight = 1 - (1 - w) * _smoothstep(t)
-            r = self._refl_np(cosine)
-            return 1 + weight * (r - 1), w
+            # The regular term uses the mean of the two plane-wave reflection factors.
+            specular = self._refl_np(cosine)
+            mean = .5 * (self._refl_np(a) + self._refl_np(b))
+            far = 1 + w * (mean - 1)
+            return specular + _smoothstep(t) * (far - specular), w
 
         r0, w0 = face(php, ph, 0)
         rn, wn = face(1.5 * np.pi - php, 1.5 * np.pi - ph, 1)
