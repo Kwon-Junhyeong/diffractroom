@@ -247,6 +247,48 @@ def test_long_response_blocks_and_fades(length):
             start += n
 
 
+@pytest.mark.parametrize("length,n,channels", [(64, 18, 2), (64, 256, 1), (16411, 511, 2), (48000, 960, 12)])
+def test_playback_estimate_matches_retained_arrays(length, n, channels):
+    p = np.array([[1., .5, 1.]])
+    grid = ResponseGrid(p, np.eye(1, length))
+    with Auralizer(fs=48000, duration=length / 48000, cache=2) as player:
+        with pytest.raises(ValueError, match="set_array"):
+            player.estimate(n)
+        player.set_array(np.repeat(p, channels, axis=0))
+        assert player.estimate(n)["spectrum_bytes"] == 0
+        for i in range(2):
+            player.add_measured_source(i, SRC, [1., 2., 3.], grid, loop=False)
+        before = player.estimate(n)
+        assert before["block_seconds"] == n / 48000
+        assert not player._recordings
+        assert player.response(0) is None
+        out = player.step(n)
+        assert before["output_bytes"] == out.nbytes
+        np.testing.assert_allclose(out[:, :3], np.tile([2., 4., 6.], (channels, 1)), atol=1e-12)
+        assert before["response_bytes"] == player._src[0]["active"].response.h.nbytes
+        assert before["full_cache_bytes"] == sum(r.h.nbytes for r in player._recordings.values())
+        spectra = [s["spectrum"] for s in player._src.values() if s["spectrum"] is not None]
+        assert before["spectrum_bytes"] == sum(s.nbytes for s in spectra)
+        if spectra:
+            bins = before["partitions"] * (before["fft_length"] // 2 + 1)
+            assert spectra[0].size == channels * bins
+        assert player.estimate(n) == before
+        player.remove_source(1)
+        assert player.estimate(n)["spectrum_bytes"] == before["spectrum_bytes"] // 2
+
+
+def test_estimate_does_not_compute_a_room_response():
+    with Auralizer(room(), fs=FS, duration=.05, cache=0) as player:
+        player.set_array(MICS)
+        player.add_source("s", SRC, [1.])
+        for n in [0, -1, True, 1.5, np.nan]:
+            with pytest.raises(ValueError, match="positive integer"):
+                player.estimate(n)
+        assert player.estimate(128)["full_cache_bytes"] == 0
+        assert player.computed == 0
+        assert player.response("s") is None
+
+
 def test_large_source_sum():
     p = [[1., 1.2, 1.3]]
     grid = ResponseGrid(p, [[1., 0.]])

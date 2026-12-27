@@ -175,6 +175,7 @@ class _BlockMix:
         self.pad = self.width * self.parts - length
         self.nfft = next_fast_len(self.width - 1 + n, real=True)
         self.shape = self.parts, self.nfft
+        self.retain = self.parts * self.nfft <= 2 * length
         self.current = self.outgoing = None
 
     def _spectrum(self, h):
@@ -1282,6 +1283,44 @@ class Auralizer:
             labels[name] = self.room.first_arrival(pos, mics.mean(0), check_model=False)
         return labels
 
+    def estimate(self, n):
+        """Estimate array sizes for a playback block without computing responses.
+
+        Parameters
+        ----------
+        n : int
+            Positive block length in samples. Call set_array first.
+
+        Returns
+        -------
+        dict
+            block_seconds is the playback duration of the block. partitions and
+            fft_length give the partition count and transform length per part.
+            output_bytes counts the samples returned by step. response_bytes
+            counts one source's response at the current array. full_cache_bytes
+            assumes every cache entry holds a response of that size.
+            spectrum_bytes counts the spectra retained after a block if every
+            registered source has an active response.
+
+        Notes
+        -----
+        These sizes exclude temporary buffers, input signals and history,
+        paths and preloaded grids. The estimate leaves playback unchanged.
+        """
+        if self._mics is None:
+            raise ValueError("set_array first")
+        if not _whole(n) or n <= 0:
+            raise ValueError("n must be a positive integer")
+        n = int(n)
+        channels = len(self._mics)
+        mix = _BlockMix(self.n_rir, n, channels)
+        row_bytes = channels * np.dtype(float).itemsize
+        response = self.n_rir * row_bytes
+        bins = mix.parts * (mix.nfft // 2 + 1) if mix.retain else 0
+        return dict(block_seconds=n / self.fs, partitions=mix.parts, fft_length=mix.nfft,
+                    output_bytes=n * row_bytes, response_bytes=response, full_cache_bytes=self.cache_size * response,
+                    spectrum_bytes=bins * channels * len(self._src) * np.dtype(complex).itemsize)
+
     def step(self, n):
         """The next samples at the microphones.
 
@@ -1317,7 +1356,6 @@ class Auralizer:
         updates, requests = [], []
         recordings = self._prepare_block()
         mix = _BlockMix(self.n_rir, n, len(self._mics))
-        retain = mix.parts * mix.nfft <= 2 * self.n_rir
         for name, s in self._src.items():
             if "measured" in s:
                 current = recordings[name]
@@ -1340,8 +1378,8 @@ class Auralizer:
             if current is not None:
                 cached = s["spectrum"] if self._mix_shape == mix.shape else None
                 spectrum = mix.add(buf, current.response, previous, cached)
-            hist = buf[n:] if retain else buf[n:].copy()
-            updates.append((s, cursor, hist, previous, current, running, pending, spectrum if retain else None))
+            hist = buf[n:] if mix.retain else buf[n:].copy()
+            updates.append((s, cursor, hist, previous, current, running, pending, spectrum if mix.retain else None))
         mix.write(out)
         self._store_recordings(recordings)
         self._mix_shape = mix.shape
