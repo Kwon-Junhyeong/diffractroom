@@ -6,27 +6,32 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _beta(coeff, e):
+def _beta(coeff, e, SPLIT: tl.constexpr):
     eta = libdevice.log1p(e + libdevice.sqrt_rn(e * (e + 2.0)))
     s = libdevice.sinh(eta * (1.0 / 3.0))
     sh = 2.0 * (s * s)
     total = tl.full(e.shape, 0., tl.float32)
+    reflected = tl.full(e.shape, 0., tl.float32)
     for j in tl.static_range(4):
         num = tl.load(coeff + j)
         den = tl.load(coeff + (4 + j))
-        total += libdevice.div_rn(num, sh + den)
-    return total
+        value = libdevice.div_rn(num, sh + den)
+        if SPLIT and (j == 0 or j == 3):
+            reflected += value
+        else:
+            total += value
+    return total, reflected
 
 
 @triton.jit
 def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb, cut,
-         REFINE: tl.constexpr, SPEED: tl.constexpr, BLOCK: tl.constexpr):
+         REFINE: tl.constexpr, SPEED: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     q = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = q < N * M
     i = q // M
     j = q % M
-    ptr = coeffs + row * 22
+    ptr = coeffs + row * (23 if SPLIT else 22)
     rs = tl.load(ptr)
     mid = tl.load(ptr + 1)
     rr = tl.load(ptr + 2)
@@ -59,9 +64,14 @@ def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb,
     xb = (rr + mid) * diff_b
     ea = libdevice.div_rn(xa * xa, (m * leg + a * b + rs * mid) * rs * mid)
     eb = libdevice.div_rn(xb * xb, (leg * r + b * c + mid * rr) * mid * rr)
-    ga = _beta(ptr + 6, ea)
-    gb = _beta(ptr + 14, eb)
-    amp = libdevice.div_rn(gain * ga * gb, m * leg * r) * w
+    ga, ra = _beta(ptr + 6, ea, SPLIT)
+    gb, rb = _beta(ptr + 14, eb, SPLIT)
+    if SPLIT:
+        both = tl.load(ptr + 22)
+        product = gain * (ga * (gb + rb) + ra * (gb + both * rb))
+    else:
+        product = gain * ga * gb
+    amp = libdevice.div_rn(product, m * leg * r) * w
     pos = libdevice.div_rn(libdevice.div_rn(length, SPEED) - tl.load(t0 + row), dtb)
     lo = tl.floor(pos)
     frac = pos - lo
@@ -81,4 +91,4 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     with torch.cuda.device(u.device):
         launch = (n, triton.cdiv(len(u) * width, 256))
         _bin[launch](p, u, tap, v, da, db, w, index, t0, ir, len(u), width, bins, dz, dtb, float(cut),
-                     grid is not None, speed, 256, enable_fp_fusion=False)
+                     grid is not None, speed, p.shape[1] == 23, 256, enable_fp_fusion=False)

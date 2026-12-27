@@ -18,6 +18,11 @@ FC_WEIGHT = 550.0                     # Face weighting frequency (Hz)
 BTM_SB_FADE = math.radians(10.0)      # Shadow boundary fade (rad)
 
 
+def _estimating():
+    stats = _integration_stats.get()
+    return stats is not None and stats.preview
+
+
 def _once(paths, pair_length):
     """Keep the shortest pair assignment per chain, preserving search order and breaking ties by first match."""
     best = {}
@@ -651,7 +656,7 @@ class Model:
         """(R0, Rn, delta) of the UTD with the face weights: R = 1 + W (R_plane - 1) and the Malyuzhinets correction
         mixed bilinearly over the four face states, eta' = 1 / (xi sin beta)."""
         ph, php, sb = (np.asarray(v, float) for v in (ph, php, sb))
-        if self.xi is None:
+        if self.xi is None or _estimating():
             one = np.ones_like(ph)
             return one, one, np.zeros_like(ph)
         W0, Wn = self.edge_weights(ph, php, sb, ci, s_in, s_out)
@@ -703,7 +708,7 @@ class Model:
     def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
         """Return the two impedance factors per edge (A1, A2, B1, B2) for the three 3D legs."""
         tS, tA, tB, tR, sinb = (np.asarray(v, float) for v in (tS, tA, tB, tR, sinb))
-        if self.xi is None:
+        if self.xi is None or _estimating():
             one = np.ones_like(tS)
             return one, one, one, one
         eta = 1.0 / (self.xi * np.maximum(sinb, 1e-3))
@@ -795,6 +800,9 @@ class Model:
                     a, b = math.fsum(steps[:i + 1]), steps[i + 1]
                     ph, php, ci = column(rec[i]), column(src[i]), column(indices[i])
                     if width == 1:
+                        if _estimating():
+                            i += 1
+                            continue
                         left, right = a / sb, b / sb
                         R0, Rn, dl = self.utd_faces(ph, php, sb, ci, left, right)
                         L = left * right / (left + right) * sb ** 2
@@ -849,8 +857,7 @@ class Model:
                            source_directivity=None):
         """Sum paths for receivers at one height, keeping each channel separate."""
         self._check_dtype(dtype)
-        stats = _integration_stats.get()
-        preview = stats is not None and stats.preview
+        preview = _estimating()
         if self.backend == "torch":
             xp = torch = require_torch()
             dev = torch.device("cpu" if preview else self.device)
@@ -934,7 +941,7 @@ class Model:
                          delta=T(dlp[sl]), split=split)
 
         sphere = None
-        if self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
+        if not preview and self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
             sphere = impedance.spherical_reflection(xp, k, self.xi)
 
         def wall_factors(C, frac, length, mask, extra=None):

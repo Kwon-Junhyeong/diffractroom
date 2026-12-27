@@ -40,8 +40,20 @@ def _beta(p, i, j, e):
     return ab / (a * b) + cd / (c * d)
 
 
+@nb.njit(inline="always")
+def _beta_parts(p, i, j, e):
+    sh = _beta_offset(e)
+    a = p[i, j + 4] + sh
+    b = p[i, j + 5] + sh
+    c = p[i, j + 6] + sh
+    d = p[i, j + 7] + sh
+    direct = (p[i, j + 1] * c + p[i, j + 2] * b) / (b * c)
+    reflected = (p[i, j] * d + p[i, j + 3] * a) / (a * d)
+    return direct, reflected
+
+
 @nb.njit(parallel=True, cache=True, error_model="numpy")
-def _accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed, parts):
+def _accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed, parts, both):
     for task in nb.prange(len(p) * parts):
         i, part = divmod(np.int64(task), parts)
         rs, mid, rr, zs, zr, gain = p[i, :6]
@@ -82,7 +94,12 @@ def _accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed, parts):
                 length = m + leg + r
                 ea = (rs * diff_a) ** 2 / ((m * leg + a * b + rs * mid) * rs * mid)
                 eb = ((rr + mid) * diff_b) ** 2 / ((leg * r + b * c + mid * rr) * mid * rr)
-                amp = gain * _beta(p, i, 6, ea) * _beta(p, i, 14, eb) / (m * leg * r) * weight
+                if both is None:
+                    amp = gain * _beta(p, i, 6, ea) * _beta(p, i, 14, eb) / (m * leg * r) * weight
+                else:
+                    va, ra = _beta_parts(p, i, 6, ea)
+                    vb, rb = _beta_parts(p, i, 14, eb)
+                    amp = gain * (va * (vb + rb) + ra * (vb + both[i] * rb)) / (m * leg * r) * weight
                 lengths[k] = length
                 amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
             # Bin updates can overlap. Keep them outside the vector loop.
@@ -107,6 +124,7 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     if 0 < len(p) < 2 * workers:
         parts = max(1, min(workers // math.gcd(workers, len(p)), len(u) // 16, (8 << 20) // out.nbytes))
     bins = out if parts == 1 else np.zeros((len(p) * parts, out.shape[1]), dtype=out.dtype)
-    _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), buffers, speed, parts)
+    _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), buffers, speed, parts,
+                p[:, 22].numpy() if p.shape[1] == 23 else None)
     if parts > 1:
         bins.reshape(len(p), parts, -1).sum(axis=1, out=out)

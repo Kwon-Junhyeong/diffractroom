@@ -1993,8 +1993,9 @@ class PreparedPaths:
         Notes
         -----
         Uses the stored paths and computes the grid sizes on the CPU without
-        evaluating the integrals. Splitting the sweep can repeat work when
-        binned responses do not fit in the cache.
+        evaluating the integrals. With frequency blocks, cache reuse and
+        repeated integrals can change the counts. Pass profile=True to
+        transfer to measure the actual work.
         """
         f, _ = self._room._transfer_params(freqs, self._lmax, None)
         channel_batch = _batch_size(channel_batch)

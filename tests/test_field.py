@@ -137,6 +137,20 @@ def test_prepared_sweeps(backend, monkeypatch):
     assert not prepared.transfer([0., -1.]).any()
 
 
+def test_estimate_at_the_shortest_path():
+    pytest.importorskip("torch")
+    room = Room(door_grid(), device="cpu", use_numba=False, xi=18., match_reflection_order=True,
+                max_reflections=1, btm_margin=0.)
+    s, m = (4.5, 4.5, 1.4), (3., 7.6, .2)
+    length = room.first_arrival(s, m)["length"]
+    paths = room.prepare(s, m, lmax=length)
+    for f in ([500.], [2000.]):
+        work = paths.estimate(f)["integration"]
+        _, stats = paths.transfer(f, profile=True)
+        assert work["btm2"]["rows"] == 1
+        assert stats["integration"] == work
+
+
 def test_estimate_includes_refined_pairs_and_triples(monkeypatch):
     pytest.importorskip("torch")
     from diffractroom import diffraction
@@ -146,7 +160,7 @@ def test_estimate_includes_refined_pairs_and_triples(monkeypatch):
     occ[43:48, :37] = 1
     s = [.425, .68, 1.25]
     m = [[1.175, .84 + dy, 1.25] for dy in (-1e-6, 0., 1e-6)]
-    room = Room(occ, cell=.02, btm_span=.5, btm_ppw=6, device="cpu", use_numba=False,
+    room = Room(occ, cell=.02, xi=18., btm_span=.5, btm_ppw=6, device="cpu", use_numba=False,
                 reflected_triples=True, match_reflection_order=True, max_reflections=2)
     paths = room.prepare(s, m, lmax=1.31)
     f = [500., 1000., 1500.]
@@ -154,6 +168,7 @@ def test_estimate_includes_refined_pairs_and_triples(monkeypatch):
         def unexpected(*args, **kwargs):
             pytest.fail("estimate must not allocate integration grids")
 
+        patch.setattr("diffractroom.impedance._table", unexpected)
         for name in ("_edge_grid", "_btm2_block", "_btm3_block"):
             patch.setattr(diffraction, name, unexpected)
         estimate = paths.estimate(f, channel_batch=3)
