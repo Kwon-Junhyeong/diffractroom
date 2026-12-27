@@ -1,4 +1,4 @@
-"""Optional kernels for the second-order edge integral."""
+"""Optional kernels for edge integrals."""
 import math
 
 import numpy as np
@@ -269,6 +269,43 @@ def test_door(integral):
         for key in parts:
             error = np.max(abs(split[key] - parts[key]))
             assert error <= max(tol, 1e-5) * np.max(abs(parts[key]))
+
+
+@pytest.mark.parametrize("limit", [None, 2.2])
+def test_triple_integral(integral, limit):
+    device, name, dt, tol = integral
+    items = np.array([[.61, .13, .20, .49, 1., 1.12, 1.2, 2., .4, 3.31, .3, 2.1, .7, .9, .6, .8, .9, .4, .7],
+                      [.56, .08, .11, .85, 1.3, .87, .7, 1.9, .3, 2.4, 0., math.pi - 2.e-5, .5] + [1.] * 6])
+    f = np.array([220., 700., 1200.])
+    opts = dict(lcut=limit, sound_speed=350., channel_ends=np.arange(1, 3))
+    kernel = diffraction._btm_kernel(name, device, triple=True)
+    ref = diffraction.btm3_weighted(items, f, .65, "cpu", dtype=torch.float64, **opts)
+    actual = diffraction.btm3_weighted(items, f, .65, device, dtype=dt, kernel=kernel, **opts)
+    for row, target in zip(actual.cpu().numpy(), ref.numpy()):
+        assert np.max(abs(row - target)) < tol * np.max(abs(target))
+
+
+def test_reflected_triple_blocks(integral):
+    device, name, dt, tol = integral
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    src = [.425, .68, 1.25]
+    mics = [[1.175, .84 + dy, 1.25] for dy in (-1e-6, 1e-6)]
+    opts = dict(cell=.02, device=device, use_numba=False, reflected_triples=True, btm_span=.5, btm_ppw=6)
+    f = np.arange(300., 1201., 300.)
+    paths = Room(occ, btm_kernel=name, **opts).prepare(src, mics, lmax=1.31)
+    expected = paths.estimate(f, channel_batch=2)["integration"]
+    for precision in (torch.float64, torch.float32):
+        ref = Room(occ, **opts).transfer(src, mics, f, components=True, lmax=1.31, dtype=precision, channel_batch=2)
+        data, stats = paths.transfer(f, components=True, profile=True, block_size=2, dtype=precision, channel_batch=2)
+        used = name if precision == dt else "torch"
+        assert stats["btm3_blocks"][used] > 0
+        assert stats["fallback"] == (None if precision == dt else "precision")
+        assert stats["integration"] == expected
+        assert stats["cache_hits"] > 0
+        error = np.max(abs(data["d3"] - ref["d3"]))
+        assert error <= max(tol, 1.e-5) * np.max(abs(ref["d3"]))
 
 
 def test_triple_bins():

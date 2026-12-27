@@ -1,4 +1,4 @@
-"""Second-order edge integration on the CPU, with one output row per path."""
+"""Second- and third-order edge integration on the CPU, with one output row per path."""
 import math
 
 import numba as nb
@@ -29,26 +29,26 @@ def _beta_offset(e):
 
 
 @nb.njit(inline="always")
-def _beta(p, i, j, e):
+def _beta(p, e):
     sh = _beta_offset(e)
-    a = p[i, j + 4] + sh
-    b = p[i, j + 5] + sh
-    c = p[i, j + 6] + sh
-    d = p[i, j + 7] + sh
-    ab = p[i, j] * b + p[i, j + 1] * a
-    cd = p[i, j + 2] * d + p[i, j + 3] * c
+    a = p[4] + sh
+    b = p[5] + sh
+    c = p[6] + sh
+    d = p[7] + sh
+    ab = p[0] * b + p[1] * a
+    cd = p[2] * d + p[3] * c
     return ab / (a * b) + cd / (c * d)
 
 
 @nb.njit(inline="always")
-def _beta_parts(p, i, j, e):
+def _beta_parts(p, e):
     sh = _beta_offset(e)
-    a = p[i, j + 4] + sh
-    b = p[i, j + 5] + sh
-    c = p[i, j + 6] + sh
-    d = p[i, j + 7] + sh
-    direct = (p[i, j + 1] * c + p[i, j + 2] * b) / (b * c)
-    reflected = (p[i, j] * d + p[i, j + 3] * a) / (a * d)
+    a = p[4] + sh
+    b = p[5] + sh
+    c = p[6] + sh
+    d = p[7] + sh
+    direct = (p[1] * c + p[2] * b) / (b * c)
+    reflected = (p[0] * d + p[3] * a) / (a * d)
     return direct, reflected
 
 
@@ -57,6 +57,7 @@ def _accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed, parts, both):
     for task in nb.prange(len(p) * parts):
         i, part = divmod(np.int64(task), parts)
         rs, mid, rr, zs, zr, gain = p[i, :6]
+        pa, pb = p[i, 6:14], p[i, 14:22]
         h = rs + mid + rr
         z = zr - zs
         if grid is None:
@@ -95,10 +96,10 @@ def _accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed, parts, both):
                 ea = (rs * diff_a) ** 2 / ((m * leg + a * b + rs * mid) * rs * mid)
                 eb = ((rr + mid) * diff_b) ** 2 / ((leg * r + b * c + mid * rr) * mid * rr)
                 if both is None:
-                    amp = gain * _beta(p, i, 6, ea) * _beta(p, i, 14, eb) / (m * leg * r) * weight
+                    amp = gain * _beta(pa, ea) * _beta(pb, eb) / (m * leg * r) * weight
                 else:
-                    va, ra = _beta_parts(p, i, 6, ea)
-                    vb, rb = _beta_parts(p, i, 14, eb)
+                    va, ra = _beta_parts(pa, ea)
+                    vb, rb = _beta_parts(pb, eb)
                     amp = gain * (va * (vb + rb) + ra * (vb + both[i] * rb)) / (m * leg * r) * weight
                 lengths[k] = length
                 amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
@@ -128,3 +129,65 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
                 p[:, 22].numpy() if p.shape[1] == 23 else None)
     if parts > 1:
         bins.reshape(len(p), parts, -1).sum(axis=1, out=out)
+
+
+@nb.njit(cache=True, error_model="numpy")
+def _triple_part(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop, out):
+    m, d, b, gA = first
+    e, g, l, gC = third
+    count = e.shape[1]
+    positions = np.empty(count, np.float64)
+    amplitudes = np.empty(count, np.float64)
+    for row in range(start, stop):
+        i, j = divmod(row, m.shape[1])
+        scale = gain * gA[i, j]
+        leg, dz = d[i, j], b[i, j]
+        md = m[i, j] + leg
+        if scale == 0.0 or md + d1 > cut:
+            continue
+        for k in range(count):
+            eb = (d0 * g[i, k] - d1 * dz) ** 2 / ((leg * e[i, k] + dz * g[i, k] + d0 * d1) * d0 * d1)
+            amp = scale * _beta(p, eb) * gC[i, k]
+            length = md + e[i, k] + l[i, k]
+            positions[k] = (length / speed - t0) / dtb
+            amplitudes[k] = amp if length <= cut else 0.0
+        for k in range(count):
+            amp = amplitudes[k]
+            if amp == 0.0:
+                continue
+            pos = positions[k]
+            lo = math.floor(pos)
+            frac = pos - lo
+            ix = min(max(lo, 0), len(out) - 2)
+            out[ix] += amp * (1 - frac)
+            out[ix + 1] += amp * frac
+
+
+@nb.njit(parallel=True, cache=True, error_model="numpy")
+def _triple_parallel(first, third, p, d0, d1, gain, speed, dtb, cut, t0, bins):
+    rows, parts = first[0].size, len(bins)
+    for task in nb.prange(parts):
+        part = np.int64(task)
+        _triple_part(first, third, p, d0, d1, gain, speed, dtb, cut, t0,
+                     part * rows // parts, (part + 1) * rows // parts, bins[part])
+
+
+def accumulate_triple(m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, gain, speed, dtb, cut, t0, out):
+    """Add a third-order slab with edge grids [R, M1] and [R, M3] to one response [nloc]."""
+    if len(out) < 2:
+        return
+    first = tuple(x.numpy() for x in (m, d, b, gA))
+    third = tuple(x.numpy() for x in (e, g, l, gC))
+    # Scalar coefficients keep the inner loop vectorizable.
+    p = (*nB.numpy(), *cB.numpy())
+    ir = out.numpy()
+    rows, count = first[0].size, third[0].shape[1]
+    # Budget 8 MiB for private bins and two scratch rows per task.
+    parts = min(nb.get_num_threads(), rows, rows * count // 8192, (8 << 20) // (ir.nbytes + 16 * count))
+    if parts <= 1:
+        _triple_part(first, third, p, d0, d1, gain, speed, dtb, cut, t0, 0, rows, ir)
+    else:
+        bins = np.zeros((parts, len(ir)), dtype=ir.dtype)
+        bins[0] = ir
+        _triple_parallel(first, third, p, d0, d1, gain, speed, dtb, cut, t0, bins)
+        bins.sum(axis=0, out=ir)

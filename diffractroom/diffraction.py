@@ -21,6 +21,7 @@ class _IntegrationStats:
     def __init__(self, preview=False):
         self.preview = preview
         self.blocks = dict(torch=0, numba=0, triton=0)
+        self.triple_blocks = self.blocks.copy()
         self.grids = {name: dict(rows=0, points=0, max_block_points=0) for name in ("btm2", "btm3")}
 
     def add(self, name, rows, points, peak=None):
@@ -493,8 +494,8 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             yield slice(s0, s0 + n), G * torch.exp(-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]) / sinc2
 
 
-def _btm_kernel(name, device):
-    """Return the optional accumulator for the second-order integral."""
+def _btm_kernel(name, device, *, triple=False):
+    """Return the optional accumulator for a two- or three-edge integral."""
     if name == "torch":
         return None
     torch = require_torch()
@@ -502,19 +503,19 @@ def _btm_kernel(name, device):
         if torch.device(device).type != "cpu":
             raise ValueError("btm_kernel='numba' requires device='cpu'")
         try:
-            from ._numba_btm import accumulate
+            from . import _numba_btm as backend
         except ImportError as exc:
             raise ImportError("btm_kernel='numba' requires numba") from exc
     elif name == "triton":
         if torch.device(device).type != "cuda" or torch.version.cuda is None:
             raise ValueError("btm_kernel='triton' requires CUDA")
         try:
-            from ._triton_btm import accumulate
+            from . import _triton_btm as backend
         except ImportError as exc:
             raise ImportError("btm_kernel='triton' requires Triton with CUDA support") from exc
     else:
         raise ValueError("btm_kernel must be 'torch', 'numba' or 'triton'")
-    return accumulate
+    return backend.accumulate_triple if triple else backend.accumulate
 
 
 def _grid_rows(it, steps, on, K):
@@ -616,7 +617,7 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
 
 
 def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5, record=None, cache=None,
-                  channel_ends=None, *, sound_speed=C_SOUND):
+                  channel_ends=None, *, sound_speed=C_SOUND, kernel=None):
     """Sum third-order BTM transfer functions with optional frequency weights [n, F] into a complex tensor [F].
 
     Each item contains (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight, fA0, fAn, fB0, fBn, fC0, fCn).
@@ -629,7 +630,8 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     shape = len(f) if channel_ends is None else (len(channel_ends), len(f))
     total = torch.zeros(shape, dtype=ct, device=device)
-    for sl, G in _btm3_items(items, f, span, device, dt, lcut, ppw, cache=cache, sound_speed=sound_speed):
+    for sl, G in _btm3_items(items, f, span, device, dt, lcut, ppw, cache=cache, sound_speed=sound_speed,
+                             kernel=kernel):
         values = G if factor is None else factor(sl) * G
         if record is not None:
             record(sl, values)
@@ -638,7 +640,7 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
     return total
 
 
-def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sound_speed=C_SOUND):
+def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sound_speed=C_SOUND, kernel=None):
     """(slice, G [n, F]) per group of items: their third-order BTM transfer functions (see btm3_weighted)."""
     torch = require_torch()
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
@@ -660,7 +662,9 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
     nloc = int(np.max(t1 - t0) / dtb) + 3
     ft = torch.tensor(np.asarray(f, float), dtype=dt, device=device)
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
-    E = _phases(ft, tl)                                                              # [F, nloc] or None
+    if dt != (torch.float32 if u.is_cuda else torch.float64):
+        kernel = None
+    E = _phases(ft, tl, real_trig=kernel is not None and not u.is_cuda)
     sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
     cut = math.inf if lcut is None else float(lcut)
     t0t = torch.tensor(t0, dtype=dt, device=device)
@@ -668,10 +672,10 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
         sl = slice(start, min(start + group, len(it)))
         ir = None
         if cache is not None:
-            key = (it[sl].tobytes(), 3, dz, dtb, span, cut, nloc, dt, device, sound_speed)
+            key = (it[sl].tobytes(), 3, dz, dtb, span, cut, nloc, dt, device, sound_speed, kernel)
             ir = cache.get(key)
         if ir is None:
-            ir = _btm3_block(it[sl], u, tap, dz, dtb, span, cut, nloc, t0[sl], sound_speed)
+            ir = _btm3_block(it[sl], u, tap, dz, dtb, span, cut, nloc, t0[sl], sound_speed, kernel)
             if cache is not None:
                 cache.put(key, ir)
         G = _transform(ir.to(ct), ft, tl, E) * torch.exp(-2j * math.pi * ft[None, :] * t0t[sl, None])
@@ -698,11 +702,12 @@ def _triple_grids(it, N, dz):
     return (nA, cA, nB, cB, nC, cC), grids
 
 
-def _btm3_block(it, u, tap, dz, dtb, span, cut, nloc, t0, sound_speed):
+def _btm3_block(it, u, tap, dz, dtb, span, cut, nloc, t0, sound_speed, kernel=None):
     torch = require_torch()
     dt, device = u.dtype, u.device
     N = len(u)
     C3 = -(NU_W ** 3 / (64 * math.pi ** 3)) * dz
+    stats = _integration_stats.get()
     terms, grids = _triple_grids(it, N, dz)
     beta = [torch.tensor(x, dtype=dt, device=device) for x in terms]
     IR = torch.zeros((len(it), nloc), dtype=dt, device=device)
@@ -724,6 +729,14 @@ def _btm3_block(it, u, tap, dz, dtb, span, cut, nloc, t0, sound_speed):
                   * w1 * _taper(V1, span) * tap[s:s + slab, None])
             gC = (_beta(nC, cC, ((rR + d1) * D3) ** 2 / ((e * l + g * c + d1 * rR) * d1 * rR)) / (e * l)
                   * w3 * _taper(V3, span))
+            if kernel is not None and (not u.is_cuda or max(m.numel() * e.shape[1], nloc) < 2 ** 31):
+                if stats is not None:
+                    stats.triple_blocks["triton" if u.is_cuda else "numba"] += 1
+                kernel(m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, float(C3 * it[i, 12]), sound_speed,
+                       dtb, cut, float(t0[i]), IR[i])
+                continue
+            if stats is not None:
+                stats.triple_blocks["torch"] += 1
             d, b, e, g = d[:, :, None], b[:, :, None], e[:, None, :], g[:, None, :]
             eB = (d0 * g - d1 * b) ** 2 / ((d * e + b * g + d0 * d1) * d0 * d1)          # [R, M1, M3]
             amp = (C3 * it[i, 12]) * gA[:, :, None] * _beta(nB, cB, eB) * gC[:, None, :]

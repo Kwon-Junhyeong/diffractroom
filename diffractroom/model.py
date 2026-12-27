@@ -136,8 +136,8 @@ class Model:
     use_numba : bool, optional
         Compiled path search; default when numba is installed.
     btm_kernel : {"torch", "numba", "triton"}, optional
-        Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
-        on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
+        Second- and third-order edge integrals. The default is "torch". "numba" runs on the CPU in float64
+        and "triton" on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
     sound_speed : float, optional
         Speed of sound in m/s, default 343.
     shortest_fifth : bool, optional
@@ -202,6 +202,7 @@ class Model:
             raise ValueError("btm_kernel requires double_diffraction='btm' or 'hybrid'")
         self.btm_kernel = btm_kernel
         self._accumulate = _btm_kernel(btm_kernel, self.device)
+        self._accumulate_triple = _btm_kernel(btm_kernel, self.device, triple=True)
         if backend == "torch" and device is not None and torch.device(device).type == "cuda":
             if not torch.cuda.is_available():
                 raise ValueError("CUDA is unavailable. Use the CPU or install PyTorch with CUDA support.")
@@ -1264,7 +1265,7 @@ class Model:
                 def fac(sl, ph_=ph_, php_=php_, Lu=Lu, sb=sb, R0=R0, Rn=Rn, dl=dl, corr=corr):
                     return T(corr[sl])[:, None] * utd_t(ph_, php_, Lu, sb, sl, R0, Rn, dl)
             parts[kind] = parts[kind] + btm3_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
-                                                      ppw=self.btm_ppw, cache=cache,
+                                                      ppw=self.btm_ppw, kernel=self._accumulate_triple, cache=cache,
                                                       sound_speed=self.sound_speed, **reduction(sel, ends, m)).to(ct)
         if self.shortest_fifth:
             for i, paths in enumerate(channels):

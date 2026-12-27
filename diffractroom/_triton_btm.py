@@ -1,4 +1,4 @@
-"""Second-order edge integration on CUDA, with one thread per quadrature point."""
+"""Edge integration on CUDA, with one thread per quadrature point."""
 import torch
 import triton
 import triton.language as tl
@@ -6,15 +6,15 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _beta(coeff, e, SPLIT: tl.constexpr):
+def _beta(nums, dens, e, SPLIT: tl.constexpr):
     eta = libdevice.log1p(e + libdevice.sqrt_rn(e * (e + 2.0)))
     s = libdevice.sinh(eta * (1.0 / 3.0))
     sh = 2.0 * (s * s)
     total = tl.full(e.shape, 0., tl.float32)
     reflected = tl.full(e.shape, 0., tl.float32)
     for j in tl.static_range(4):
-        num = tl.load(coeff + j)
-        den = tl.load(coeff + (4 + j))
+        num = tl.load(nums + j)
+        den = tl.load(dens + j)
         value = libdevice.div_rn(num, sh + den)
         if SPLIT and (j == 0 or j == 3):
             reflected += value
@@ -64,8 +64,8 @@ def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb,
     xb = (rr + mid) * diff_b
     ea = libdevice.div_rn(xa * xa, (m * leg + a * b + rs * mid) * rs * mid)
     eb = libdevice.div_rn(xb * xb, (leg * r + b * c + mid * rr) * mid * rr)
-    ga, ra = _beta(ptr + 6, ea, SPLIT)
-    gb, rb = _beta(ptr + 14, eb, SPLIT)
+    ga, ra = _beta(ptr + 6, ptr + 10, ea, SPLIT)
+    gb, rb = _beta(ptr + 14, ptr + 18, eb, SPLIT)
     if SPLIT:
         both = tl.load(ptr + 22)
         product = gain * (ga * (gb + rb) + ra * (gb + both * rb))
@@ -92,3 +92,40 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
         launch = (n, triton.cdiv(len(u) * width, 256))
         _bin[launch](p, u, tap, v, da, db, w, index, t0, ir, len(u), width, bins, dz, dtb, float(cut),
                      grid is not None, speed, p.shape[1] == 23, 256, enable_fp_fusion=False)
+
+
+@triton.jit
+def _bin_triple(m, d, b, ga, e, g, l, gc, num, den, d0, d1, gain, speed, dtb, cut, t0, out,
+                points, left, right, bins, BLOCK: tl.constexpr):
+    q = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = q < points
+    i = q // right
+    j = i // left * right + q % right
+    first = tl.load(m + i, mask, 0.)
+    second = tl.load(d + i, mask, 0.)
+    third = tl.load(e + j, mask, 0.)
+    last = tl.load(l + j, mask, 0.)
+    u = tl.load(b + i, mask, 0.)
+    v = tl.load(g + j, mask, 0.)
+    a = tl.load(ga + i, mask, 0.)
+    c = tl.load(gc + j, mask, 0.)
+    length = first + second + third + last
+    keep = mask & (length <= cut) & (a != 0.) & (c != 0.)
+    x = d0 * v - d1 * u
+    eb = libdevice.div_rn(x * x, (second * third + u * v + d0 * d1) * d0 * d1)
+    gb, _ = _beta(num, den, eb, False)
+    amp = gain * a * gb * c
+    pos = libdevice.div_rn(libdevice.div_rn(length, speed) - t0, dtb)
+    lo = tl.floor(pos)
+    frac = pos - lo
+    idx = tl.maximum(0, tl.minimum(lo.to(tl.int32), bins - 2))
+    tl.atomic_add(out + idx, amp * (1. - frac), mask=keep, sem="relaxed")
+    tl.atomic_add(out + idx + 1, amp * frac, mask=keep, sem="relaxed")
+
+
+def accumulate_triple(m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, gain, speed, dtb, cut, t0, out):
+    points = m.numel() * e.shape[1]
+    with torch.cuda.device(out.device):
+        _bin_triple[(triton.cdiv(points, 256),)](
+            m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, gain, speed, dtb, cut, t0, out,
+            points, m.shape[1], e.shape[1], len(out), 256, enable_fp_fusion=False)

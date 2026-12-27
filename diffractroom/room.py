@@ -328,8 +328,8 @@ class Room:
     use_numba : bool, optional
         Compiled path search and response grid interpolation. Enabled by default when Numba is installed.
     btm_kernel : {"torch", "numba", "triton"}, optional
-        Second-order edge integral. The default is "torch". "numba" runs on the CPU in float64 and "triton"
-        on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
+        Second- and third-order edge integrals. The default is "torch". "numba" runs on the CPU in float64
+        and "triton" on CUDA in float32. PyTorch handles float32 on the CPU and float64 on CUDA.
     sound_speed : float, optional
         Uniform speed of sound in m/s, default 343. The impedance xi remains normalized by rho c.
     **params
@@ -2046,7 +2046,7 @@ class PreparedPaths:
         ndarray or dict, optionally paired with a dict
             Complex pressure of shape (M, F) or one such array per path kind.
             Statistics include preparation and evaluation times in seconds, output bytes,
-            device, precision, second-order integral counts, cache hits and peak cache bytes.
+            device, precision, second-order and third-order block counts, cache hits and peak cache bytes.
 
         Raises
         ------
@@ -2085,14 +2085,15 @@ class PreparedPaths:
             cpu = torch.device(model.device).type == "cpu"
             precision = str(dtype or (torch.float64 if cpu else torch.float32)).split(".")[-1]
         fallback = None
-        if stats.blocks["torch"] and model.btm_kernel != "torch":
+        if (stats.blocks["torch"] or stats.triple_blocks["torch"]) and model.btm_kernel != "torch":
             native = "float64" if model.btm_kernel == "numba" else "float32"
             fallback = "precision" if precision != native else "grid size"
         size = sum(v.nbytes for v in result.values()) if components else result.nbytes
         return result, dict(prepare_seconds=self._seconds, transfer_seconds=elapsed, output_bytes=size,
                             backend=model.backend, device=str(model.device), precision=precision,
                             search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
-                            btm_blocks=stats.blocks, integration=stats.grids, fallback=fallback,
+                            btm_blocks=stats.blocks, btm3_blocks=stats.triple_blocks,
+                            integration=stats.grids, fallback=fallback,
                             cache_hits=cache.hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
 
