@@ -580,7 +580,7 @@ class ResponseGrid:
                 and np.array_equal(self._positions, other._positions)
                 and np.array_equal(self._offset_error, other._offset_error))
 
-    def _sample(self, positions, method, alignment=None, room=None, return_indices=False, *, group=None):
+    def _sample(self, positions, method, alignment=None, room=None, return_indices=False, *, group=None, plan=None):
         _check_method(method, measured=True)
         if self._scattered is not None and method != "linear":
             raise ValueError("scattered positions support only linear interpolation")
@@ -626,7 +626,9 @@ class ResponseGrid:
             centres = times + offset
             if not (np.isfinite(centres[np.isfinite(times)]).all() and np.isfinite(radius) and radius > 0):
                 raise ValueError("arrival times and window size must be finite")
-        if group is None:
+        if plan is not None:
+            out = None
+        elif group is None:
             out = np.empty((len(points), self._h.shape[1]))
         else:
             # A group shares one query and one layout, with distinct recordings per channel.
@@ -674,12 +676,17 @@ class ResponseGrid:
                     single = np.flatnonzero(np.count_nonzero(weights, axis=1) == 1)
                     if len(single):
                         indices[sl][single] = rows[single, weights[single].argmax(axis=1)]
+            if plan is not None:
+                plan.append((sl, rows, weights))
+                continue
             if group is None:
                 targets = ((self, out[sl]),)
             for grid, dest in targets:
                 grid._mix(grid._h, rows, weights, dest)
             if alignment is not None and rows.shape[1] > 1:
                 self._align(targets, rows, weights, travel, times[sl], centres[sl], radius)
+        if plan is not None:
+            return None, indices
         if not _finite_rows(out).all():
             raise FloatingPointError("interpolation produced nonfinite samples")
         if return_indices:

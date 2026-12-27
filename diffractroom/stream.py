@@ -13,12 +13,12 @@ from scipy.signal import convolve
 
 from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _recording_alignment, _check_method,
                            _copy_overlap, _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
-                           _shared_indices, _arrival_window, _delay_kernel, _TAPS)
+                           _shared_indices, _arrival_window, _delay_kernel, _mix_rows, _TAPS)
 from .floorplan import _whole
 from .room import MicArray, _batch_size, _check_directivity, _measurement, _mic_input, _positive
 
-_Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token recording_indices",
-                       defaults=(None, False, None, None, None))
+_Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token recording_indices weights",
+                       defaults=(None, False, None, None, None, None))
 _Active = namedtuple("_Active", "response requested applied")
 
 
@@ -236,6 +236,48 @@ def _move_recordings(out, signal, old, new, alignment):
         _move_arrival(out[i], signal, new.h[i], right, radius, (1 - w) * delta, w)
 
 
+def _preconvolve(signal, grid, max_bytes):
+    if not _whole(max_bytes) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    rows, length = grid._h.shape
+    size = len(signal) + length - 1
+    required = rows * size * np.dtype(float).itemsize
+    if required > max_bytes:
+        raise ValueError(f"precomputed audio needs {required} bytes, exceeding max_bytes={max_bytes}")
+    tracks = np.empty((rows, size))
+    for i, h in enumerate(grid._h):
+        tracks[i] = convolve(signal, np.asarray(h, float))
+        if not np.isfinite(tracks[i]).all():
+            raise FloatingPointError("nonfinite precomputed audio. Reduce the signal level or response gain")
+    return tracks
+
+
+def _play_tracks(out, tracks, start, current, previous):
+    audio = tracks[:, start:start + out.shape[1]]
+    size = audio.shape[1]
+    if not size:
+        return
+    part = np.empty((len(out), size))
+    for sl, rows, weights in current.response.weights:
+        _mix_rows(audio, rows, weights, part[sl])
+    if previous is not None:
+        w = (np.arange(size) + .5) / out.shape[1]
+        part *= w
+        before = np.empty_like(part)
+        for sl, rows, weights in previous.response.weights:
+            _mix_rows(audio, rows, weights, before[sl])
+        part += before * (1 - w)
+    out[:, :size] += part
+
+
+def _signal(signal):
+    sig = _measurement(signal, "signal")
+    if sig.dtype.kind not in "fiu":
+        raise ValueError("the signal must contain real samples")
+    sig = np.asarray(sig, float)
+    if sig.ndim != 1 or not len(sig) or not np.isfinite(sig).all():
+        raise ValueError("the signal must be a nonempty 1D array of finite samples")
+    return sig
 
 
 class _BlockMix:
@@ -587,7 +629,8 @@ class Auralizer:
         self._add(name, position, signal, loop, pattern=_PatternKey(source_directivity))
 
     def add_measured_source(self, name, position, signal, grid, *, loop=True, method="linear", align=False,
-                            sound_speed=None, time_offset=0., half_width=.002, variable_delay=False):
+                            sound_speed=None, time_offset=0., half_width=.002, variable_delay=False,
+                            precompute=False, max_bytes=256 << 20):
         """Play a signal through recordings made with a fixed source.
 
         Parameters
@@ -616,6 +659,12 @@ class Auralizer:
             Requires align=True and 16 samples beyond both ends of the
             arrival window. Choose half_width to isolate the moving arrival.
             Reflections inside this window move with it. Later samples crossfade as usual.
+        precompute : bool, optional
+            Convolve the signal with each recording before playback. Requires one
+            shared grid, loop=False and align=False.
+        max_bytes : int, optional
+            Limit the stored precomputed audio per source to this many bytes.
+            Excludes temporary buffers. The default is 256 MiB.
 
         Notes
         -----
@@ -642,6 +691,10 @@ class Auralizer:
             raise ValueError("variable_delay must be a boolean")
         if variable_delay and not align:
             raise ValueError("variable_delay requires align=True")
+        if not isinstance(precompute, (bool, np.bool_)):
+            raise ValueError("precompute must be a boolean")
+        if precompute and (loop or align or separate):
+            raise ValueError("precompute requires one shared grid, loop=False and align=False")
         pos = _position(position)
         if self.room is not None:
             self.room._check(pos, "source")
@@ -653,7 +706,10 @@ class Auralizer:
             g._sample(np.empty((0, 3)), method, alignment, self.room)
         for g in grids:
             g._prepare_playback(align)
-        if separate:
+        if precompute:
+            tracks = _preconvolve(_signal(signal), grid, max_bytes)
+            sample = partial(grid._sample, method=method, room=self.room, return_indices=True)
+        elif separate:
             sample = _ChannelSamplers(grids, method, self.room, arrival)
         elif align:
             sample = partial(grid.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
@@ -662,17 +718,14 @@ class Auralizer:
         else:
             sample = partial(grid.sample, method=method, room=self.room, return_indices=True)
         self._add(name, pos, signal, loop, sample)
+        if precompute:
+            self._src[name]["tracks"] = tracks
         if variable_delay:
             _delay_filters()
             self._src[name]["variable_delay"] = arrival
 
     def _add(self, name, position, signal, loop, sample=None, pattern=None):
-        sig = _measurement(signal, "signal")
-        if sig.dtype.kind not in "fiu":
-            raise ValueError("the signal must contain real samples")
-        sig = np.asarray(sig, float)
-        if sig.ndim != 1 or not len(sig) or not np.isfinite(sig).all():
-            raise ValueError("the signal must be a nonempty 1D array of finite samples")
+        sig = _signal(signal)
         pos = _position(position)
         grid = None
         window = None
@@ -1404,9 +1457,12 @@ class Auralizer:
             fft_length give the partition count and transform length per part.
             output_bytes counts the samples returned by step. response_bytes
             counts one source's response at the current array. full_cache_bytes
-            assumes every cache entry holds a response of that size.
+            assumes every cache entry holds a response of that size. For
+            precomputed audio, plan_bytes counts the index and weight arrays
+            currently held in place of responses, including cached positions.
             spectrum_bytes counts the spectra retained after a block if every
-            registered source has an active response.
+            registered source has an active response. precomputed_bytes counts
+            the audio stored by precompute=True across all sources.
 
         Notes
         -----
@@ -1424,9 +1480,18 @@ class Auralizer:
         row_bytes = channels * np.dtype(float).itemsize
         response = self.n_rir * row_bytes
         bins = mix.parts * (mix.nfft // 2 + 1) if mix.retain else 0
+        tracks = [s["tracks"] for s in self._src.values() if "tracks" in s]
+        with self._cache_lock:
+            plans = {id(r): r.weights for r in self._recordings.values() if r.weights}
+        for src in self._src.values():
+            for state in (src["active"], src["previous"]):
+                if state and state.response.weights:
+                    plans[id(state.response)] = state.response.weights
         return dict(block_seconds=n / self.fs, partitions=mix.parts, fft_length=mix.nfft,
                     output_bytes=n * row_bytes, response_bytes=response, full_cache_bytes=self.cache_size * response,
-                    spectrum_bytes=bins * channels * len(self._src) * np.dtype(complex).itemsize)
+                    precomputed_bytes=sum(x.nbytes for x in tracks),
+                    plan_bytes=sum(i.nbytes + w.nbytes for plan in plans.values() for _, i, w in plan),
+                    spectrum_bytes=bins * channels * (len(self._src) - len(tracks)) * np.dtype(complex).itemsize)
 
     def step(self, n):
         """The next samples at the microphones.
@@ -1480,6 +1545,12 @@ class Auralizer:
                         self._check_pose(s["pos"])
             old = s["active"]
             previous = old if current is not old else None
+            if "tracks" in s:
+                if correction is None:
+                    correction = np.zeros_like(out)
+                _play_tracks(correction, s["tracks"], s["i"], current, previous)
+                updates.append((s, s["i"] + n, s["hist"], previous, current, None, None, None))
+                continue
             samples, cursor = self._take(s, n)
             buf = np.concatenate([s["hist"], samples])
             spectrum = None
@@ -1788,9 +1859,13 @@ class Auralizer:
                 if not np.all((centre >= margin) & (centre <= self.n_rir - 1 - margin)):
                     raise ValueError("variable_delay needs 16 samples on each side of the arrival window. "
                                      "Reduce half_width or pad the recordings and adjust time_offset")
-            h, indices = sample(self._sample_positions)
+            plan = [] if "tracks" in s else None
+            if plan is None:
+                h, indices = sample(self._sample_positions)
+            else:
+                h, indices = sample(self._sample_positions, plan=plan)
             response = _Response(h, s["pos"], self._mics, None, interpolated=bool(np.any(indices < 0)),
-                                 token=key, recording_indices=indices)
+                                 token=key, recording_indices=indices, weights=plan)
         return _Active(response, self._sample, self._sample)
 
     def _store_recordings(self, recordings):
