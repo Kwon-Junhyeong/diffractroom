@@ -180,12 +180,18 @@ def _arrivals(room, args):
 
 
 def _run(args):
-    for path in (args.output, args.preview):
-        if path is not None:
-            if path.exists():
-                raise FileExistsError(f"{path} already exists")
-            if not path.parent.is_dir():
-                raise FileNotFoundError(f"output directory {path.parent} does not exist")
+    destinations = set()
+    for path in (*args.output, args.preview):
+        if path is None:
+            continue
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"{path} already exists")
+        if not path.parent.is_dir():
+            raise FileNotFoundError(f"output directory {path.parent} does not exist")
+        resolved = path.resolve()
+        if resolved in destinations:
+            raise ValueError(f"duplicate output path {path}")
+        destinations.add(resolved)
     room = _room(args)
     if args.grid_info or args.max_cell is not None:
         print(f"Grid spacing {room.cell:g} m  {len(room.geometry.corners)} diffraction edges")
@@ -221,27 +227,40 @@ def _run(args):
             fs, signal = _read_mono(path, fs)
             signals.append(signal)
         y = room.render(args.source, args.mic, signals, fs, **options)
+        _write_wav(args.output[0], fs, y)
     else:
         fs = args.fs if args.fs is not None else 16000
-        y = room.rirs(args.source, args.mic, fs=fs, **options)[0]
+        responses = room.iter_rirs(args.source, args.mic, fs=fs, **options)
+        for path in args.output:
+            _write_wav(path, fs, next(responses))
+
+
+def _write_wav(path, fs, y):
     with np.errstate(over="raise"):
         audio = y.T.astype(np.float32)
     if not np.isfinite(audio).all():
         raise FloatingPointError("output contains nonfinite samples")
-    with args.output.open("xb") as stream:
+    with path.open("xb") as stream:
         wavfile.write(stream, fs, audio)
     channels = "mono" if audio.shape[1] == 1 else f"{audio.shape[1]} channels"
-    print(f"{args.output}  {channels}  {fs} Hz  {len(audio)} samples per channel")
+    print(f"{path}  {channels}  {fs} Hz  {len(audio)} samples per channel")
+    silent = np.flatnonzero(~audio.any(axis=0)) + 1
+    if silent.size:
+        if silent.size == audio.shape[1]:
+            message = "All channels are silent."
+        elif silent.size == 1:
+            message = f"Channel {silent[0]} is silent."
+        else:
+            message = f"Channels {', '.join(map(str, silent))} are silent."
+        print(f"{message} Use --arrivals to check the paths and response duration.")
     peak = max(float(audio.max()), -float(audio.min()))
-    if not peak:
-        print("All channels are silent. Use --arrivals to check the paths and response duration.")
-    elif peak > 1:
+    if peak > 1:
         print(f"Peak amplitude {peak:.4g} exceeds full scale. Lower playback gain to avoid clipping.")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m diffractroom",
-                                     description="Preview a floor plan, inspect first arrivals or render a WAV.")
+                                     description="Preview a floor plan, inspect first arrivals or render WAV files.")
     parser.add_argument("plan", type=Path, help="PNG or PGM floor plan, or a ROS map YAML file")
     plan = parser.add_argument_group("floor plan")
     scale = plan.add_mutually_exclusive_group()
@@ -268,7 +287,7 @@ def main(argv=None):
     plan.add_argument("--sound-speed", type=float, default=C_SOUND, help="speed of sound in m/s (default 343)")
     inputs = parser.add_argument_group("sources and microphones")
     xyz = dict(type=float, nargs=3, metavar=("X", "Y", "Z"))
-    inputs.add_argument("--source", action="append", **xyz, help="source position in metres, repeat in signal order")
+    inputs.add_argument("--source", action="append", **xyz, help="source position in metres, repeat in WAV order")
     inputs.add_argument("--mic", action="append", **xyz, help="microphone position in metres, repeat in channel order")
     inputs.add_argument("--signal", action="append", type=Path, help="one mono WAV per source, all at the same rate")
     model = parser.add_argument_group("acoustic model")
@@ -294,7 +313,9 @@ def main(argv=None):
     outputs.add_argument("--arrivals", action="store_true", help="report first arrivals and draw them on the preview")
     outputs.add_argument("--preview", type=Path, help="save a plan with positions as PNG (requires Matplotlib)")
     outputs.add_argument("--focus", type=float, metavar="M", help="frame positions and paths with a margin in metres")
-    outputs.add_argument("-o", "--output", type=Path, help="save a 32-bit float WAV, one channel per microphone")
+    outputs.add_argument("-o", "--output", type=Path, action="append", default=[],
+                         help="save a 32-bit float WAV with one channel per microphone. Repeat in source order "
+                              "for impulse responses or give one output for the mix with --signal")
     args = parser.parse_args(argv)
     if not (args.output or args.preview or args.arrivals or args.grid_info):
         parser.error("specify --output, --preview, --arrivals or --grid-info")
@@ -332,7 +353,7 @@ def main(argv=None):
         parser.error("--focus requires --preview")
     if (args.output or args.arrivals) and not (args.source and args.mic):
         parser.error("specify --source and at least one --mic for audio or first arrivals")
-    if args.output and args.output.suffix.lower() != ".wav":
+    if any(path.suffix.lower() != ".wav" for path in args.output):
         parser.error("--output must be a .wav file")
     if args.preview and args.preview.suffix.lower() != ".png":
         parser.error("--preview must be a .png file")
@@ -340,8 +361,10 @@ def main(argv=None):
         parser.error("--signal requires --output")
     if args.signal and len(args.signal) != len(args.source):
         parser.error("provide one --signal per --source, in the same order")
-    if args.output and not args.signal and len(args.source) > 1:
-        parser.error("use one --source for impulse responses or provide one --signal per --source")
+    if args.signal and len(args.output) != 1:
+        parser.error("provide exactly one --output for the mix with --signal")
+    if args.output and not args.signal and len(args.output) != len(args.source):
+        parser.error("provide one --output per --source, in the same order")
     if args.tail and args.xi is None and args.absorption is None:
         parser.error("--tail requires --xi or --absorption")
     if args.seed is not None and not args.tail:
