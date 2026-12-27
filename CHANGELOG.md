@@ -37,6 +37,7 @@ third digit does not.
 - Reduce memory use in `Room.render` by mixing one source at a time by default.
 - Mix sources in the frequency domain and reuse active response spectra during playback.
 - Split long impulse responses into partitions for short playback blocks.
+- Reuse a work buffer when interpolating long recordings across microphones.
 - Evaluate UTD transition series only where needed on the CPU.
 - Use a zoom FFT for long, evenly spaced diffraction sweeps.
 - Split microphone batches when binned edge responses exceed the cache budget.
