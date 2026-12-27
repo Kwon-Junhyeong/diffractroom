@@ -7,6 +7,7 @@ room, see [floor plans](floor-plans.md).
 | --- | --- |
 | Check when sound first reaches a microphone | [The doorway example](#the-doorway-example) |
 | Inspect paths, pressure or source directivity | [Analyse the response](#analyse-the-response) |
+| Calculate diffraction around a thin plate | [Freestanding screens](#freestanding-screens) |
 | Simulate a recording | [Recordings and WAV files](#recordings-and-wav-files) |
 | Interpolate between recorded positions | [Measured impulse responses](#measured-impulse-responses) |
 | Render motion during playback | [Moving sources and microphones](#moving-sources-and-microphones) |
@@ -41,6 +42,7 @@ plt.show()
 | --- | --- |
 | `room.rir(source, array)` | Impulse responses, one row per microphone. |
 | `room.rirs(sources, receivers)` | Impulse responses with shape `(sources, receivers, samples)`, in gpuRIR order. |
+| `room.iter_rirs(sources, receivers)` | One array of shape `(receivers, samples)` per source, in input order. |
 | `room.transfer(source, array, freqs)` | Complex pressure at each microphone and frequency in Hz. |
 | `room.first_arrival(source, point)` | Length, delay, azimuth and model coverage. Use `return_path=True` for 3D coordinates. Returns `None` if unreachable. |
 | `room.line_of_sight(a, b)` | True for each direct path that is clear of walls. |
@@ -64,8 +66,16 @@ disconnected rooms remain silent.
 
 For a source close to a wall, `wall_reflection="spherical"` accounts for the distance
 and frequency dependence of the reflected wave. It applies to vertical walls along
-specular paths and paths with one diffracting edge. It costs more than the default
-`"plane"` model. See [spherical reflections](method.md#spherical-reflections) for the assumptions.
+specular paths, single diffraction and pairs of edges evaluated by UTD. In
+`hybrid` mode, pairs evaluated by the BTM integral keep their usual reflection
+coefficients. The spherical model costs more than the default `"plane"` model. See [spherical reflections](method.md#spherical-reflections).
+
+When a moving microphone crosses the shadow of a second edge, the level can
+change abruptly. In `hybrid` mode, set `blend_shadow_boundaries=True` on `Room`
+to [blend the two diffraction models](method.md#double-diffraction) near the
+boundary. At thin wall ends the level change can grow if a second path
+disappears at the same point. Blending can also increase the cost of a sweep.
+The option is off by default.
 
 In coupled rooms the decay rate can change over time. Use
 [`diffractroom.tail.decay_fit`](method.md#decay-time) to compare early and late slopes
@@ -85,14 +95,16 @@ h = room.rir(source, array, fmax=2000, lmax=6, source_directivity=cardioid)
 ```
 
 The function returns pressure gains. For a frequency-dependent source, return one
-row per direction and one column per frequency in Hz. The same function works with
+row per direction and one column per frequency passed to the function. Frequencies
+below 1 Hz have zero response and are omitted from the call. The same function works with
 `transfer` and `path_transfers`, including [prepared paths](#reuse-the-paths).
 [Directivity](method.md#source-directivity) applies to early paths only.
 
 ### Reuse the paths
 
-The [quick start](../README.md#quick-start) saves the paths returned by `room.rir`.
-Use `paths` to evaluate another frequency band or isolate a path without repeating the search.
+In the [quick start](../README.md#quick-start), `room.rir(..., return_paths=True)`
+returns the impulse response and a `PreparedPaths` object called `paths`.
+Reuse `paths` to evaluate another frequency band or isolate a path without repeating the search.
 
 ```python
 freqs = np.arange(100, 2001)
@@ -102,12 +114,58 @@ contributions = paths.path_transfers([250, 500, 1000, 2000])
 ```
 
 `work["integration"]` gives the grid sizes for the edge integrals before the sweep.
-Compare with `stats["integration"]` to see how much work the frequency blocks repeated.
-Raising the highest frequency refines the grids even if the frequency count stays fixed.
+Compare with `stats["integration"]` to see how splitting the sweep and reusing cached
+responses affect the total grid size. Both counts include points that have zero
+weight or lie beyond the path length limit.
+All blocks in a sweep use the same grid. For separate sweeps, set `btm_grid_hz`
+when creating the room. With `btm_grid_hz=2000`, a 250 Hz response uses the same
+integration points and time bins whether requested alone or alongside 2000 Hz.
+Higher frequencies still refine the grid. Check `work["grid_hz"]` for the frequency
+that sets the grid and `work["max_frequency"]` for the highest requested frequency.
 
-Call `room.prepare(source, array, lmax=6)` to prepare paths without computing an impulse response.
-For a plan or cutaway, use [PathView](../examples/path_view.py). For memory limits and timing,
-see [frequency sweeps](../examples/README.md#timing).
+`stats["transforms"]` counts how often the solver converts binned edge responses
+to the frequency domain. Long, evenly spaced bands can use a zoom FFT. Splitting
+a sweep into small blocks can switch the calculation to direct summation.
+`output_bytes` covers the result arrays. It excludes the integration grids,
+transform workspace and cache.
+
+Prepared paths share the search and the frequency response for microphones at
+identical coordinates. The output keeps one row per channel in the original order.
+
+For a sweep in frequency blocks, `work["bin_cache_bytes"]` estimates the space
+needed for binned edge responses and their keys in the largest microphone batch.
+Use the same `channel_batch` and `dtype` for both calls. If the estimate exceeds
+`cache_bytes`, the solver can split the microphone batch to reuse the responses.
+Check `stats["channel_batches"]` for the actual batch count. A single microphone
+can still exceed the budget and require repeated integration.
+
+To run a sweep in a new session, recreate the room, source and array from the
+quick start. Call `paths = room.prepare(source, array, lmax=6)` to find the paths
+without computing an impulse response.
+
+[PathView](../examples/path_view.py) saves geometry for plotting. Its NPZ file
+can reproduce a plan or cutaway but cannot be used for a frequency sweep.
+For memory limits and timing, see [frequency sweeps](../examples/README.md#timing).
+
+## Freestanding screens
+
+Use `diffractroom.screen_transfer(source, array, freqs, vertices)` for a single
+thin screen in free space. The Kirchhoff approximation accounts for diffraction
+at the top and bottom as well as the sides. It omits transmission, thickness,
+material properties and room reflections.
+
+Give the corners of a flat, convex polygon in metres as `(x, y, z)` triples.
+Follow the perimeter in either direction and list each corner once. The source
+and every microphone must be on opposite sides of the screen plane. The direct
+path can pass outside the polygon. For points close to the plane, keep the
+coordinates in double precision or choose an origin near the screen.
+
+The NumPy result has one row per microphone and one column per frequency
+in Hz. Each value is the total complex pressure, including any direct sound.
+To compute insertion loss in dB, use `-20 * np.log10(abs(H) * distance)`
+at frequencies of at least 1 Hz, where `distance` is the source-to-microphone
+distance in metres for that row. Positive values mean the screen reduces
+the pressure level. The calculation runs on the CPU.
 
 ## Recordings and WAV files
 
@@ -143,7 +201,13 @@ Run `python -m diffractroom --help` for all options.
 In Python, `room.render(source, array, signal, fs)` returns one row of samples per microphone.
 For multiple sources, pass a list of positions and a list of mono signals. Recordings start together
 and may differ in length. The output includes the decay after the longest recording ends.
-`duration` sets the impulse response length in seconds.
+`duration` sets the impulse response length in seconds. By default, `render` mixes each source
+before computing the next response. With a source directivity function or a custom `rirs`
+method, it computes all responses before mixing.
+
+To save responses separately, iterate over `room.iter_rirs(sources, array)`.
+Write each array before requesting the next to keep memory use low. With the same integer
+seed, the diffuse tails match the corresponding rows of `room.rirs`.
 
 ## Measured impulse responses
 
@@ -151,6 +215,21 @@ Use `grid = diffractroom.ResponseGrid(positions, responses)` to estimate an impu
 between measured microphone positions for a fixed source. Each row of `positions`
 holds one (x, y, z) position in metres. The corresponding row of `responses` holds
 the samples recorded there. Use a common time origin and sampling rate.
+
+To reuse measurements across sessions, keep the positions and responses in the
+same row order, along with the sampling rate and time origin. You can also
+reuse a `ResponseGrid` saved with 0.5.0. Its original row numbers are preserved.
+
+To shorten responses for playback, pass all microphones and positions to
+`n = diffractroom.tail.response_length(responses, tail_db=-40)` with time
+on the last axis. This gives the shortest common length in samples that
+retains at least 99.99% of each recording's energy. If every recording is
+silent, the function returns zero.
+
+Use `responses[..., :n]` with `duration=n / fs`. Playback needs at least
+two samples, so keep or pad to two if `n` is smaller. Compare the result
+with full-length playback. A cutoff can change a narrow frequency band or
+remove a late echo. Use the full recordings to measure decay.
 
 By default, supply every combination of x, y and z once, in any order. An axis can
 have a single coordinate. Keep the original coordinate precision when loading
@@ -177,8 +256,18 @@ requested point. Keep measurements on opposite sides of a wall in separate grids
 before interpolation. Give the source position in metres and the sampling rate
 in Hz. With a room, the sampler follows the shortest path around walls. Omit
 `room` for unobstructed paths. When a room is supplied, both `sample` and
-`sample_aligned` reject interpolation across a wall between the requested point and
-a contributing microphone.
+`sample_aligned` reject interpolation across a wall. The error identifies the
+recording by its original row in `positions`. For a batch of queries, it also
+identifies the row in `points`. Both indices start at zero.
+
+If the recording starts before or after the source signal, set `time_offset` in
+seconds. When the direct sound dominates, `grid.estimate_time_offset(source, fs)`
+estimates this value from the strongest peaks. Limit the search to `window=(start, stop)`
+in seconds to exclude later reflections. Pass `room=room` to skip microphones hidden
+behind walls. Use `return_offsets=True` to inspect the individual offsets. Even if
+they agree, a strong reflection can dominate every channel. Check the peak against
+the direct sound before passing the median as `time_offset` to `sample_aligned`
+or to `add_measured_source` with `align=True`. Use the same speed of sound in both calls.
 
 Pass `return_indices=True` to either sampler to get `(responses, indices)`. Each
 index gives the original recording row, starting at zero. A value of `-1` means
@@ -192,8 +281,16 @@ by `fs`. No floor plan is required.
 
 Register each fixed source with `add_measured_source(name, position, signal, grid)`.
 The mono input signal and the impulse responses in `grid` must share a sampling rate.
-Use `align=True` if the recordings have a common time reference. For each block,
-set the microphone coordinates with `set_array` and call `step`. Consecutive blocks
+Use `align=True` if the recordings have a common time reference.
+
+For microphones with different responses at the same location, pass a list or tuple
+of grids in microphone order. Each channel then uses only its own recordings.
+Use one grid for the whole array when all microphones sample the same sound field.
+Keep the channel order fixed when the array moves. Adjacent channels at the same
+position can share the search for neighbours if their grids use the same layout
+and recording order.
+
+For each block, set the microphone coordinates with `set_array` and call `step`. Consecutive blocks
 crossfade between the responses at the two positions. The fade lasts one block,
 even after a large jump. `max_distance` limits spatial interpolation at each
 position. It does not limit movement between blocks.
@@ -204,8 +301,8 @@ or float64 recordings. Store each response contiguously along the time axis.
 Registration can take several seconds on the first call. Check the time for
 `set_array` and `step` together at new positions before choosing a block size.
 
-`response(name)["recording_indices"]` identifies the recordings used by each
-microphone. During a fade, `response(name, previous=True)` gives the outgoing
+`response(name)["recording_indices"]` gives each microphone's row in its own grid
+or `-1` for a blend. During a fade, `response(name, previous=True)` gives the outgoing
 response. Geometric delays in `labels` exclude the recording offset.
 
 The renderer samples the grid synchronously whenever the array moves. If a position
@@ -216,10 +313,34 @@ room provides geometry for the recordings. Synthetic reflections, source directi
 and the diffuse tail apply only to simulated sources. The cache keeps simulated
 responses first and uses any remaining space for recordings.
 
+For short blocks and long responses, the renderer splits each response into
+parts for [convolution](method.md#moving-sources-and-microphones). It reuses
+their spectra while the response, partition count and transform length stay
+the same. The renderer discards the spectra if the combined transform length
+exceeds twice the response length.
+
 ## Moving sources and microphones
 
 `Auralizer` renders one block of microphone samples at a time. Set the array with `set_array` and
 add a signal with `add_source`. Before each `step`, call `move_source` or `set_array` with the new position.
+
+For speakers facing different directions, pass a [directivity function](#source-directivity)
+to each `add_source` with `source_directivity`. Omitting it or passing `None` uses the
+default set on `Auralizer`. Use the same function object to share cached responses
+at the same position. Keep its gains fixed while the cache is in use.
+
+After setting the array and adding sources, call `estimate(n)` to check the cost
+of a block of `n` samples. `block_seconds` gives the time available to process
+one block during playback. `full_cache_bytes` gives the space for a full cache
+of responses at this array size. Reduce `cache` when the array rarely revisits
+a position. `spectrum_bytes` counts the response spectra retained for reuse,
+even with `cache=0`.
+
+Each active source keeps its current response. The cache can refer to the same
+array, so adding the estimates can count it twice. Once a fade ends, the renderer
+keeps the outgoing pose and path information for `response(name, previous=True)`.
+The outgoing samples can be reused if they are still in the cache. Temporary buffers,
+input history and grids use additional memory.
 
 | Motion | Prepare before playback with `interpolate=True` |
 | --- | --- |
@@ -268,7 +389,15 @@ Dashed lines point to the source. Shading marks positions without a direct path.
 Pass `preset` and any overrides to `Room`. See `diffractroom.PARAMETERS` for the full list.
 For diffracted paths, `diffraction_reflections` limits wall reflections per leg.
 Third- and fourth-order paths also obey `third_order_reflections`. All presets
-set these limits to three and one, respectively.
+set these limits to three and one, respectively. If a path with two wall
+reflections disappears behind a third corner, try `third_order_reflections=2`.
+Check the responses on both sides of the corner. The higher limit also adds
+paths elsewhere in the room.
+
+To isolate the effect of the walls, use `floor_ceiling_order=None`. The model
+keeps the source and microphone heights and omits reflections from the floor
+and ceiling. Order `0` includes one reflection from each plane. This setting
+does not change the optional diffuse tail.
 
 With `match_reflection_order=True`, one- and two-edge paths share the same total
 reflection limit as specular paths. Each reflected term at an edge counts as one
@@ -318,7 +447,8 @@ To install from source, run `python -m pip install ".[all]"` in the repository r
 On Intel Macs, use Python 3.10 to 3.12 with NumPy 1 and PyTorch 2.2.
 
 `Room` uses CUDA when available. To select the CPU, pass `device="cpu"`.
-The second-order edge integral uses PyTorch by default. Two optional kernels compile on first use.
+The second- and third-order edge integrals use PyTorch by default. The optional
+Numba and Triton kernels compile on first use.
 
 | Device | Setting | Precision |
 | --- | --- | --- |
@@ -327,3 +457,7 @@ The second-order edge integral uses PyTorch by default. Two optional kernels com
 
 The PyTorch backend accepts `torch.float32` and `torch.float64`. If the selected kernel does not support
 the requested precision, PyTorch evaluates the integral. The kernel choice leaves the path search unchanged.
+With `profile=True`, `stats["btm_blocks"]` and `stats["btm3_blocks"]` count the blocks
+evaluated by each kernel for the second- and third-order integrals, respectively. A third-order
+block covers a slice of the middle edge. The compiled kernels add each contribution to the
+impulse response without storing the full three-dimensional grid of amplitudes.
