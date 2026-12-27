@@ -1853,7 +1853,7 @@ class Room:
         ----------
         sources : array_like, shape (S, 3)
             Source positions, world frame, m.
-        receivers : array_like, shape (R, 3)
+        receivers : MicArray or array_like, shape (3,) or (R, 3)
             Receiver positions, world frame, m. They are treated as one array (image trees shared around their
             centre), but the tail of each follows the diffusion envelope at its own position.
         fs : float, optional
@@ -1874,28 +1874,70 @@ class Room:
         ValueError
             If components or return_paths is requested, sources is not [S, 3] with S >= 1, or as `rir`.
         """
+        shape, responses = self._rir_sources(sources, receivers, fs, duration, **kwargs)
+        out = np.empty(shape)
+        for i in range(len(out)):
+            out[i] = next(responses)
+        return out
+
+    _default_rirs = rirs
+
+    def iter_rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
+        """Compute impulse responses one source at a time, in input order.
+
+        Parameters
+        ----------
+        sources : array_like, shape (3,) or (S, 3)
+            Source positions in metres.
+        receivers : MicArray or array_like, shape (3,) or (R, 3)
+            Receiver positions in metres.
+        fs : float, optional
+            Sampling rate, Hz.
+        duration : float, optional
+            Length of each response, s.
+        **kwargs
+            Options for `rirs`. For tails, a SeedSequence spawns all source seeds at
+            construction. A Generator advances as each response is computed.
+
+        Returns
+        -------
+        iterator of ndarray, shape (R, n)
+            Each array contains all receiver channels for one source and has its own storage.
+
+        Raises
+        ------
+        ValueError
+            For invalid inputs as in `rirs`. Errors in individual responses occur during iteration.
+        """
+        _, responses = self._rir_sources(sources, receivers, fs, duration, **kwargs)
+        return responses
+
+    def _rir_sources(self, sources, receivers, fs, duration, **kwargs):
         if kwargs.pop("return_paths", False):
             raise ValueError("use Room.rir to retain paths for a single source")
         if kwargs.pop("components", False):
             raise ValueError("rirs returns the sum of the parts; rir gives them with components=True")
         tail, seed = kwargs.pop("tail", False), kwargs.pop("seed", None)
         t_join, fade = kwargs.pop("t_join", None), kwargs.pop("fade", 0.01)
-        src = np.atleast_2d(np.asarray(sources, float))
+        src = np.atleast_2d(_measurement(sources, "source positions"))
         if src.ndim != 2 or src.shape[1] != 3 or not len(src):
             raise ValueError("source positions must be an [S, 3] array of (x, y, z) in metres, S >= 1")
         positions = [self._check(s, "source") for s in src]
-        arr = MicArray(receivers)
+        arr = MicArray(receivers.positions if isinstance(receivers, MicArray) else receivers)
+        arr.positions = arr.positions.copy()
         plan = self._rir_plan(fs, duration, tail, **kwargs)
         seeds = [seed] * len(src)
         if tail and not (seed is None or isinstance(seed, np.random.Generator)):
             ss = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
             seeds = ss.spawn(len(src))
-        out = np.empty((len(src), len(arr), plan.n))
-        for i, s in enumerate(positions):
-            out[i] = self._early(s, arr, plan)
+
+        def response(s, child):
+            h = self._early(s, arr, plan)
             if tail:
-                out[i] += self._tails(s, [arr], plan, t_join, fade, seeds[i], at_mics=True)[0]
-        return out
+                h += self._tails(s, [arr], plan, t_join, fade, child, at_mics=True)[0]
+            return h
+
+        return (len(src), len(arr), plan.n), (response(s, child) for s, child in zip(positions, seeds))
 
     def render(self, sources, receivers, signals, fs, duration=0.1, **kwargs):
         """Convolve each stationary source signal with its room responses and mix at the microphones.
