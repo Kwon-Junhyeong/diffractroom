@@ -102,6 +102,23 @@ def test_screen_sweep_across_blocks_near_an_edge():
     assert_allclose(pressure[:, ::64], reverse, rtol=1e-11, atol=1e-9)
 
 
+@pytest.mark.parametrize("count, reverse", [(257, False), (4097, True)])
+def test_screen_uniform_band_matches_individual_frequencies(count, reverse):
+    src = [1.2, .9, .35]
+    f = np.linspace(200., 12100., count)
+    if reverse:
+        f = f[::-1]
+    selected = np.unique(np.r_[np.arange(0, count, 73), count - 1, count // 3, 2 * count // 3])
+    expected = screen_transfer(src, MIC, f[selected], PLATE)
+    actual = screen_transfer(src, MIC, f, PLATE)
+    assert_allclose(actual[:, selected], expected, atol=2e-13, rtol=0)
+    varied = f.copy()
+    varied[selected[1]] += .0001
+    expected = screen_transfer(src, MIC, varied[selected], PLATE)
+    actual = screen_transfer(src, MIC, varied, PLATE)
+    assert_allclose(actual[:, selected], expected, atol=2e-13, rtol=0)
+
+
 def test_screen_frequency_order_and_cutoff():
     freqs = np.array([-20., 0., .99, 300., 1700.])[::-1]
     actual = screen_transfer(-MIC, MIC, freqs, PLATE)

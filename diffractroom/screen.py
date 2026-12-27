@@ -1,5 +1,6 @@
 """Kirchhoff diffraction by one thin planar screen in free space."""
 import numpy as np
+from scipy.fft import fft, next_fast_len
 from scipy.spatial import ConvexHull, QhullError
 
 from .geometry import C_SOUND, _sound_speed
@@ -85,6 +86,55 @@ def _spans(vertices, src, rec, axis, wavelength):
         transverse = np.r_[transverse, transverse[split]]
 
 
+def _uniform_band(k, excess, amplitude):
+    """Sum the edge contributions at equally spaced wavenumbers."""
+    count = len(k)
+    centre = count // 2
+    step = (k[-1] - k[0]) / (count - 1)
+    size = next_fast_len(2 * count)
+    angle = step * excess
+    cells = np.rint(angle * (size / (2 * np.pi)))
+    offset = (angle - (2 * np.pi / size) * cells) * count
+    bins = cells.astype(np.intp) % size
+    gains = amplitude * np.exp(-1j * k[centre] * excess)
+
+    # The nearest FFT bin leaves a phase error of at most pi/4 over
+    # the centred band. The 17th-order remainder is below 5e-17.
+    grid = np.empty((17, size), complex)
+    for order, row in enumerate(grid):
+        row.real = np.bincount(bins, gains.real, minlength=size)
+        row.imag = np.bincount(bins, gains.imag, minlength=size)
+        gains *= offset / (order + 1)
+    coeff = fft(grid, overwrite_x=True)
+    n = np.arange(count) - centre
+    factor = (-1j / count) * n
+    result = np.zeros(count, complex)
+    for row in coeff[::-1]:
+        result *= factor
+        result += row[n]
+    return result - amplitude.sum()
+
+
+def _edge_spectrum(k, excess, amplitude):
+    if len(k) >= 128 and len(k) * len(excess) >= 32768:
+        step = (k[-1] - k[0]) / (len(k) - 1)
+        deviation = np.max(abs(k - (k[0] + step * np.arange(len(k)))))
+        if deviation <= 4 * np.finfo(float).eps * k.max():
+            bands = np.array_split(k, (len(k) + 2047) // 2048)
+            return np.concatenate([_uniform_band(band, excess, amplitude) for band in bands])
+
+    result = np.zeros(len(k), complex)
+    block = max(1, (1 << 18) // len(excess))
+    for i in range(0, len(k), block):
+        part = result[i:i + block]
+        phase = k[i:i + block, None] * excess
+        part.imag = -(np.sin(phase) @ amplitude)
+        phase *= .5
+        np.sin(phase, out=phase)
+        part.real = -(phase * phase) @ (2 * amplitude)
+    return result
+
+
 def _response(vertices, src, rec, k, wavelength):
     distance = _norm(rec - src)
     axis = (rec - src) / distance
@@ -108,19 +158,11 @@ def _response(vertices, src, rec, k, wavelength):
     total = r + s + distance
     excess = 2 * rs * base * rho2 / total
     factor = weights * (2 * distance**2 / (rs * total))
-    response = np.full(len(k), 1 - weights @ base, complex)
     # Evaluate (exp(-ikx) - 1) / x with its limit -ik on the ray.
     amplitude = np.divide(factor, excess, out=np.zeros_like(factor), where=excess > 0)
     on_ray = factor[excess == 0].sum()
-    block = max(1, (1 << 18) // len(weights))
-    for i in range(0, len(k), block):
-        wave = k[i:i + block]
-        part = response[i:i + block]
-        phase = wave[:, None] * excess
-        part.imag -= np.sin(phase) @ amplitude + wave * on_ray
-        phase *= .5
-        np.sin(phase, out=phase)
-        part.real -= (phase * phase) @ (2 * amplitude)
+    response = _edge_spectrum(k, excess, amplitude)
+    response += 1 - weights @ base - 1j * k * on_ray
     return response * np.exp(-1j * k * distance) / distance
 
 
