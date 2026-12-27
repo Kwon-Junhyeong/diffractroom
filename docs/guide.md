@@ -77,6 +77,11 @@ boundary. At thin wall ends the level change can grow if a second path
 disappears at the same point. Blending can also increase the cost of a sweep.
 The option is off by default.
 
+At a door jamb, compare the complex pressures on both sides. Similar levels can
+hide a phase change. Use `PreparedPaths.path_transfers` to check whether a
+two-edge path disappears. Interpolating two nearby recordings spreads that
+change over the intervening distance and can distort a smooth part of the route.
+
 In coupled rooms the decay rate can change over time. Use
 [`diffractroom.tail.decay_fit`](method.md#decay-time) to compare early and late slopes
 in a measured or simulated impulse response. For C50 or C80, pass the time of the first arrival

@@ -306,6 +306,9 @@ Only the incident shadow sets the weight. The angle limits are fixed modeling
 choices. The switch at `btm_near` and higher orders are unchanged. At the end
 of a thin wall, a path through the same edges in reverse order can disappear
 at the same position. The resulting jump can increase with blending.
+At a doorway the last leg of a two-edge path can also lose visibility
+at a third edge. Blending leaves the visibility test unchanged. Check
+the path lengths against `lmax` before comparing different door widths.
 
 **Second-order BTM.** In `hybrid` mode, pairs along a shared face and pairs with
 a middle leg shorter than `btm_near` use the integral unless blended as above.
