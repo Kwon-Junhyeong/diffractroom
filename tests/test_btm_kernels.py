@@ -574,6 +574,37 @@ def test_reflected_triple_blocks(integral):
         assert error <= max(tol, 1.e-5) * np.max(abs(ref["d3"]))
 
 
+def test_cached_pair_order_across_frequency_blocks(integral, monkeypatch):
+    device, name, dt, tol = integral
+    rows = np.array([[3., .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., math.pi + x, .5, 1., 1., 1., 1.]
+                     for x in (-.8, -.0001, .8, .0001, .05)])
+    f = np.array([250., 500., 1000., 1700.])
+    opts = dict(dtype=dt, kernel=diffraction._btm_kernel(name, device), chunk=3, grid_hz=f[-1],
+                channel_ends=np.array([2, len(rows)]))
+    cache = diffraction._BinCache(1 << 20)
+
+    def evaluate(freqs, cache=None):
+        return diffraction.btm2_each(rows, freqs, 1., device, cache=cache, **opts)
+
+    ref = evaluate(f)
+    low = evaluate(f[:2], cache)
+    size = cache.size
+    assert 0 < size <= cache.limit and cache.hits == 0
+    with monkeypatch.context() as patch:
+        def unexpected(*args):
+            pytest.fail("the cached batch already contains the edge integrals")
+
+        patch.setattr(diffraction, "_pair_terms", unexpected)
+        patch.setattr(diffraction, "_edge_offsets", unexpected)
+        high = evaluate(f[2:], cache)
+    torch.testing.assert_close(torch.cat([low, high], 1), ref, rtol=tol, atol=tol * ref.abs().max().item())
+    assert cache.size == size and cache.hits > 1
+    rows[0, 9] *= -1.
+    changed = evaluate(f, cache)
+    torch.testing.assert_close(changed[0], -ref[0], rtol=tol, atol=tol * ref.abs().max().item())
+    assert cache.size > size
+
+
 def test_bins_take_priority_over_wall_factors():
     cache = diffraction._BinCache(128)
     angles = np.arange(4, dtype=float)

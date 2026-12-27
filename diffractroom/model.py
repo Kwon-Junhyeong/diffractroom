@@ -1451,15 +1451,8 @@ class Model:
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,
                                                       **reduction(sel, ends, m)).to(ct)
         if self.shortest_fifth:
-            # Fifth-order integrals run per microphone and can share bins at identical positions.
-            seen = set() if preview and _integration_stats.get().bins_only else None
             for i, paths in enumerate(channels):
                 for row in paths.get("d5", ()):
-                    if seen is not None:
-                        key = row[1], tuple(row[2][-1].virt_b)
-                        if key in seen:
-                            continue
-                        seen.add(key)
                     result = self._fifth_images(row, fa, k, zi, zr, nzr, lmax, cache, grid_hz)
                     if result is None:
                         continue

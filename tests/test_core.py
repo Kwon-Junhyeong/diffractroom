@@ -707,11 +707,17 @@ def test_repeated_fifth_order_channel_uses_the_same_bins():
                 btm_span=.5, btm_ppw=4., use_numba=False, shortest_fifth=True)
     plan = room.prepare(s, [m, (6.6, 3.8, .3), m, (.5, .5, .3)], lmax=10.)
     f = [670., 170., 850., 435.]
-    size = plan.estimate(f, channel_batch=4)["bin_cache_bytes"]
-    h, stats = plan.transfer(f, channel_batch=4, block_size=2, cache_bytes=size - 1, profile=True)
-    assert stats["channel_batches"] == 1
-    assert stats["cache_hits"] > 0
-    np.testing.assert_allclose(h[0], h[2], atol=1e-14)
+    work = plan.estimate(f, channel_batch=4)
+    distinct = room.prepare(s, [m, (6.6, 3.8, .3), (.5, .5, .3)], lmax=10.)
+    size = distinct.estimate(f, channel_batch=4)["bin_cache_bytes"]
+    assert work["bin_cache_bytes"] == size
+    ref = distinct.transfer(f)
+    for budget, batches in ((size, 1), (size - 1, 2)):
+        h, stats = plan.transfer(f, channel_batch=4, block_size=2, cache_bytes=budget, profile=True)
+        assert stats["channel_batches"] == batches
+        assert stats["cache_hits"] > 0
+        assert stats["integration"]["btm2"]["points"] == work["integration"]["btm2"]["points"]
+        np.testing.assert_allclose(h, ref[[0, 1, 0, 2]], atol=1e-14)
 
 
 def test_shortest_fifth_is_optional():

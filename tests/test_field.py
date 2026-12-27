@@ -139,6 +139,43 @@ def test_prepared_sweeps(backend, monkeypatch):
     assert not prepared.transfer([0., -1.]).any()
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_prepared_coincident_microphones(backend, monkeypatch):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    occ = np.zeros((62, 62))
+    occ[30:, 30] = 1
+    room = Room(occ, cell=.2, max_reflections=0, diffraction_reflections=0, floor_ceiling_order=None,
+                third_order=False, fourth_order=False, backend=backend, device="cpu", use_numba=False,
+                double_diffraction="utd" if backend == "numpy" else "hybrid", btm_span=.4)
+    src = [5.5, 6.2, 1.4]
+    positions = np.array([[6.7, 6.2, 1.4], [6.7, 6.2, 1.42], [6.700001, 6.2, 1.4]])
+    order = [0, 2, 0, 1, 1, 0, 2]
+    f = [120., 180., 300., 500.]
+    opts = dict(channel_batch=4, block_size=2)
+    single = room.prepare(src, positions, lmax=1.3)
+    expected = single.transfer(f, components=True, **opts)
+    search = room._search
+    calls = []
+
+    def count(s, m, *args):
+        calls.append(m)
+        return search(s, m, *args)
+
+    monkeypatch.setattr(room, "_search", count)
+    paths = room.prepare(src, positions[order], lmax=1.3)
+    np.testing.assert_equal(calls, room.to_grid(positions[[0, 2, 1]]))
+    parts, info = paths.transfer(f, components=True, profile=True, **opts)
+    for name in expected:
+        np.testing.assert_allclose(parts[name], expected[name][order], atol=1e-12)
+    np.testing.assert_allclose(paths.transfer(f), sum(expected.values())[order], atol=1e-12)
+    assert info["channel_batches"] == 2
+    work = paths.estimate(f, channel_batch=4, components=True)
+    assert work["output_bytes"] == info["output_bytes"]
+    assert work["integration"] == info["integration"]
+    assert len(calls) == len(positions)
+
+
 @pytest.mark.parametrize("single", [False, True])
 def test_frequency_blocks_split_microphones_at_cache_limit(single):
     torch = pytest.importorskip("torch")
@@ -172,6 +209,9 @@ def test_frequency_blocks_split_microphones_at_cache_limit(single):
         else:
             assert stats["cache_hits"] == 0
         np.testing.assert_allclose(data, ref, atol=2e-6 if single else 1e-13)
+    data, stats = paths.transfer(f, channel_batch=4, cache_bytes=130, profile=True, block_size=2, **opts)
+    assert stats["channel_batches"] == 1 and not stats["cache_hits"]
+    np.testing.assert_allclose(data, ref, atol=2e-6 if single else 1e-13)
     _, stats = paths.transfer([0., .5, 660., 0.], channel_batch=4, cache_bytes=limit - 1,
                               profile=True, block_size=1, **opts)
     assert stats["channel_batches"] == 1 and stats["peak_cache_bytes"] == 0

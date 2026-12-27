@@ -24,6 +24,7 @@ class _IntegrationStats:
         self.bins_only = bins_only
         self.preview = preview or bins_only
         self.bin_bytes = 0
+        self.smallest_bin = math.inf
         self.cut_blocks = 0
         self.batches = 0
         self.blocks = dict(torch=0, numba=0, triton=0)
@@ -57,13 +58,17 @@ class _BinCache:
         self.size = self.face_bytes = 0
 
     def get(self, key):
-        ir = self.bins.get(key)
-        if ir is not None:
-            self.hits += 1
-        return ir
+        entry = self.bins.get(key)
+        if entry is not None:
+            ir, count = entry
+            self.hits += count
+            return ir
+        return None
 
-    def put(self, key, ir):
-        size = sum(len(a) for a in key if isinstance(a, bytes)) + ir.numel() * ir.element_size()
+    def put(self, key, ir, count=1):
+        blocks = ir if isinstance(ir, list) else (ir,)
+        size = sum(len(a) for a in key if isinstance(a, bytes))
+        size += sum(block.numel() * block.element_size() for block in blocks)
         if self.size - self.face_bytes + size > self.limit:
             return
         # Keep the more expensive edge integrals when space is tight.
@@ -71,7 +76,7 @@ class _BinCache:
             _, (_, removed) = self.faces.popitem()
             self.size -= removed
             self.face_bytes -= removed
-        self.bins[key] = ir
+        self.bins[key] = ir, count
         self.size += size
         self.peak = max(self.peak, self.size)
 
@@ -508,11 +513,15 @@ def _edge_spacing(f, span, ppw, sound_speed):
 
 def _edge_grid(f, span, ppw, dt, device, sound_speed=C_SOUND):
     """Return edge spacing, time bin width, grid offsets and cosine taper."""
-    torch = require_torch()
     dz, dtb, u0, end = _edge_spacing(f, span, ppw, sound_speed)
+    return dz, dtb, *_edge_offsets(u0, end, dz, span, dt, device)
+
+
+def _edge_offsets(u0, end, dz, span, dt, device):
+    torch = require_torch()
     u = torch.arange(u0, end, dz, dtype=dt, device=device)
     tap = 0.5 + 0.5 * torch.cos(math.pi * torch.clamp((torch.abs(u) / span - 0.8) / 0.2, 0, 1))
-    return dz, dtb, u, tap
+    return u, tap
 
 
 def btm2_batch(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
@@ -766,7 +775,7 @@ def _cut_grid(it, cut, u, widths):
     return tuple(torch.as_tensor(y, dtype=u.dtype, device=u.device) for y in (x[:, :, None], v, w))
 
 
-def _bin_layout(it, edges, span, dtb, lcut, speed, active=True):
+def _bin_layout(it, edges, span, dtb, lcut, speed, dt, active=True, face_order=None):
     """Return the start time of each row and the shared length of its time grid."""
     h = it[:, 0] + it[:, 1] + it[:, 2]
     if edges == 3:
@@ -776,7 +785,21 @@ def _bin_layout(it, edges, span, dtb, lcut, speed, active=True):
     t1 = (h + np.abs(rise) + 2 * edges * span) / speed
     if lcut is not None:
         t1 = np.minimum(t1, lcut / speed)
-    return t0, int(np.max(t1 - t0, where=active, initial=0.) / dtb) + 3
+    duration = t1 - t0
+    nloc = int(np.max(duration, where=active, initial=0.) / dtb) + 3
+    stats = _integration_stats.get()
+    if stats is not None and stats.preview:
+        key = it.itemsize * it.shape[1]
+        if face_order is not None:
+            key += face_order.dtype.itemsize
+        sample = 8 if dt == require_torch().float64 else 4
+        count = len(it) if active is True else int(active.sum())
+        stats.bin_bytes += count * (key + sample * nloc)
+        if stats.bins_only:
+            # Splitting microphones can shorten the time grid, but never below the shortest active row.
+            shortest = max(0, int(np.min(duration, where=active, initial=np.inf) / dtb)) + 3
+            stats.smallest_bin = min(stats.smallest_bin, key + sample * shortest)
+    return t0, nloc
 
 
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
@@ -793,19 +816,50 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     stats = _integration_stats.get()
     preview = stats is not None and stats.preview
     peak = max(float(np.max(f)), grid_hz or 0.)
+    dz, dtb, u0, end = _edge_spacing(peak, span, ppw, sound_speed)
+    packed = None
+    t0, nloc = _bin_layout(it, 2, span, dtb, lcut, sound_speed, dt, active, face_order)
     if preview:
-        dz, dtb, u0, end = _edge_spacing(peak, span, ppw, sound_speed)
-        N = math.ceil((end - u0) / dz)
-    else:
-        dz, dtb, u, tap = _edge_grid(peak, span, ppw, dt, device, sound_speed)
-        N = len(u)
-    t0, nloc = _bin_layout(it, 2, span, dtb, lcut, sound_speed, active)
-    if preview:
-        order_bytes = face_order.dtype.itemsize if face_order is not None else 0
-        row_bytes = it.shape[1] * it.itemsize + order_bytes + nloc * (8 if dt == torch.float64 else 4)
-        stats.bin_bytes += int(active.sum()) * row_bytes
         if stats.bins_only:
             return
+        N = math.ceil((end - u0) / dz)
+    else:
+        ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
+        tl = dtb * torch.arange(nloc, dtype=dt, device=device)
+        E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
+        sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
+        t0t = torch.tensor(t0, dtype=dt, device=device)
+        lc = math.inf if lcut is None else float(lcut)
+        # Store complete batches in path order. Subsequent frequency blocks need no edge grids.
+        if cache is not None and active.all():
+            size = it.nbytes + len(it) * nloc * ft.element_size()
+            if face_order is not None:
+                size += face_order.nbytes
+            if size <= cache.limit:
+                order = None if face_order is None else face_order.tobytes()
+                ends = None if channel_ends is None else tuple(channel_ends)
+                batch_key = (it.tobytes(), "pairs", it.shape, dz, dtb, span, lc, nloc, dt, device, kernel,
+                             sound_speed, order, ends, chunk)
+                saved = cache.get(batch_key)
+                if saved is not None:
+                    start = 0
+                    for ir in saved:
+                        sl = slice(start, start + len(ir))
+                        G = _transform(ir.to(ct), ft, tl, E)
+                        G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
+                        yield sl, G
+                        start = sl.stop
+                    return
+                if size <= cache.limit - cache.size + cache.face_bytes:
+                    packed = []
+                    saved_blocks = 0
+        u, tap = _edge_offsets(u0, end, dz, span, dt, device)
+        N = len(u)
+        native = torch.float32 if u.is_cuda else torch.float64
+        block = _btm2_block
+        if kernel is not None and dt == native:
+            from functools import partial
+            block = partial(_btm2_fused, accumulate=kernel)
     nA, cA, wA, rA = _pair_terms(it, 0, face_order)
     nB, cB, wB, rB = _pair_terms(it, 1, face_order)
     mix = _short_pairs(it, lcut, dz, span)
@@ -822,18 +876,6 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     if mix.any():
         points = max(points, _CUT_SIZE ** 2)
     chunk = chunk or max(1, int(4e6 // points))
-    if not preview:
-        ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
-        tl = dtb * torch.arange(nloc, dtype=dt, device=device)
-        E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
-        sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
-        t0t = torch.tensor(t0, dtype=dt, device=device)
-        lc = math.inf if lcut is None else float(lcut)
-        native = torch.float32 if u.is_cuda else torch.float64
-        block = _btm2_block
-        if kernel is not None and dt == native:
-            from functools import partial
-            block = partial(_btm2_fused, accumulate=kernel)
     fine = onA | onB
     depths = np.zeros(len(it), dtype=int)
     if K:
@@ -850,7 +892,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     groups[mix == 1.] = 2
     for s0 in range(0, len(it), chunk):
         n = min(chunk, len(it) - s0)
-        G = None
+        G = bins = None
         level = groups[s0:s0 + n]
         valid = active[s0:s0 + n]
         for group in np.unique(level[valid]).tolist():
@@ -867,7 +909,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                 continue
             rows = it[g]
             ir = None
-            if cache is not None:
+            if cache is not None and packed is None:
                 order = None if face_order is None else face_order[g].tobytes()
                 key = (rows.tobytes(), 2, rows.shape, depth, first, project_first, dz, dtb, span, lc,
                        nloc, dt, device, kernel, sound_speed, order, mode)
@@ -893,6 +935,17 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                             ir.mul_(1 - w)
                         if inner is not None:
                             ir = inner * w if ir is None else ir.addcmul_(inner, w)
+                if packed is not None:
+                    saved_blocks += 1
+                    if len(sel) == n and ir is not None:
+                        bins = ir
+                    else:
+                        if bins is None:
+                            bins = u.new_zeros((n, nloc))
+                        if ir is not None:
+                            bins.index_copy_(0, torch.as_tensor(sel, device=device), ir)
+                    ir = None
+                    continue
                 if cache is not None:
                     # A path can pass the length test while all sampled points fall outside it.
                     cache.put(key, u.new_empty(0) if ir is None else ir)
@@ -905,11 +958,16 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                     G = torch.zeros((n, len(ft)), dtype=ct, device=device)
                 G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
         if not preview:
+            if packed is not None:
+                packed.append(bins)
+                G = _transform(bins.to(ct), ft, tl, E)
             if G is None:
                 G = torch.zeros((n, len(ft)), dtype=ct, device=device)
             else:
                 G.mul_((-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]).exp_()).div_(sinc2)
             yield slice(s0, s0 + n), G
+    if packed is not None:
+        cache.put(batch_key, packed, saved_blocks)
 
 
 def _btm_kernel(name, device, *, triple=False):
@@ -1091,15 +1149,14 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
     peak = max(float(np.max(f)), grid_hz or 0.)
     if stats is not None and stats.preview:
         dz, dtb, u0, end = _edge_spacing(peak, span, ppw, sound_speed)
-        _, nloc = _bin_layout(it, 3, span, dtb, lcut, sound_speed)
-        stats.bin_bytes += it.nbytes + len(it) * nloc * (8 if dt == torch.float64 else 4)
+        _bin_layout(it, 3, span, dtb, lcut, sound_speed, dt)
         if stats.bins_only:
             return
         for start in range(0, len(it), group):
             _triple_grids(it[start:start + group], math.ceil((end - u0) / dz), dz)
         return
     dz, dtb, u, tap = _edge_grid(peak, span, ppw, dt, device, sound_speed)
-    t0, nloc = _bin_layout(it, 3, span, dtb, lcut, sound_speed)
+    t0, nloc = _bin_layout(it, 3, span, dtb, lcut, sound_speed, dt)
     ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
     if dt != (torch.float32 if u.is_cuda else torch.float64):

@@ -6,6 +6,7 @@ For time dependence exp(j omega t), a direct path of length L gives exp(-j k L) 
 import math
 import threading
 import warnings
+from functools import cached_property
 from time import perf_counter
 from typing import NamedTuple
 
@@ -1275,6 +1276,7 @@ class Room:
         -------
         PreparedPaths
             Paths for a fixed room, source, array and length limit. Positions are copied.
+            Coincident microphones share the path search and frequency response.
             Prepare again after changing the scene.
 
         Raises
@@ -1288,7 +1290,13 @@ class Room:
         s = self._check(source, "source")
         arr = array if isinstance(array, MicArray) else MicArray(array)
         mics, centre, slack = self._array_frame(s, arr)
-        paths = [self._search(s, m, lm, centre, slack) for m in mics]
+        found = {}
+        paths = []
+        for m in mics:
+            key = tuple(m)
+            if key not in found:
+                found[key] = self._search(s, m, lm, centre, slack)
+            paths.append(found[key])
         return PreparedPaths(self, s, mics, paths, lm, perf_counter() - start)
 
     def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype, source_directivity):
@@ -2007,6 +2015,21 @@ class PreparedPaths:
         _check_directivity(source_directivity)
         return self._group(limit, f, dtype, source_directivity)
 
+    @cached_property
+    def _distinct(self):
+        """Group channels at identical positions without changing the array centre used for path search."""
+        if len(self._mics) == 1:
+            return None
+        groups = {}
+        for i, mic in enumerate(self._mics):
+            groups.setdefault(tuple(mic), []).append(i)
+        if len(groups) == len(self._mics):
+            return None
+        first = [rows[0] for rows in groups.values()]
+        unique = PreparedPaths(self._room, self._source, self._mics[first], [self._paths[i] for i in first],
+                               self._lmax, self._seconds)
+        return unique, list(groups.values())
+
     def _preview(self, group, peak, dtype, stats):
         stats.bin_bytes = 0
         token = _integration_stats.set(stats)
@@ -2048,8 +2071,9 @@ class PreparedPaths:
         Notes
         -----
         Uses the stored paths and computes the grid sizes on the CPU without
-        evaluating the integrals. With frequency blocks, cache reuse and
-        repeated integrals can change the counts. Pass profile=True to
+        evaluating the integrals. Coincident microphones share integrals but
+        retain separate output channels. With frequency blocks, cache reuse
+        and repeated integrals can change the counts. Pass profile=True to
         transfer to measure the actual work.
         """
         f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
@@ -2060,8 +2084,9 @@ class PreparedPaths:
         stats = _IntegrationStats(preview=True)
         bin_bytes = 0
         if model.btm and peak >= 1.:
-            for group in _channel_groups(self._mics, channel_batch):
-                bin_bytes = max(bin_bytes, self._preview(group, peak, dtype, stats))
+            unique, _ = self._distinct or (self, None)
+            for group in _channel_groups(unique._mics, channel_batch):
+                bin_bytes = max(bin_bytes, unique._preview(group, peak, dtype, stats))
         if components:
             size *= len(model.components)
         return dict(frequencies=len(f), max_frequency=peak, grid_hz=model._grid_frequency(peak),
@@ -2171,12 +2196,14 @@ class PreparedPaths:
             pending = [group]
             while pending:
                 batch = pending.pop()
-                if (batch.stop - batch.start > 1
-                        and self._preview(batch, peak, dtype, _IntegrationStats(bins_only=True)) > cache.limit):
-                    middle = (batch.start + batch.stop) // 2
-                    pending.extend((slice(middle, batch.stop), slice(batch.start, middle)))
-                else:
-                    yield batch
+                if batch.stop - batch.start > 1:
+                    stats = _IntegrationStats(bins_only=True)
+                    size = self._preview(batch, peak, dtype, stats)
+                    if stats.smallest_bin <= cache.limit < size:
+                        middle = (batch.start + batch.stop) // 2
+                        pending.extend((slice(middle, batch.stop), slice(batch.start, middle)))
+                        continue
+                yield batch
 
     def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity):
         source_directivity = self._room._grid_pattern(source_directivity)
@@ -2185,11 +2212,14 @@ class PreparedPaths:
         result = {k: np.empty(shape, complex) for k in keys} if components else np.empty(shape, complex)
         peak = f.max()
         stats = _integration_stats.get()
-        for i in self._sweep_groups(peak, dtype, cache, channel_batch):
+        unique, channels = self._distinct or (self, None)
+        for i in unique._sweep_groups(peak, dtype, cache, channel_batch):
             if stats is not None:
                 stats.batches += 1
-            mic = self._mics[i.start]
-            paths = tuple(self._paths[i])
+            mic = unique._mics[i.start]
+            paths = tuple(unique._paths[i])
+            if channels is not None:
+                targets = channels[i]
             if cache is not None:
                 cache.clear()
             for start in range(0, len(f), block_size):
@@ -2200,8 +2230,13 @@ class PreparedPaths:
                                                                 cache=cache, source_directivity=source_directivity,
                                                                 grid_hz=peak)
                 if components:
-                    for k in keys:
-                        result[k][i, sl] = parts[k]
+                    outputs = ((result[k], parts[k]) for k in keys)
                 else:
-                    result[i, sl] = sum(parts.values())
+                    outputs = ((result, sum(parts.values())),)
+                for out, values in outputs:
+                    if channels is None:
+                        out[i, sl] = values
+                    else:
+                        for rows, value in zip(targets, values.reshape(-1, len(block)), strict=True):
+                            out[rows, sl] = value
         return result
