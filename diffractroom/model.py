@@ -376,8 +376,8 @@ class Model:
         P = g._cpos
         skey = (float(src2[0]), float(src2[1]))
         if getattr(self, "_ds_key", None) != skey:
-            self._ds_key, self._ds = skey, g.corner_distances(src2)
-        DS, DR = self._ds, g.corner_distances(rec2)
+            self._ds_key, self._ds = skey, g.corner_distances(src2, use_numba=self.pf.use_numba)
+        DS, DR = self._ds, g.corner_distances(rec2, use_numba=self.pf.use_numba)
         dist = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
         return DS, DR, dist
 
@@ -560,7 +560,7 @@ class Model:
         return bool(not lm.walls and A.faces & B.faces)
 
     def _shortest_fifth(self, src, rec, limit):
-        length, chain = self.g.shortest_path(src, rec)
+        length, chain = self.g.shortest_path(src, rec, use_numba=self.pf.use_numba)
         if chain is None or len(chain) != 5 or length > limit:
             return []
         points = [src, *(self.g.corners[i].pos for i in chain), rec]

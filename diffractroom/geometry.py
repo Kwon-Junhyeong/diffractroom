@@ -386,36 +386,36 @@ class Geometry:
         edges = np.flatnonzero(np.diff(clear, prepend=False, append=False))
         return t[edges].reshape(-1, 2)
 
-    def _clear_fn(self):
-        """clear(a, b), compiled when numba is installed (same rule)."""
-        if _numba_paths.AVAILABLE:
+    def _clear_fn(self, use_numba=True):
+        """Choose a segment test for the duration of a search."""
+        if use_numba and _numba_paths.AVAILABLE:
             occ, pin = self.arrays()[:2]
             return lambda a, b: bool(_numba_paths.clear_seg(occ, pin, self.cell, float(a[0]), float(a[1]),
                                                             float(b[0]), float(b[1])))
         return self.clear
 
-    def _visible_from(self, point, skip=-1):
-        if _numba_paths.AVAILABLE:
+    def _visible_from(self, point, skip=-1, use_numba=True):
+        if use_numba and _numba_paths.AVAILABLE:
             occ, pin = self.arrays()[:2]
             return _numba_paths.visible_corners(occ, pin, self.cell, self._cpos, float(point[0]),
                                                 float(point[1]), skip).tolist()
         return [j for j, corner in enumerate(self._cpos) if j != skip and self.clear(point, corner)]
 
-    def _visible(self, i):
+    def _visible(self, i, use_numba=True):
         """Corners in sight of corner i (kept for later calls)."""
         vis = self._vis.get(i)
         if vis is None:
-            vis = self._vis[i] = self._visible_from(self._cpos[i], i)
+            vis = self._vis[i] = self._visible_from(self._cpos[i], i, use_numba)
         return vis
 
-    def corner_distances(self, p):
+    def corner_distances(self, p, *, use_numba=True):
         """Length (m) of the shortest free path from point p to every corner [n] (inf where none), Dijkstra over the
-        corners."""
+        corners. Set use_numba=False to test visibility in Python."""
         p = np.asarray(p, float)[:2]
         P, n = self._cpos, len(self._cpos)
         D = np.full(n, math.inf)
         heap = []
-        for i in self._visible_from(p):
+        for i in self._visible_from(p, use_numba=use_numba):
             D[i] = math.dist(p, P[i])
             heapq.heappush(heap, (D[i], i))
         done = np.zeros(n, bool)
@@ -424,28 +424,30 @@ class Geometry:
             if done[i]:
                 continue
             done[i] = True
-            for j in self._visible(i):
+            for j in self._visible(i, use_numba):
                 e = d + math.dist(P[i], P[j])
                 if e < D[j] - 1e-12:
                     D[j] = e
                     heapq.heappush(heap, (e, j))
         return D
 
-    def shortest_path(self, a, b):
-        """Return the shortest plan distance (m) and ordered corner indices, or (inf, None) if unreachable."""
+    def shortest_path(self, a, b, *, use_numba=True):
+        """Return distance (m) and ordered corners, or (inf, None) if unreachable.
+
+        Set use_numba=False to test visibility in Python.
+        """
         a, b = np.asarray(a, float)[:2], np.asarray(b, float)[:2]
-        clear = self._clear_fn()
+        clear = self._clear_fn(use_numba)
         if clear(a, b):
             return math.dist(a, b), []
         P, n = self._cpos, len(self._cpos)
         if not n:
             return math.inf, None
-        visible = self._visible
         h = np.hypot(P[:, 0] - b[0], P[:, 1] - b[1])
         g = np.full(n, math.inf)
         prev = np.full(n, -1)
         heap = []
-        for i in self._visible_from(a):
+        for i in self._visible_from(a, use_numba=use_numba):
             g[i] = math.dist(a, P[i])
             heapq.heappush(heap, (g[i] + h[i], i))
         done = np.zeros(n, bool)
@@ -459,7 +461,7 @@ class Geometry:
                 while prev[chain[-1]] >= 0:
                     chain.append(int(prev[chain[-1]]))
                 return float(f), chain[::-1]
-            for j in visible(i):
+            for j in self._visible(i, use_numba):
                 d = g[i] + math.dist(P[i], P[j])
                 if d < g[j] - 1e-12:
                     g[j], prev[j] = d, i

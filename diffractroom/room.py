@@ -1451,7 +1451,7 @@ class Room:
         p = self._check(p, "point") if check_model else self.to_grid(p)
         if math.dist(s, p) <= self._source_tol:
             raise ValueError("the point coincides with the source")
-        L, chain = self.geometry.shortest_path(s[:2], p[:2])
+        L, chain = self.geometry.shortest_path(s[:2], p[:2], use_numba=self.model.pf.use_numba)
         if chain is None:
             return None
         frm = s[:2] if not chain else self.geometry.corners[chain[-1]].pos

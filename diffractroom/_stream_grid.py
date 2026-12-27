@@ -819,7 +819,8 @@ def _travel_samples(source, scale, room):
                 room._check(subset[np.flatnonzero(~free)[0]], "microphone")
             clear = room.line_of_sight(source, subset)
             for key, p, direct in zip(new, local, clear):
-                paths[key] = None if direct else room.geometry.shortest_path(start, p[:2])[0]
+                paths[key] = None if direct else room.geometry.shortest_path(
+                    start, p[:2], use_numba=room.model.pf.use_numba)[0]
         for i, key in enumerate(keys):
             length = paths[key]
             if length is not None:

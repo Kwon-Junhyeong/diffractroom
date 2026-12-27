@@ -549,6 +549,25 @@ def test_first_arrival():
     assert fa["azimuth"] == pytest.approx(math.degrees(math.atan2(d[1], d[0])), abs=1e-9)
 
 
+def test_first_arrival_without_compiled_visibility(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("compiled visibility used by Python path search")
+
+    for name in ("clear_seg", "visible_corners"):
+        monkeypatch.setattr(diffractroom._numba_paths, name, unexpected, raising=False)
+    occ = np.zeros((20, 20))
+    occ[:15, 10] = 1
+    room = Room(occ, cell=.2, use_numba=False, max_reflections=0, diffraction_reflections=0,
+                double_diffraction="utd", backend="numpy")
+    src, mic = (1., 1., 1.4), (3.2, 1., 1.4)
+    arrival = room.first_arrival(src, mic)
+    assert arrival["corners"] == 2 and arrival["modelled"]
+    expected = 2 * np.sqrt(5) + .2
+    assert arrival["length"] == pytest.approx(expected)
+    left, right, _ = room.model._corner_bounds(room.to_grid(src)[:2], room.to_grid(mic)[:2])
+    np.testing.assert_allclose(left + right, expected)
+
+
 def test_shortest_path_around_wall_end():
     occ = np.zeros((20, 20), np.uint8)
     occ[0], occ[-1], occ[:, 0], occ[:, -1] = 1, 1, 1, 1
@@ -1477,9 +1496,9 @@ def test_higher_orders_share_corner_search(monkeypatch):
         limits.append(limit)
         return pairs(limit, active)
 
-    def collect_distances(point):
+    def collect_distances(point, *, use_numba):
         points.append(tuple(point))
-        return distances(point)
+        return distances(point, use_numba=use_numba)
 
     monkeypatch.setattr(model, "_pairs", collect_pairs)
     monkeypatch.setattr(room.geometry, "corner_distances", collect_distances)
