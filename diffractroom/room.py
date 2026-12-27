@@ -324,6 +324,9 @@ class Room:
         (``double_diffraction="utd"``).
     use_numba : bool, optional
         Compiled path search and response grid interpolation. Enabled by default when Numba is installed.
+    blend_shadow_boundaries : bool, optional
+        In hybrid mode, use UTD near a shadow boundary to reduce abrupt changes
+        as a single diffraction path appears or disappears. Default False.
     btm_grid_hz : float, optional
         Set a common BTM integration grid for separate frequency sweeps. The grid uses
         the higher of this value and the highest frequency in each sweep.
@@ -366,7 +369,7 @@ class Room:
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
                  backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
                  wall_reflection="plane", match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
-                 **params):
+                 blend_shadow_boundaries=False, **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -391,6 +394,10 @@ class Room:
         self._source_tol = GRAZE + self._coord_tol
         self.preset = preset
         self.params = _presets.resolve(preset, **params)
+        if not isinstance(blend_shadow_boundaries, (bool, np.bool_)):
+            raise ValueError("blend_shadow_boundaries must be a boolean")
+        if blend_shadow_boundaries and self.params["double_diffraction"] != "hybrid":
+            raise ValueError("blend_shadow_boundaries requires double_diffraction='hybrid'")
         self.geometry = Geometry(occ, cell)
         if len(self.geometry.corners) > 1000:
             warnings.warn(f"Path search may be slow with {len(self.geometry.corners)} diffraction edges. "
@@ -398,7 +405,8 @@ class Room:
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
                            btm_kernel=btm_kernel, sound_speed=sound_speed, wall_reflection=wall_reflection,
                            match_reflection_order=match_reflection_order, reflected_triples=reflected_triples,
-                           btm_grid_hz=btm_grid_hz, **_presets.model_kwargs(self.params))
+                           btm_grid_hz=btm_grid_hz, blend_shadow_boundaries=blend_shadow_boundaries,
+                           **_presets.model_kwargs(self.params))
         self._lock = threading.RLock()
 
     def __getstate__(self):

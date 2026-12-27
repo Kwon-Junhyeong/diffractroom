@@ -19,7 +19,8 @@ from .presets import _image_order
 _COMPONENTS = ("spec", "d1", "d2", "d3", "d4")
 FC_WEIGHT = 550.0                     # Face weighting frequency (Hz)
 SB_FADE = math.radians(10.0)          # Shadow boundary fade (rad)
-UTD_GRAZING = math.sin(math.radians(1.))  # One angular interval of the impedance table
+GRAZING_ANGLE = math.radians(1.)           # One angular interval of the impedance table
+UTD_GRAZING = math.sin(GRAZING_ANGLE)
 
 
 def _smoothstep(t):
@@ -168,6 +169,8 @@ class Model:
         shorter than btm_near, UTD for the others; False: UTD for every pair and no third- or fourth-order paths.
     btm_near : float, optional
         Middle leg below which a pair is integrated by BTM, m.
+    blend_shadow_boundaries : bool, optional
+        Blend BTM pairs into UTD near incident shadow boundaries.
     btm_span : float, optional
         Half length of the edge integration around the stationary points, m.
     btm_ppw : float, optional
@@ -219,7 +222,8 @@ class Model:
                  btm_near=3.0, btm_span=4.0, btm_ppw=8.5, btm_margin=3.0, order3=True, mod3=1, d3_far=3.0,
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
                  btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane",
-                 match_reflection_order=False, reflected_triples=False, btm_grid_hz=None):
+                 match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
+                 blend_shadow_boundaries=False):
         if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
             raise ValueError("wall_reflection must be 'plane' or 'spherical'")
         self.wall_reflection = wall_reflection
@@ -232,6 +236,11 @@ class Model:
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
         self.btm, self.btm_near, self.btm_span = bool(btm), btm_near, btm_span
+        if not isinstance(blend_shadow_boundaries, (bool, np.bool_)):
+            raise ValueError("blend_shadow_boundaries must be a boolean")
+        if blend_shadow_boundaries and not self.btm:
+            raise ValueError("blend_shadow_boundaries requires BTM pairs")
+        self.blend_shadow_boundaries = bool(blend_shadow_boundaries)
         self.btm_ppw, self.btm_margin = btm_ppw, btm_margin
         if btm_grid_hz is not None:
             if (isinstance(btm_grid_hz, (bool, np.bool_)) or np.ndim(btm_grid_hz) != 0
@@ -290,6 +299,7 @@ class Model:
     def __setstate__(self, state):
         self.wall_reflection = "plane"
         self.btm_grid_hz = None
+        self.blend_shadow_boundaries = False
         self.match_reflection_order = False
         self.reflected_triples = False
         self.__dict__.update(state)
@@ -1185,12 +1195,21 @@ class Model:
             s1, s2, s3 = (np.hypot(h, dzr * h / Hh) for h in (h1, h2, h3))
             sinb = Hh / np.hypot(Hh, dzr)
             kd = Pz(kinds[:, None], m.shape)
+            if self.blend_shadow_boundaries:
+                # Match the single-edge UTD transition at either incident shadow boundary.
+                gap = np.minimum(np.abs(np.abs(pa - pap) - np.pi), np.abs(np.abs(pb - pbp) - np.pi))
+                t = _smoothstep((gap - GRAZING_ANGLE) / (SB_FADE - GRAZING_ANGLE))
+                mix = Pz(np.where(kinds > 0, t, 0.)[:, None], m.shape)
+                use_utd, mb = mix < 1, m & (mix > 0)
+            else:
+                mix = None
+                use_utd, mb = kd == 0, m & (kd > 0)
             remaining = None
             if self.match_reflection_order:
                 orders = np.array([len(a.walls) + len(b.walls) + len(c.walls) for _, _, a, b, c in d2])
                 remaining = Pz((self.pf.max_order - orders)[:, None], m.shape)
             for shared in (True, False):
-                mu = m & (kd == 0) & (along[:, None] == shared)
+                mu = m & use_utd & (along[:, None] == shared)
                 if preview or not mu.any():
                     continue
                 x, y, z = s1[mu], s2[mu], s3[mu]
@@ -1212,8 +1231,9 @@ class Model:
                 gain, factors = wall_factors(C, sinb, s1 + s2 + s3, mu, pair)
                 amp = w[:, None] * gain * zfac(sinb)
                 spread = 1 / np.sqrt(x * y * z * (x + y + z))
+                if mix is not None:
+                    spread *= 1 - mix[mu]
                 parts["d2"] += phase_sum(amp[mu] * spread, x + y + z, factors, **reduction(d2, ends, mu))
-            mb = m & (kd > 0)
             if mb.any():
                 r = w[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
@@ -1232,6 +1252,8 @@ class Model:
                     left = remaining[mb]
                     weight[shared & (left == 0)] = 1.0
                     weight[shared & (left == 1)] = 2.0 / 3.0
+                if mix is not None:
+                    weight *= mix[mb]
                 cols.append(weight * r[mb])
                 faces = btm_faces
                 if self.xi is not None and not preview:

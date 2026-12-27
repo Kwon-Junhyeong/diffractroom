@@ -1015,6 +1015,51 @@ def test_btm_pair_reciprocity(shared, order):
     assert np.max(np.abs(h - transfer(mic, src))) < 1e-3 * np.max(np.abs(h))
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("order", [None, 1])
+def test_hybrid_shadow_blend(shared, order):
+    pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    if shared:
+        occ[20:, 3:5] = 1
+        src, edge, angle, limit = [.24, 4.55, 1.7], (1., 4.), 0., 1.95
+    else:
+        occ[18:, :3] = 1
+        occ[:21, 7:] = 1
+        src, edge, angle, limit = [.24, 3.5, 1.7], (1.4, 4.2), np.arctan2(.6, .8), 2.23
+    f = [90., 120., 250., 510., 1000., 1540.]
+    offsets = np.array([-12., -5., -.0001, 0., .0001, 5., 12.])
+    mics = np.tile([edge[0] + .4, edge[1], .65], (len(offsets), 1))
+    mics[:, 1] += .4 * np.tan(angle + np.radians(offsets))
+
+    def paths(mode, blend=False, array=mics):
+        room = Room(occ, cell=.2, height=3.4, xi=2., device="cpu", use_numba=False, floor_ceiling_order=None,
+                    third_order=False, fourth_order=False, match_reflection_order=order is not None,
+                    max_reflections=4 if order is None else order, diffraction_reflections=0,
+                    double_diffraction=mode, blend_shadow_boundaries=blend)
+        return room.prepare(src, array, lmax=limit)
+
+    blended = paths("hybrid", True)
+    h, stats = blended.transfer(f, channel_batch=7, profile=True)
+    assert stats["integration"] == blended.estimate(f, channel_batch=7)["integration"]
+    assert paths("hybrid", True, mics[2:5]).estimate(f)["integration"]["btm2"]["points"] == 0
+    assert np.max(np.abs(h[2] - h[4])) < 2e-5 * np.max(np.abs(h[3]))
+    np.testing.assert_allclose(h, blended.transfer(f, block_size=2), atol=1e-11)
+    btm = paths("btm").transfer(f)
+    utd = paths("utd").transfer(f)
+    t = np.array([1., 4 / 9, 0., 0., 0., 4 / 9, 1.])[:, None]
+    w = t * t * (3 - 2 * t)
+    np.testing.assert_allclose(h, w * btm + (1 - w) * utd, atol=1e-11)
+
+
+def test_shadow_blend_requires_hybrid():
+    for mode in ("utd", "btm"):
+        with pytest.raises(ValueError, match="hybrid"):
+            Room(l_room(), double_diffraction=mode, blend_shadow_boundaries=True)
+    with pytest.raises(ValueError, match="boolean"):
+        Room(l_room(), blend_shadow_boundaries=1)
+
+
 @pytest.mark.parametrize("xi", [2., 18.])
 def test_btm_pair_across_face_extension(xi):
     pytest.importorskip("torch")
@@ -1763,7 +1808,7 @@ def test_restore_prepared_paths_with_missing_options():
     f = [300., 500.]
     ref = paths.transfer(f)
     for key in ("match_reflection_order", "reflected_triples", "wall_reflection", "btm_grid_hz",
-                "_length_tol", "_accumulate_triple"):
+                "blend_shadow_boundaries", "_length_tol", "_accumulate_triple"):
         delattr(paths._room.model, key)
     loaded = pickle.loads(pickle.dumps(paths))
     assert loaded.estimate(f)["integration"]["btm2"]["points"] > 0

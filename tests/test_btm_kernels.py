@@ -460,6 +460,25 @@ def test_triple_integral(integral, limit):
         assert np.max(abs(row - target)) < tol * np.max(abs(target))
 
 
+def test_shadow_blend_with_mixed_channels(integral):
+    device, name, dt, tol = integral
+    occ = np.zeros((40, 20))
+    occ[18:, :3] = 1
+    occ[:21, 7:] = 1
+    opts = dict(cell=.2, xi=2., use_numba=False, blend_shadow_boundaries=True, height=3.4,
+                match_reflection_order=True, max_reflections=1, diffraction_reflections=0,
+                floor_ceiling_order=None, third_order=False, fourth_order=False)
+    src = [.24, 3.5, 1.7]
+    mics = [[1.8, y, .65] for y in (4.5, 4.55, 4.25)]
+    f = [90., 250., 510., 1000.]
+    paths = Room(occ, device=device, btm_kernel=name, **opts).prepare(src, mics, lmax=2.23)
+    ref = Room(occ, device="cpu", **opts).transfer(src, mics, f, lmax=2.23)
+    data, stats = paths.transfer(f, dtype=dt, profile=True, channel_batch=3, block_size=2)
+    assert stats["integration"] == paths.estimate(f, channel_batch=3)["integration"]
+    assert stats["btm_blocks"][name] > 0
+    assert np.max(abs(data - ref)) < tol * np.max(abs(ref))
+
+
 def test_reflected_triple_blocks(integral):
     device, name, dt, tol = integral
     occ = np.zeros((80, 84))
