@@ -3,16 +3,17 @@ import threading
 import weakref
 from collections import OrderedDict, deque, namedtuple
 from concurrent.futures import Future
-from functools import partial
+from functools import lru_cache, partial
 from time import perf_counter
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.fft import irfft, next_fast_len, rfft
+from scipy.signal import convolve
 
 from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _recording_alignment, _check_method,
                            _copy_overlap, _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
-                           _shared_indices)
+                           _shared_indices, _arrival_window, _delay_kernel, _TAPS)
 from .floorplan import _whole
 from .room import MicArray, _batch_size, _check_directivity, _measurement, _mic_input, _positive
 
@@ -188,6 +189,53 @@ def _check_channels(sources, count):
             sample = s["measured"][0]
             if isinstance(sample, _ChannelSamplers) and len(sample.grids) != count:
                 raise ValueError("provide one response grid per microphone")
+
+
+@lru_cache(maxsize=1)
+def _delay_filters():
+    phases = np.linspace(-.5, .5, 4097)
+    return _delay_kernel(np.ones_like(phases), phases, 1)[1]
+
+
+def _move_arrival(out, signal, h, centre, radius, shift, gain):
+    pad = _TAPS[-1]
+    a = int(np.floor(min(0., shift.min()))) - pad
+    b = int(np.ceil(max(0., shift.max()))) + pad
+    start = max(0, int(np.ceil(centre - radius)))
+    stop = min(len(h), int(np.floor(centre + radius)) + 1)
+    if start >= stop:
+        return
+    window = _arrival_window(np.arange(start, stop) - centre, radius)
+    early = h[start:stop] * window
+    if not early.any():
+        return
+    bank = _delay_filters()
+    whole = np.rint(shift).astype(np.intp)
+    phase = np.rint((shift - whole + .5) * (len(bank) - 1)).astype(np.intp)
+    x = signal[len(h) - stop + a:len(signal) - start + b]
+    y = convolve(x, early, mode="valid")
+    frames = sliding_window_view(y, len(_TAPS))
+    for first in range(0, len(out), 1024):
+        sl = slice(first, first + 1024)
+        rows = first + np.arange(len(out[sl])) + whole[sl] - a - pad
+        moved = np.einsum("ij,ij->i", frames[rows], bank[phase[sl]])
+        out[sl] += gain[sl] * (moved - y[first - a:first - a + len(rows)])
+
+
+def _move_recordings(out, signal, old, new, alignment):
+    travel, offset, radius = alignment
+    before = travel(old.microphones) + offset
+    after = travel(new.microphones) + offset
+    n = out.shape[1]
+    w = (np.arange(n) + .5) / n
+    for i, (left, right) in enumerate(zip(before, after)):
+        if left == right:
+            continue
+        delta = right - left
+        _move_arrival(out[i], signal, old.h[i], left, radius, -w * delta, 1 - w)
+        _move_arrival(out[i], signal, new.h[i], right, radius, (1 - w) * delta, w)
+
+
 
 
 class _BlockMix:
@@ -539,7 +587,7 @@ class Auralizer:
         self._add(name, position, signal, loop, pattern=_PatternKey(source_directivity))
 
     def add_measured_source(self, name, position, signal, grid, *, loop=True, method="linear", align=False,
-                            sound_speed=None, time_offset=0., half_width=.002):
+                            sound_speed=None, time_offset=0., half_width=.002, variable_delay=False):
         """Play a signal through recordings made with a fixed source.
 
         Parameters
@@ -563,6 +611,11 @@ class Auralizer:
         sound_speed, time_offset, half_width : float, optional
             Propagation speed in m/s, recording offset and window radius in seconds.
             Used only with align=True, as in ResponseGrid.sample_aligned.
+        variable_delay : bool, optional
+            Vary the first arrival delay linearly within each playback block.
+            Requires align=True and 16 samples beyond both ends of the
+            arrival window. Choose half_width to isolate the moving arrival.
+            Reflections inside this window move with it. Later samples crossfade as usual.
 
         Notes
         -----
@@ -585,6 +638,10 @@ class Auralizer:
             raise ValueError(f"recorded responses must have {self.n_rir} samples at {self.fs} Hz")
         if not isinstance(align, (bool, np.bool_)):
             raise ValueError("align must be a boolean")
+        if not isinstance(variable_delay, (bool, np.bool_)):
+            raise ValueError("variable_delay must be a boolean")
+        if variable_delay and not align:
+            raise ValueError("variable_delay requires align=True")
         pos = _position(position)
         if self.room is not None:
             self.room._check(pos, "source")
@@ -605,6 +662,9 @@ class Auralizer:
         else:
             sample = partial(grid.sample, method=method, room=self.room, return_indices=True)
         self._add(name, pos, signal, loop, sample)
+        if variable_delay:
+            _delay_filters()
+            self._src[name]["variable_delay"] = arrival
 
     def _add(self, name, position, signal, loop, sample=None, pattern=None):
         sig = _measurement(signal, "signal")
@@ -1403,6 +1463,7 @@ class Auralizer:
         updates, requests = [], []
         recordings = self._prepare_block()
         mix = _BlockMix(self.n_rir, n, len(self._mics))
+        correction = None
         for name, s in self._src.items():
             if "measured" in s:
                 current = recordings[name]
@@ -1426,11 +1487,19 @@ class Auralizer:
                 cached = s["spectrum"] if self._mix_shape == mix.shape else None
                 spectrum = mix.add(buf, current.response, previous, cached)
             if previous is not None:
+                if "variable_delay" in s:
+                    if correction is None:
+                        correction = np.zeros_like(out)
+                    _move_recordings(correction, buf, previous.response, current.response, s["variable_delay"]())
                 # response(previous=True) needs the pose and paths after the fade.
                 previous = previous._replace(response=previous.response._replace(h=None, delays=None))
             hist = buf[n:] if mix.retain else buf[n:].copy()
             updates.append((s, cursor, hist, previous, current, running, pending, spectrum if mix.retain else None))
         mix.write(out)
+        if correction is not None:
+            out += correction
+            if not np.isfinite(out).all():
+                raise FloatingPointError("nonfinite output. Reduce the signal level or response gain")
         self._store_recordings(recordings)
         self._mix_shape = mix.shape
         for s, cursor, hist, previous, current, running, pending, spectrum in updates:
@@ -1712,6 +1781,13 @@ class Auralizer:
         if response is None:
             if self.room is not None:
                 self._check_pose(s["pos"])
+            if "variable_delay" in s:
+                travel, offset, radius = s["variable_delay"]()
+                centre = travel(self._mics) + offset
+                margin = radius + _TAPS[-1]
+                if not np.all((centre >= margin) & (centre <= self.n_rir - 1 - margin)):
+                    raise ValueError("variable_delay needs 16 samples on each side of the arrival window. "
+                                     "Reduce half_width or pad the recordings and adjust time_offset")
             h, indices = sample(self._sample_positions)
             response = _Response(h, s["pos"], self._mics, None, interpolated=bool(np.any(indices < 0)),
                                  token=key, recording_indices=indices)
