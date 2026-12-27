@@ -748,8 +748,9 @@ def _mix_rows(h, rows, weights, out):
 
 
 def _weighted_sum(h, rows, weights, out):
-    if 1 < rows.shape[1] <= _POINT_NEIGHBOURS and (len(out) == 1 or h.shape[1] >= 4096):
-        # Reuse one buffer instead of gathering every neighbour for each microphone.
+    single = len(out) == 1 and 1 < rows.shape[1] <= _POINT_NEIGHBOURS and h.shape[1] > 1 and out.nbytes <= 1 << 20
+    # Keep the reduction order for batches with more than two neighbours.
+    if single or (rows.shape[1] == 2 and h.shape[1] >= 4096):
         temp = np.empty(min(h.shape[1], 32768))
         for y, indices, gains in zip(out, rows, weights):
             for start in range(0, len(y), len(temp)):
