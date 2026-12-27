@@ -1031,6 +1031,24 @@ def test_reflected_triples_at_a_wall_step():
     assert not Room(occ, reflected_triples=True, third_order_far=.08, **options).paths(src, mics[0])["d3"]
 
 
+def test_absorbing_wall_step_near_grazing():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    src = [.425, .68, 1.25]
+    mics = [[1.175, .84 + dy, 1.25] for dy in (-1e-6, 1e-6)]
+    f = np.arange(500., 1501., 250.)
+    room = Room(occ, cell=.02, xi=8., wall_reflection="spherical", reflected_triples=True,
+                btm_span=.65, btm_ppw=6, device="cpu", max_length=1.31)
+    forward = room.transfer(src, mics, f, components=True, channel_batch=2)
+    for i, mic in enumerate(mics):
+        reverse = room.transfer(mic, src, f, components=True)
+        for name in ("d2", "d3"):
+            a, b = forward[name][i], reverse[name][0]
+            assert np.linalg.norm(a - b) < .02 * np.linalg.norm(b)
+
+
 def test_reflected_triples_distance_threshold():
     pytest.importorskip("torch")
     occ = np.zeros((80, 84))

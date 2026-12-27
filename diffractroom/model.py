@@ -700,10 +700,12 @@ class Model:
         ph, php = np.asarray(ph, float), np.asarray(php, float)
         if self.xi is None:
             return ph
-        at = np.minimum(np.abs(ph - np.pi), np.abs(ph - 0.5 * np.pi)) < 1e-4
         gap = np.min([np.abs(np.abs(ph - php) - np.pi), np.abs(ph + php - np.pi), np.abs(ph + php - 2 * np.pi)], 0)
         near = np.where(np.abs(ph - np.pi) < 1.0, np.pi, 0.5 * np.pi)
-        return np.where(at & (gap > 1e-7), near + np.minimum(1e-4, 0.01 * gap), ph)
+        offset = np.minimum(1e-4, 0.01 * gap)
+        # Preserve the side of the boundary and leave resolved angles alone.
+        move = (gap > 1e-7) & (np.abs(ph - near) < offset)
+        return np.where(move, near + np.copysign(offset, ph - near), ph)
 
     def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
         """Return the two impedance factors per edge (A1, A2, B1, B2) for the three 3D legs."""
