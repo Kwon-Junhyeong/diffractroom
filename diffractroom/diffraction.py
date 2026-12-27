@@ -248,16 +248,16 @@ def _beta_terms(th_s, th_r, p, q, r0, rn):
     return np.stack(num, 1), np.stack(den, 1), phi * h / NU_W
 
 
-def _beta(num, den, e, split=False):
+def _beta(num, den, e, reflected=None):
     """beta at the points e = x - 1 >= 0 from num, den [..., 4] of _beta_terms, with cosh(nu eta) - cos(ph) =
     2 sinh^2(nu eta / 2) + 2 sin^2(ph / 2), which keeps its digits near x = 1."""
     torch = require_torch()
     eta = torch.log1p(e + torch.sqrt(e * (e + 2.0)))                     # arcosh(1 + e)
     sh = 2.0 * torch.sinh(0.5 * NU_W * eta) ** 2
-    if split:
-        terms = [num[..., i] / (sh + den[..., i]) for i in range(4)]
-        return terms[1] + terms[2], terms[0] + terms[3]
-    return sum(num[..., i] / (sh + den[..., i]) for i in range(4))
+    total = sum(num[..., i] / (sh + den[..., i]) for i in range(4))
+    if reflected is None:
+        return total
+    return total, reflected[:, 0] / (sh + den[:, 0]) + reflected[:, 1] / (sh + den[:, 3])
 
 
 def _refinement(widths, dz):
@@ -453,8 +453,9 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
                   record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None, grid_hz=None):
     """Sum second-order BTM responses with frequency weights into a complex tensor [F].
 
-    Each item has the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
-    face_order limits the number of reflected edge terms per item.
+    Each item starts with the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
+    face_order limits the number of reflected edge terms per item. For impedance
+    wedges, four optional columns give the reflection factors in face order.
     channel_ends gives cumulative row counts for separate sums and refinement depths.
     record(slice, values) receives each weighted block before summation.
     """
@@ -550,6 +551,24 @@ def _first_edge_grid(u, dz, span, depth, blend, projection):
     return nodes, w * _taper(nodes, span)
 
 
+def _pair_terms(it, edge, order):
+    lo = 5 + 2 * edge
+    angles = it[:, lo], it[:, lo + 1]
+    distances = it[:, edge], it[:, edge + 1]
+    j = 10 + 2 * edge
+    if order is None:
+        return (*_beta_terms(*angles, *distances, it[:, j], it[:, j + 1]), None)
+    num, den, width = _beta_terms(*angles, *distances, 1., 1.)
+    # Columns 0 and 3 contain the sum of the two angles. Remove only the
+    # reflected field, keeping the regular impedance correction on each edge.
+    r = j + 4 if it.shape[1] == 18 else j
+    reflected = num[:, [0, 3]] * it[:, [r + 1, r]]
+    num *= it[:, [j + 1, j, j + 1, j]]
+    num[np.ix_(order == 0, [0, 3])] -= reflected[order == 0]
+    reflected[order != 1] = 0.
+    return num, den, width, reflected
+
+
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
                 sound_speed=C_SOUND, face_order=None, grid_hz=None):
     """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
@@ -576,13 +595,8 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
         if lcut is not None:
             t1 = np.minimum(t1, lcut / sound_speed)
         nloc = int(np.max(t1 - t0, where=active, initial=0.0) / dtb) + 3
-    nA, cA, wA = _beta_terms(it[:, 5], it[:, 6], it[:, 0], it[:, 1], it[:, 10], it[:, 11])
-    nB, cB, wB = _beta_terms(it[:, 7], it[:, 8], it[:, 1], it[:, 2], it[:, 12], it[:, 13])
-    if face_order is not None:
-        # The first and last beta terms contain the sum of the two angles.
-        no_reflection = np.flatnonzero(face_order == 0)
-        for num in (nA, nB):
-            num[np.ix_(no_reflection, [0, 3])] = 0.
+    nA, cA, wA, rA = _pair_terms(it, 0, face_order)
+    nB, cB, wB, rB = _pair_terms(it, 1, face_order)
     wA = wA * (it[:, 0] + it[:, 1]) / it[:, 0]                   # for fixed z1, along z2
     # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
     wA[~active] = wB[~active] = np.inf
@@ -637,12 +651,12 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                 ir = cache.get(key)
             if ir is None:
                 # The product of reflected terms needs two reflections at the edges.
-                both = None
+                excluded = None
                 if face_order is not None and np.any(face_order[g] == 1):
-                    both = (face_order[g] >= 2).astype(float)
+                    excluded = np.column_stack((rA[g], rB[g]))
                 scale = rows[:, 0] / (rows[:, 0] + rows[:, 1]) if project_first else None
                 ir = block(rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
-                           depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed, both=both,
+                           depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed, excluded=excluded,
                            outer=_first_edge_grid(u, dz, span, first, blend[g], scale))
                 if cache is not None and ir is not None:
                     cache.put(key, ir)
@@ -700,16 +714,16 @@ def _grid_rows(it, steps, on, K):
 
 
 def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, accumulate,
-                both=None, outer=None):
+                excluded=None, outer=None):
     """Pack the geometry, gain and four numerator and denominator pairs per edge into one row per path."""
     torch = require_torch()
     n, count = len(it), len(u)
     first_u, first_tap = (u[None], tap[None]) if outer is None else outer
     points = first_u.shape[1] * (count + 4 * K)
-    if u.is_cuda and (n * max(points, nloc, 23) >= 2 ** 31 or points > 65535 * 256):
-        return _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, both, outer)
+    if u.is_cuda and (n * max(points, nloc, 26) >= 2 ** 31 or points > 65535 * 256):
+        return _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, excluded, outer)
     columns = (it[:, :5], it[:, 9], *beta)
-    p = np.column_stack(columns if both is None else (*columns, both))
+    p = np.column_stack(columns if excluded is None else (*columns, excluded))
     p = torch.as_tensor(np.ascontiguousarray(p), dtype=u.dtype, device=u.device)
     p[:, 5] *= NU_W ** 2 / (16 * math.pi ** 2)
     grid = None
@@ -740,7 +754,7 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     return ir
 
 
-def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, both=None, outer=None):
+def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, excluded=None, outer=None):
     """Binned second-order BTM impulse responses [n, nloc] of the items it (time from t0 [n]), or None when every
     point is cut. beta: num, den of edge A and of edge B (_beta_terms); steps, on, K: the refined grids of z2 around
     the lines x_A = 1 and x_B = 1 (_refinement)."""
@@ -778,11 +792,11 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     eA = (rS * DA[keep]) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)
     eB = ((rR + d0) * DB[keep]) ** 2 / ((d * l + b * c + d0 * rR) * d0 * rR)
     gain = NU_W ** 2 / (16 * math.pi ** 2) * itt[bi, 9]
-    if both is not None:
-        va, ra = _beta(nA[bi], cA[bi], eA, split=True)
-        vb, rb = _beta(nB[bi], cB[bi], eB, split=True)
-        include = torch.as_tensor(both, dtype=dt, device=device)[bi]
-        product = gain * (va * (vb + rb) + ra * (vb + include * rb))
+    if excluded is not None:
+        reflected = torch.as_tensor(excluded, dtype=dt, device=device)[bi]
+        va, ra = _beta(nA[bi], cA[bi], eA, reflected[:, :2])
+        vb, rb = _beta(nB[bi], cB[bi], eB, reflected[:, 2:])
+        product = gain * (va * vb - ra * rb)
     else:
         product = gain * _beta(nA[bi], cA[bi], eA) * _beta(nB[bi], cB[bi], eB)
     amp = product / (m * d * l) * w[keep]

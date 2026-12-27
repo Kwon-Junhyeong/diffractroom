@@ -776,15 +776,18 @@ class Model:
         move = (gap > 1e-7) & (np.abs(ph - near) < offset)
         return np.where(move, near + np.copysign(offset, ph - near), ph)
 
-    def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
-        """Return the two impedance factors per edge (A1, A2, B1, B2) for the three 3D legs."""
+    def _ordered_faces(self, *args):
+        return self.btm_faces(*args, reflections=True)
+
+    def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR, *, reflections=False):
+        """Return two factors per edge and, if requested, the four plane-wave reflection factors."""
         tS, tA, tB, tR, sinb = (np.asarray(v, float) for v in (tS, tA, tB, tR, sinb))
         if self.xi is None or _estimating():
             one = np.ones_like(tS)
-            return one, one, one, one
+            return (one,) * (8 if reflections else 4)
         eta = 1.0 / (self.xi * np.maximum(sinb, 1e-3))
         z = np.zeros_like(tS)
-        out = []
+        out, reflected = [], []
         for php, ph, ci, si, so in ((tS, tA, ca, sS, s0), (tB, tR, cb, s0, sR)):
             W0, Wn = self.edge_weights(ph, php, sinb, ci, si, so)
             Taa = impedance.tpm_T(ph, php, eta, eta)
@@ -796,7 +799,13 @@ class Model:
             for i in (0, 1):
                 T = (1 - W0) * (1 - Wn) + W0 * (1 - Wn) * Ta0[i] + (1 - W0) * Wn * Tan[i] + W0 * Wn * Taa[i]
                 out.append(1 + fade * (T - 1))
-        return tuple(out)
+            if reflections:
+                # The regular impedance correction belongs to the edge even when a reflection is excluded.
+                for project, weight in ((np.sin, W0), (np.cos, Wn)):
+                    normal = si * np.abs(project(php)) + so * np.abs(project(ph))
+                    r = self._refl_np(sinb * normal / (si + so))
+                    reflected.append(1 + fade * weight * (r - 1))
+        return tuple(out + reflected)
 
     def _face_functions(self, cache):
         functions = self.utd_faces, self.btm_faces, self._spherical_faces
@@ -1168,22 +1177,24 @@ class Model:
                     cols.append(Pz(x[:, None], m.shape)[mb])
                 shared = kd[mb] == 2
                 weight = np.where(shared, 0.5, 1.0)
-                if remaining is not None and self.xi is None:
-                    # The two single-reflection terms coincide along a rigid shared face.
+                if remaining is not None:
+                    # Count coincident paths along a shared face once.
                     left = remaining[mb]
                     weight[shared & (left == 0)] = 1.0
                     weight[shared & (left == 1)] = 2.0 / 3.0
                 cols.append(weight * r[mb])
-                cols += list(btm_faces(cols[5], cols[6], cols[7], cols[8], sinb[mb],
-                                       Pz(cA[:, None], m.shape)[mb], Pz(cB[:, None], m.shape)[mb],
-                                       s1[mb], s2[mb], s3[mb]))
+                faces = btm_faces
+                if remaining is not None and self.xi is not None and np.any(remaining[mb] < 2):
+                    faces = self._ordered_faces if cache is None else partial(cache.face_terms, self._ordered_faces)
+                cols.extend(faces(*cols[5:9], sinb[mb], Pz(cA[:, None], m.shape)[mb],
+                                  Pz(cB[:, None], m.shape)[mb], s1[mb], s2[mb], s3[mb]))
                 cols.append(Pz(noref[:, None], m.shape)[mb].astype(float))
                 btm_rows = np.stack(cols, 1)
         if len(btm_rows):
-            # Column 14 is zero for paths with wall reflections and one otherwise.
+            # The last column distinguishes paths with and without wall reflections.
             for flag in (0.0, 1.0):
-                keep = btm_rows[:, 14] == flag
-                sub = btm_rows[keep, :14]
+                keep = btm_rows[:, -1] == flag
+                sub = btm_rows[keep, :-1]
                 if len(sub):
                     options = dict(dtype=dt, lcut=lc, ppw=self.btm_ppw, kernel=self._accumulate,
                                    cache=cache, sound_speed=self.sound_speed, grid_hz=grid_hz,

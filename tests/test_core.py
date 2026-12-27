@@ -862,6 +862,58 @@ def test_btm2_reflected_terms(kernel):
                                          channel_ends=np.arange(1, 5), chunk=2, **opts)
     np.testing.assert_allclose(grouped.numpy(), np.array([.25, .75, 1., 1.])[:, None] * full, atol=1e-12)
 
+    # Each plane-wave reflection contributes half the face factor at zero incidence.
+    faces = np.tile([.6, .6, .8, .8], (4, 1))
+    grouped = diffraction.btm2_weighted(np.column_stack((items, faces)), f, .5, "cpu", None,
+                                         face_order=order, channel_ends=np.arange(1, 5), **opts)
+    scale = np.array([.7 * .6, 1. - .3 * .4, 1., 1.])
+    np.testing.assert_allclose(grouped.numpy(), scale[:, None] * full, atol=1e-12)
+
+
+@pytest.mark.parametrize("order", [0, 1])
+def test_doorway_at_face_extension(monkeypatch, order):
+    torch = pytest.importorskip("torch")
+    occ = np.zeros((60, 60))
+    occ[29, :27] = occ[29, 32:] = 1
+    room = Room(occ, cell=.2, height=2.5, device="cpu", xi=18., max_reflections=order,
+                diffraction_reflections=0, match_reflection_order=True, double_diffraction="btm",
+                btm_span=.9, btm_margin=0., btm_kernel="torch", third_order=False, fourth_order=False,
+                floor_ceiling_order=1, use_numba=False)
+    paths = room.prepare((4.5, 4.5, 1.4), [(3., 7.6, .2)], lmax=7.2)
+    original = model.Model._btm_out
+
+    def response(offset):
+        def shift(self, incident, outgoing):
+            angle = original(self, incident, outgoing)
+            return np.where((outgoing == np.pi) & (angle != outgoing), np.pi + offset, angle)
+
+        monkeypatch.setattr(model.Model, "_btm_out", shift)
+        return paths.transfer([130., 415., 805., 1150.], components=True, dtype=torch.float64)["d2"]
+
+    ref = response(1e-4)
+    assert np.linalg.norm(ref) > 1e-4
+    for offset in (1e-3, 1e-5):
+        assert np.linalg.norm(response(offset) - ref) < .01 * np.linalg.norm(ref)
+
+
+@pytest.mark.parametrize("order", [0, 1, 2])
+def test_shared_face_rigid_limit(order):
+    torch = pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+
+    def pair(xi):
+        room = Room(occ, cell=.2, height=2.5, device="cpu", xi=xi, max_reflections=order,
+                    diffraction_reflections=0, match_reflection_order=True, double_diffraction="btm",
+                    btm_span=.9, btm_margin=0., btm_kernel="torch", third_order=False, fourth_order=False,
+                    use_numba=False)
+        paths = room.prepare((.24, 4.35, 1.45), [(1.4, 4.35, 1.95)], lmax=1.75)
+        return paths.transfer([130., 415.], components=True, dtype=torch.float64)["d2"]
+
+    rigid = pair(None)
+    assert np.linalg.norm(rigid) > 1e-4
+    np.testing.assert_allclose(pair(1e10), rigid, rtol=1e-5)
+
 
 def test_shared_face_reflection_count():
     torch = pytest.importorskip("torch")

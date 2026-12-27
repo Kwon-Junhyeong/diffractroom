@@ -369,12 +369,15 @@ def test_projected_edge_grids(integral):
         assert np.linalg.norm(actual - expected) <= tol * np.linalg.norm(expected)
 
 
-def test_reflection_orders_at_two_edges(integral):
+@pytest.mark.parametrize("impedance", [False, True])
+def test_reflection_orders_at_two_edges(integral, impedance):
     device, name, dt, tol = integral
     items = np.array([[.6, .13, .5, 1.2, 1.28, 1.2, 2., .4, 3.31, 1., .83, .42, .97, .92],
                       [.8, .17, .9, .7, .35, 1.8, 1., .65, 1.05, .5, .4, .51, .67, .24],
                       [1., .3, 1.1, 1.3, 1.4, .3, 1.97, .52, 1.32, 1., .84, .74, .69, .63]])
     f = np.array([200., 600., 1100.])
+    if impedance:
+        items = np.column_stack((items, np.tile([.82, .75, .89, .93], (len(items), 1))))
     opts = dict(face_order=np.array([1, 2, 0]), channel_ends=np.arange(1, 4))
     reference = diffraction.btm2_weighted(items, f, 1., "cpu", None, dtype=torch.float64, **opts)
     kernel = diffraction._btm_kernel(name, device)

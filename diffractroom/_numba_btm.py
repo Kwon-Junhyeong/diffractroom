@@ -41,15 +41,14 @@ def _beta(p, e):
 
 
 @nb.njit(inline="always")
-def _beta_parts(p, e):
+def _beta_parts(p, e, r0, r3):
     sh = _beta_offset(e)
     a = p[4] + sh
     b = p[5] + sh
     c = p[6] + sh
     d = p[7] + sh
-    direct = (p[1] * c + p[2] * b) / (b * c)
-    reflected = (p[0] * d + p[3] * a) / (a * d)
-    return direct, reflected
+    total = (p[0] * b + p[1] * a) / (a * b) + (p[2] * d + p[3] * c) / (c * d)
+    return total, (r0 * d + r3 * a) / (a * d)
 
 
 @nb.njit(cache=True, error_model="numpy")
@@ -110,7 +109,7 @@ def _merge_line(u, base, a, b, off_a, off_b, on_a, on_b, dz, span, v, da, db, w)
 
 
 @nb.njit(parallel=True, cache=True, error_model="numpy")
-def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, both):
+def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, excluded):
     nodes, first, rows, ca, cb, off_a, off_b, on_a, on_b, span = grid
     uniform = len(first) == 0
     groups = len(p) if uniform else len(first) - 1
@@ -162,12 +161,12 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, b
                     length = m + leg + r
                     ea = (rs * diff_a) ** 2 / ((m * leg + a * b + rs * mid) * rs * mid)
                     eb = ((rr + mid) * diff_b) ** 2 / ((leg * r + b * c + mid * rr) * mid * rr)
-                    if both is None:
+                    if excluded is None:
                         amp = gain * _beta(pa, ea) * _beta(pb, eb) / (m * leg * r) * weight
                     else:
-                        va, ra = _beta_parts(pa, ea)
-                        vb, rb = _beta_parts(pb, eb)
-                        amp = gain * (va * (vb + rb) + ra * (vb + both[i] * rb)) / (m * leg * r) * weight
+                        va, ra = _beta_parts(pa, ea, excluded[i, 0], excluded[i, 1])
+                        vb, rb = _beta_parts(pb, eb, excluded[i, 2], excluded[i, 3])
+                        amp = gain * (va * vb - ra * rb) / (m * leg * r) * weight
                     lengths[k] = length
                     amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
                 # Bin updates can overlap. Keep them outside the vector loop.
@@ -200,7 +199,7 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
         parts = max(1, min(workers // math.gcd(workers, groups), u.shape[1] // 16, (8 << 20) // out.nbytes))
     bins = out if parts == 1 else np.zeros((len(p) * parts, out.shape[1]), dtype=out.dtype)
     _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), grid, speed, parts,
-                p[:, 22].numpy() if p.shape[1] == 23 else None)
+                p[:, 22:].numpy() if p.shape[1] == 26 else None)
     if parts > 1:
         bins.reshape(len(p), parts, -1).sum(axis=1, out=out)
 
