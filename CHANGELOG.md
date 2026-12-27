@@ -22,6 +22,7 @@ third digit does not.
 - Set a separate directivity function for each speaker with `Auralizer.add_source`.
 - Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
   Use one shared grid or a separate grid for each microphone.
+- Vary the first arrival delay within each block with `variable_delay=True`.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.
 - Compile interpolation and arrival alignment with `ResponseGrid(use_numba=True)`.

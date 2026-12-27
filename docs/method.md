@@ -769,6 +769,14 @@ the removal window moves towards that arrival. Once the delay difference reaches
 original arrival from appearing twice. Reflections within a selected window
 can also shift. Check the result against recordings at intermediate positions.
 
+During playback, `variable_delay=True` also adjusts the delay between successive
+microphone positions. Let $d_0$ and $d_1$ be the arrival times in samples.
+At sample $i$ of an $N$-sample block, $w=(i+1/2)/N$. The renderer shifts the
+windowed part of each response to $(1-w)d_0+wd_1$ before mixing the two
+contributions with weights $1-w$ and $w$. It uses a 33-tap Kaiser-windowed
+sinc with 4,096 fractional steps per sample. The rest of each response keeps
+its original delay. This assumes the delay varies linearly over the block.
+
 With `use_numba=True` on `ResponseGrid`, registration compiles the interpolation loops.
 The loops traverse each recorded response in time order and accumulate directly
 into the output. For fractional delays the compiled loop evaluates the Kaiser

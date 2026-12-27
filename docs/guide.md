@@ -324,6 +324,21 @@ responses at the two positions. The fade lasts one block,
 even after a large jump. `max_distance` limits spatial interpolation at each
 position. It does not limit movement between blocks.
 
+**Moving first arrival.** If a direct sound changes delay by half a period
+between blocks, the two signals can cancel during the fade. With `align=True`,
+set `variable_delay=True` to move the first arrival continuously through the
+block. The delay follows the line between the two endpoint delays. Use this
+only when the direct arrival follows the source distance. A reflection inside
+the window moves with the direct sound. Narrow `half_width` to separate them.
+
+Leave 16 samples before and after the alignment window at every microphone
+position. If you prepend zeros, add the length of the prefix in seconds to
+`time_offset`. The prefix also delays playback by that amount. Include all
+padding in `duration`. A position with too little space raises `ValueError`
+before playback advances.
+The extra filtering runs for each moving channel and can take longer than
+the block duration. Time the busiest part of the route before live playback.
+
 For large grids, `ResponseGrid(positions, responses, use_numba=True)` compiles the
 interpolation loops when you register the source. This requires Numba and float32
 or float64 recordings. Store each response contiguously along the time axis.
