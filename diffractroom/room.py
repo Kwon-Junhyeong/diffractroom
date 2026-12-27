@@ -1521,7 +1521,7 @@ class Room:
             Larger batches can reduce GPU transfers at the cost of more working memory.
         source_directivity : callable, optional
             Called with NumPy arrays of outgoing unit vectors (N, 3) in world axes and
-            frequencies (F,) in Hz. Return finite real or complex pressure gains, either
+            frequencies (F,) of at least 1 Hz. Return finite real or complex pressure gains, either
             a scalar, one value per direction (N,) or an array of shape (N, 1), (1, F)
             or (N, F). The default is omnidirectional. Each floor and ceiling image has
             its own direction. Edge integrals use the stationary path direction.

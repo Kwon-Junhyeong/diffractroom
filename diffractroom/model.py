@@ -967,6 +967,8 @@ class Model:
         zi, nzr = Z[:, 0], Z[:, 1]
         dzv = zr - zi
         if source_directivity is not None:
+            active = fa >= 1.
+            pattern_freqs = fa if active.all() else fa[active]
             # Odd reflection counts reverse the vertical direction at the source.
             rise = np.where(nzr % 2, -dzv, dzv)
         parts = {key: zeros(shape) for key in self.components}
@@ -997,7 +999,12 @@ class Model:
 
             def add(sl, matrix):
                 if source_directivity is not None:
-                    matrix *= TC(_source_gains(source_directivity, xy[ids[sl]], rise[images[sl]], fa))
+                    gain = _source_gains(source_directivity, xy[ids[sl]], rise[images[sl]], pattern_freqs)
+                    if len(pattern_freqs) != nf and gain.shape[-1] > 1:
+                        full = np.zeros((len(gain), nf), complex)
+                        full[:, active] = gain
+                        gain = full
+                    matrix *= TC(gain)
                 if collect is not None:
                     for i, values in zip(ids[sl], to_np(matrix), strict=True):
                         collect(group[i], values)

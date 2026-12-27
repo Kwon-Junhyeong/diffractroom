@@ -212,6 +212,24 @@ def test_invalid_frequency_values(bad):
         room.model.transfer(bad, s, m, {})
 
 
+def test_directivity_skips_frequencies_below_one_hz():
+    room = Room(np.zeros((10, 10)), max_reflections=0, use_numba=False, backend="numpy", double_diffraction="utd")
+    s, m = [.4, .4, 1.], [1.2, .4, 1.]
+    paths = room.prepare(s, m, lmax=1.)
+    freqs = np.array([0., 250., .5, 1., 500.])
+
+    def pattern(d, f):
+        assert np.all(f >= 1.)
+        return (1. + 1j * f)[None, :]
+
+    expected = paths.transfer(freqs) * (1. + 1j * freqs)
+    for size in (None, 1, 2, 3):
+        value = paths.transfer(freqs, block_size=size, source_directivity=pattern)
+        np.testing.assert_allclose(value, expected, atol=1e-12)
+    rows = paths.path_transfers(freqs, source_directivity=pattern)
+    np.testing.assert_allclose(sum(row["transfer"] for row in rows), expected, atol=1e-12)
+
+
 def test_reversed_directivity_gains():
     pytest.importorskip("torch")
     room = Room(np.zeros((10, 10)), device="cpu", use_numba=False, max_reflections=0)
