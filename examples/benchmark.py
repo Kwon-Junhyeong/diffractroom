@@ -73,6 +73,7 @@ def time_sweep(room, source, array, freqs, blocks, repeat, channel_batch=1):
             del response
             samples[size].append(dict(seconds=elapsed, threads_before=before, threads_after=thread_counts(),
                                       peak_cuda_bytes=peak, extra_cuda_bytes=peak - baseline if cuda else None,
+                                      channel_batches=info["channel_batches"],
                                       cache_bytes=info["peak_cache_bytes"], cache_hits=info["cache_hits"],
                                       face_cache_hits=info["face_cache_hits"], transforms=info["transforms"],
                                       btm_blocks=info["btm_blocks"], btm3_blocks=info["btm3_blocks"],

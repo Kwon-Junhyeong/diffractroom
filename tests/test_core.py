@@ -700,6 +700,20 @@ def five_bends():
     return occ, (.9, 1.3, 1.5), (6.5, 3.7, .3)
 
 
+def test_repeated_fifth_order_channel_uses_the_same_bins():
+    pytest.importorskip("torch")
+    occ, s, m = five_bends()
+    room = Room(occ, device="cpu", max_reflections=0, diffraction_reflections=0, floor_ceiling_order=1,
+                btm_span=.5, btm_ppw=4., use_numba=False, shortest_fifth=True)
+    plan = room.prepare(s, [m, (6.6, 3.8, .3), m, (.5, .5, .3)], lmax=10.)
+    f = [670., 170., 850., 435.]
+    size = plan.estimate(f, channel_batch=4)["bin_cache_bytes"]
+    h, stats = plan.transfer(f, channel_batch=4, block_size=2, cache_bytes=size - 1, profile=True)
+    assert stats["channel_batches"] == 1
+    assert stats["cache_hits"] > 0
+    np.testing.assert_allclose(h[0], h[2], atol=1e-14)
+
+
 def test_shortest_fifth_is_optional():
     occ, s, m = five_bends()
     with pytest.raises(ValueError, match="shortest_fifth"):

@@ -183,6 +183,7 @@ def test_frequency_sweep(tmp_path, monkeypatch):
         assert len(times) == 2 and 0 < block["transfer_s"] == np.median(times)
         assert block["warmup"]["seconds"] > 0
         for sample in [block["warmup"], *block["samples"]]:
+            assert sample["channel_batches"] >= 1
             assert sample["peak_cuda_bytes"] is None and sample["extra_cuda_bytes"] is None
             assert sample["threads_before"]["torch"] > 0 and sample["threads_after"]["torch"] > 0
             for key in ("transforms", "btm_blocks", "btm3_blocks", "integration"):

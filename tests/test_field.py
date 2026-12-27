@@ -139,6 +139,61 @@ def test_prepared_sweeps(backend, monkeypatch):
     assert not prepared.transfer([0., -1.]).any()
 
 
+@pytest.mark.parametrize("single", [False, True])
+def test_frequency_blocks_split_microphones_at_cache_limit(single):
+    torch = pytest.importorskip("torch")
+    dtype = torch.float32 if single else torch.float64
+    occ = np.zeros((40, 20))
+    occ[18:, :3] = 1
+    occ[:21, 7:] = 1
+    room = Room(occ, cell=.2, height=3.4, xi=18., device="cpu", use_numba=False, floor_ceiling_order=None,
+                btm_span=.4, third_order=False, fourth_order=False, match_reflection_order=True,
+                max_reflections=1, diffraction_reflections=0)
+    mics = [[1.8, y, .65] for y in (4.26, 4.55, 4.25, 4.41)]
+    paths = room.prepare([.24, 3.5, 1.7], mics, lmax=2.23)
+    f = [250., 400., 660., 500., 0., 250.]
+    full = paths.estimate(f, channel_batch=4, dtype=dtype)
+    half = paths.estimate(f, channel_batch=2, dtype=dtype)
+    limit = full["bin_cache_bytes"]
+    assert limit > half["bin_cache_bytes"] > 0
+
+    def pattern(directions, freqs):
+        return (1. + directions[:, 0, None]) * np.exp(1j * .001 * freqs)
+
+    opts = dict(dtype=dtype, source_directivity=pattern)
+    ref = paths.transfer(f, **opts)
+    for size, batches in ((limit, 1), (limit - 1, 2), (half["bin_cache_bytes"], 2), (1, 1), (0, 1)):
+        data, stats = paths.transfer(f, channel_batch=4, cache_bytes=size, profile=True, block_size=2, **opts)
+        assert stats["channel_batches"] == batches
+        assert stats["peak_cache_bytes"] <= size
+        if size > 1:
+            assert stats["cache_hits"] > 0
+            assert stats["integration"]["btm2"]["points"] == full["integration"]["btm2"]["points"]
+        else:
+            assert stats["cache_hits"] == 0
+        np.testing.assert_allclose(data, ref, atol=2e-6 if single else 1e-13)
+    _, stats = paths.transfer([0., .5, 660., 0.], channel_batch=4, cache_bytes=limit - 1,
+                              profile=True, block_size=1, **opts)
+    assert stats["channel_batches"] == 1 and stats["peak_cache_bytes"] == 0
+
+
+def test_cache_empty_quadrature():
+    pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    room = Room(occ, device="cpu", use_numba=False, floor_ceiling_order=None, btm_span=.5, btm_margin=0.,
+                max_reflections=0, diffraction_reflections=0, third_order=False, fourth_order=False)
+    src, mic = [.4, 4.2, 1.4], [1.2, 4.2, 1.4]
+    paths = room.prepare(src, mic, lmax=room.first_arrival(src, mic)["length"] + .001)
+    f = [65., 200., 360., 550.]
+    work = paths.estimate(f)
+    expected = paths.transfer(f)
+    h, stats = paths.transfer(f, profile=True, block_size=1, cache_bytes=work["bin_cache_bytes"])
+    assert stats["integration"] == work["integration"]
+    assert stats["cache_hits"] == 3
+    np.testing.assert_allclose(h, expected, atol=1.e-14)
+
+
 def test_common_diffraction_grid():
     pytest.importorskip("torch")
     occ = np.zeros((80, 84))

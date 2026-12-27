@@ -821,6 +821,8 @@ class Model:
 
     def _pair_faces(self, s, a, b, r, sb, ca, cb, x, y, z):
         """Return the four angular factors and two reflection factors at each edge."""
+        if _estimating():
+            return (np.ones_like(s),) * 12
         end = 1.5 * np.pi
         eta = 1. / (self.xi * np.maximum(sb, 1e-3))
 
@@ -1011,7 +1013,7 @@ class Model:
         if self.backend == "torch":
             xp = torch = require_torch()
             dev = torch.device("cpu" if preview else self.device)
-            dt = dtype or (torch.float64 if dev.type == "cpu" else torch.float32)
+            dt = dtype or (torch.float64 if torch.device(self.device).type == "cpu" else torch.float32)
             ct = torch.complex128 if dt == torch.float64 else torch.complex64
             T = lambda x: torch.tensor(x, dtype=dt, device=dev)
             TC = lambda x: torch.tensor(x, dtype=ct, device=dev)
@@ -1256,7 +1258,7 @@ class Model:
                     weight *= mix[mb]
                 cols.append(weight * r[mb])
                 faces = btm_faces
-                if self.xi is not None and not preview:
+                if self.xi is not None:
                     faces = self._pair_faces if cache is None else partial(cache.face_terms, self._pair_faces)
                 cols.extend(faces(*cols[5:9], sinb[mb], Pz(cA[:, None], m.shape)[mb],
                                   Pz(cB[:, None], m.shape)[mb], s1[mb], s2[mb], s3[mb]))
@@ -1449,8 +1451,15 @@ class Model:
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,
                                                       **reduction(sel, ends, m)).to(ct)
         if self.shortest_fifth:
+            # Fifth-order integrals run per microphone and can share bins at identical positions.
+            seen = set() if preview and _integration_stats.get().bins_only else None
             for i, paths in enumerate(channels):
                 for row in paths.get("d5", ()):
+                    if seen is not None:
+                        key = row[1], tuple(row[2][-1].virt_b)
+                        if key in seen:
+                            continue
+                        seen.add(key)
                     result = self._fifth_images(row, fa, k, zi, zr, nzr, lmax, cache, grid_hz)
                     if result is None:
                         continue

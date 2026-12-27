@@ -2007,8 +2007,19 @@ class PreparedPaths:
         _check_directivity(source_directivity)
         return self._group(limit, f, dtype, source_directivity)
 
-    def estimate(self, freqs, *, components=False, channel_batch=1):
-        """Count integration points and output bytes for one frequency sweep.
+    def _preview(self, group, peak, dtype, stats):
+        stats.bin_bytes = 0
+        token = _integration_stats.set(stats)
+        try:
+            with self._room._lock:
+                self._room.model._transfer_channels([peak], self._source, self._mics[group.start, 2],
+                                                    tuple(self._paths[group]), self._lmax, dtype)
+        finally:
+            _integration_stats.reset(token)
+        return stats.bin_bytes
+
+    def estimate(self, freqs, *, components=False, channel_batch=1, dtype=None):
+        """Count integration points, binned responses and output bytes for one frequency sweep.
 
         Parameters
         ----------
@@ -2018,13 +2029,17 @@ class PreparedPaths:
             Include one output array per path kind.
         channel_batch : int, optional
             Maximum number of microphones processed together, as in transfer.
+        dtype : torch.dtype, optional
+            Precision of the binned responses, as in transfer.
 
         Returns
         -------
         dict
             max_frequency is the highest requested frequency. grid_hz sets the BTM
             resolution, or is None when BTM is disabled or all frequencies are below 1 Hz.
-            output_bytes counts the returned arrays. integration gives rows,
+            output_bytes counts the returned arrays. bin_cache_bytes estimates the
+            largest batch of binned edge responses and their geometry keys, before
+            reuse or splitting. It excludes cached wall factors. integration gives rows,
             points and max_block_points for two- and three-edge integrals. A row
             is one integral for one height image. Points include candidates
             outside the path length limit. The largest block counts grid points
@@ -2037,25 +2052,20 @@ class PreparedPaths:
         repeated integrals can change the counts. Pass profile=True to
         transfer to measure the actual work.
         """
-        f, _ = self._room._transfer_params(freqs, self._lmax, None)
+        f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
         channel_batch = _batch_size(channel_batch)
         model = self._room.model
         peak = float(f.max())
         size = len(self._mics) * len(f) * np.dtype(complex).itemsize
         stats = _IntegrationStats(preview=True)
+        bin_bytes = 0
         if model.btm and peak >= 1.:
-            token = _integration_stats.set(stats)
-            try:
-                with self._room._lock:
-                    for i in _channel_groups(self._mics, channel_batch):
-                        model._transfer_channels([peak], self._source, self._mics[i.start, 2],
-                                                 tuple(self._paths[i]), self._lmax, None)
-            finally:
-                _integration_stats.reset(token)
+            for group in _channel_groups(self._mics, channel_batch):
+                bin_bytes = max(bin_bytes, self._preview(group, peak, dtype, stats))
         if components:
             size *= len(model.components)
         return dict(frequencies=len(f), max_frequency=peak, grid_hz=model._grid_frequency(peak),
-                    output_bytes=size, integration=stats.grids)
+                    output_bytes=size, integration=stats.grids, bin_cache_bytes=bin_bytes)
 
     def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20,
                  channel_batch=1, source_directivity=None):
@@ -2076,7 +2086,9 @@ class PreparedPaths:
             Return the response and execution statistics as a pair.
         cache_bytes : int, optional
             Byte limit for binned edge responses, wall factors and their geometry keys
-            within a microphone batch. Defaults to 32 MiB. Zero disables reuse.
+            within a microphone batch. Defaults to 32 MiB. When a frequency sweep
+            spans several blocks, large batches may split to keep the binned responses
+            in the cache. Zero disables reuse and splitting.
         channel_batch : int, optional
             Maximum consecutive microphones at the same height per batch, as in Room.transfer.
         source_directivity : callable, optional
@@ -2090,6 +2102,7 @@ class PreparedPaths:
             device, precision and block counts. cache_hits counts reused impulse responses.
             face_cache_hits counts reused wall factors. peak_cache_bytes includes both and their keys.
             transforms counts direct, blocked and zoom FFT evaluations of binned edge responses.
+            channel_batches counts microphone batches after splitting.
 
         Raises
         ------
@@ -2108,7 +2121,11 @@ class PreparedPaths:
             raise ValueError("cache_bytes must be a nonnegative integer")
         cache = None
         if block_size < len(f) and cache_bytes and (self._room.model.btm or self._room.model.xi is not None):
-            cache = _BinCache(int(cache_bytes))
+            active = f >= 1.
+            first = int(active.argmax())
+            last = len(f) - 1 - int(active[::-1].argmax())
+            if active[first] and first // block_size != last // block_size:
+                cache = _BinCache(int(cache_bytes))
         if profile:
             stats = _IntegrationStats()
             token = _integration_stats.set(stats)
@@ -2137,10 +2154,26 @@ class PreparedPaths:
                             search="numba" if model.pf.use_numba else "python", btm_kernel=model.btm_kernel,
                             btm_blocks=stats.blocks, btm3_blocks=stats.triple_blocks,
                             integration=stats.grids, grid_hz=model._grid_frequency(f.max()), fallback=fallback,
-                            transforms=stats.transforms,
+                            transforms=stats.transforms, channel_batches=stats.batches,
                             cache_hits=cache.hits if cache else 0,
                             face_cache_hits=cache.face_hits if cache else 0,
                             peak_cache_bytes=cache.peak if cache else 0)
+
+    def _sweep_groups(self, peak, dtype, cache, channel_batch):
+        """Keep the binned responses for each batch across frequency blocks."""
+        for group in _channel_groups(self._mics, channel_batch):
+            if cache is None or not self._room.model.btm or cache.limit < _BinCache.min_bytes:
+                yield group
+                continue
+            pending = [group]
+            while pending:
+                batch = pending.pop()
+                if (batch.stop - batch.start > 1
+                        and self._preview(batch, peak, dtype, _IntegrationStats(bins_only=True)) > cache.limit):
+                    middle = (batch.start + batch.stop) // 2
+                    pending.extend((slice(middle, batch.stop), slice(batch.start, middle)))
+                else:
+                    yield batch
 
     def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity):
         source_directivity = self._room._grid_pattern(source_directivity)
@@ -2148,7 +2181,10 @@ class PreparedPaths:
         keys = self._room.model.components
         result = {k: np.empty(shape, complex) for k in keys} if components else np.empty(shape, complex)
         peak = f.max()
-        for i in _channel_groups(self._mics, channel_batch):
+        stats = _integration_stats.get()
+        for i in self._sweep_groups(peak, dtype, cache, channel_batch):
+            if stats is not None:
+                stats.batches += 1
             mic = self._mics[i.start]
             paths = tuple(self._paths[i])
             if cache is not None:
