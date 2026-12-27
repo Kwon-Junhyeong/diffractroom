@@ -41,8 +41,17 @@ def time_sweep(room, source, array, freqs, blocks, repeat, channel_batch=1):
     cuda = str(device).startswith("cuda")
     if cuda:
         import torch
+    sync(device)
+    start = time.perf_counter()
     limit = min(room.first_arrival(source, m, check_model=False)["length"] for m in array.positions) + L_EXTRA
-    paths = room.prepare(source, array, lmax=limit)
+    arrival_s = time.perf_counter() - start
+    path_times = []
+    for i in range(repeat + 1):
+        start = time.perf_counter()
+        paths = room.prepare(source, array, lmax=limit)
+        path_times.append(time.perf_counter() - start)
+        if i < repeat:
+            del paths
     sizes = [None, *blocks]
     samples = {size: [] for size in sizes}
     for i in range(-1, repeat):
@@ -72,7 +81,8 @@ def time_sweep(room, source, array, freqs, blocks, repeat, channel_batch=1):
     for size, (warmup, *runs) in samples.items():
         median = float(np.median([sample["seconds"] for sample in runs]))
         results.append(dict(block_size=size, warmup=warmup, transfer_s=median, samples=runs))
-    return dict(paths_s=info["prepare_seconds"], lmax=limit, precision=info["precision"],
+    return dict(first_arrival_s=arrival_s, paths_warmup_s=path_times[0], paths_samples_s=path_times[1:],
+                paths_s=float(np.median(path_times[1:])), lmax=limit, precision=info["precision"],
                 channel_batch=channel_batch, blocks=results)
 
 
@@ -80,7 +90,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default=None)
     ap.add_argument("--btm-kernel", choices=("torch", "numba", "triton"), default="torch")
-    ap.add_argument("--repeat", type=int, help="warm up each array, then time N transfers on the same paths")
+    ap.add_argument("--repeat", type=int, help="time N transfers after warm-up, also N path searches with --sweep")
     ap.add_argument("--sweep", nargs=3, metavar=("LOW", "HIGH", "COUNT"),
                     help="time prepared paths at COUNT frequencies from LOW to HIGH Hz")
     ap.add_argument("--blocks", type=int, nargs="+", help="block sizes to compare with an unblocked sweep")
@@ -108,14 +118,19 @@ def main():
             ap.error("--sweep requires two frequencies and an integer count")
         if not 0 < low < high < np.inf or count < 2:
             ap.error("--sweep requires 0 < LOW < HIGH and COUNT >= 2")
+        if high < 1:
+            ap.error("--sweep requires HIGH >= 1 Hz because all responses below 1 Hz are zero")
         if args.blocks and (len(set(args.blocks)) != len(args.blocks) or not all(0 < b < count for b in args.blocks)):
             ap.error("--blocks requires distinct positive sizes smaller than COUNT")
         freqs = np.linspace(low, high, count)
     elif args.blocks:
         ap.error("--blocks requires --sweep")
     use_numba = False if args.python else None
+    available = numba_available()
+    search = "numba" if available and not args.python else "python"
     res = {"freqs": [float(freqs[0]), float(freqs[-1]), len(freqs)], "machine": platform.processor(),
-           "numba": numba_available() and not args.python, "btm_kernel": args.btm_kernel, "runs": []}
+           "search": search, "numba_available": available, "numba": search == "numba",
+           "btm_kernel": args.btm_kernel, "runs": []}
     for preset in args.presets.split(","):
         for seed in (int(s) for s in args.seeds.split(",")):
             options = dict(xi=18.0, preset=preset, device=args.device, use_numba=use_numba, btm_kernel=args.btm_kernel)

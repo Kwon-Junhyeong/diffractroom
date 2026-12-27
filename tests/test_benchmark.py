@@ -169,9 +169,14 @@ def test_frequency_sweep(tmp_path, monkeypatch):
     benchmark.main()
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
     assert report["freqs"] == [100., 200., 5]
+    assert report["numba_available"] == benchmark.numba_available()
+    assert report["search"] == ("numba" if report["numba"] else "python")
     row, = report["runs"]
     assert np.shape(row["microphones"]) == (4, 3)
     assert row["channel_batch"] == 4
+    assert row["first_arrival_s"] > 0 and row["paths_warmup_s"] > 0
+    assert len(row["paths_samples_s"]) == 2
+    assert 0 < row["paths_s"] == np.median(row["paths_samples_s"])
     assert [r["block_size"] for r in row["blocks"]] == [None, 3, 2]
     for block in row["blocks"]:
         times = [sample["seconds"] for sample in block["samples"]]
@@ -182,7 +187,8 @@ def test_frequency_sweep(tmp_path, monkeypatch):
             assert sample["threads_before"]["torch"] > 0 and sample["threads_after"]["torch"] > 0
             for key in ("transforms", "btm_blocks", "btm3_blocks", "integration"):
                 assert sample[key] == block["warmup"][key]
-    for options in (["--blocks", "2"], ["--channel-batch", "1"], ["--sweep", "200", "100", "5"],
+    for options in (["--sweep", ".1", ".9", "5"], ["--blocks", "2"], ["--channel-batch", "1"],
+                    ["--sweep", "200", "100", "5"],
                     ["--sweep", "100", "200", "5", "--blocks", "5"],
                     ["--sweep", "100", "200", "5", "--channel-batch", "0"]):
         monkeypatch.setattr(sys, "argv", ["benchmark.py", *options])
