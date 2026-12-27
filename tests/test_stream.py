@@ -2561,6 +2561,16 @@ def test_lanczos_weights_and_limits(dtype):
         ResponseGrid(p[1:] ** 2, np.eye(len(p) - 1)).sample(q[-1], method="lanczos")
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int16])
+def test_long_recordings_with_shared_neighbours(dtype):
+    points = np.array([[1., 1., 1.], [2., 1., 1.], [3., 1., 1.]])
+    h = np.random.default_rng(23).integers(-800, 800, size=(3, 65542)).astype(dtype)[:, ::2]
+    grid = ResponseGrid(points, h)
+    q = [[1.1, 1., 1.], [1.8, 1., 1.], [2., 1., 1.], [2.5, 1., 1.]]
+    weights = [[.9, .1, 0.], [.2, .8, 0.], [0., 1., 0.], [0., .5, .5]]
+    np.testing.assert_allclose(grid.sample(q), weights @ h, rtol=1e-12, atol=5e-13)
+
+
 @pytest.mark.parametrize("method", ["cubic", "quintic", "lanczos"])
 def test_interpolation_along_different_axes_in_one_batch(method):
     axis = 1. + .04 * np.arange(8)
