@@ -219,6 +219,42 @@ def test_overlapping_diffraction_peaks(integral):
     assert np.linalg.norm(double - ref["d2"]) <= tol * np.linalg.norm(ref["d2"])
 
 
+def test_first_edge_refinement_during_motion(integral):
+    device, name, dt, _ = integral
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    room = Room(occ, cell=.2, height=3.4, device=device, max_reflections=0, diffraction_reflections=0,
+                use_numba=False, btm_kernel=name)
+    # For equal legs the overlap spans one step at this frequency.
+    width = math.hypot(.4, .04) * math.atan(.04 / .4)
+    freq = room.sound_speed / (room.model.btm_ppw * width)
+    response = []
+    points = []
+    for y in (4.04 - 1e-5, 4.04 + 1e-5):
+        paths = room.prepare([.2, y, 1.45], [1.4, y, 1.95], lmax=1.75)
+        h, stats = paths.transfer([freq], dtype=dt, profile=True)
+        assert stats["integration"] == paths.estimate([freq])["integration"]
+        points.append(stats["integration"]["btm2"]["points"])
+        response.append(h)
+    assert points[0] > points[1]
+    assert np.linalg.norm(response[0] - response[1]) < .0005 * np.linalg.norm(response[0])
+
+
+def test_short_source_leg_at_shadow_boundary(integral):
+    device, name, dt, _ = integral
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    room = Room(occ, cell=.2, height=3.4, device=device, max_reflections=0, diffraction_reflections=0,
+                use_numba=False, btm_kernel=name)
+    src, mic = [.54, 4.000001, 1.45], [2.2, 4., 1.95]
+
+    def pair(a, b):
+        return room.transfer(a, b, [100., 500.], lmax=2., dtype=dt, components=True)["d2"]
+
+    forward, reverse = pair(src, mic), pair(mic, src)
+    assert np.linalg.norm(forward - reverse) < .02 * np.linalg.norm(reverse)
+
+
 def test_reflection_orders_at_two_edges(integral):
     device, name, dt, tol = integral
     items = np.array([[.6, .13, .5, 1.2, 1.28, 1.2, 2., .4, 3.31, 1., .83, .42, .97, .92],
