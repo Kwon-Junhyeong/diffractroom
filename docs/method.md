@@ -144,7 +144,25 @@ between them. Moving the receiver can bring new corners within the limit.
 | shortest path with five bends (`shortest_fifth`) | two pairs and one single corner | one shortest path per receiver, without wall reflections in the plan |
 | three close corners (`close_triples`) | S → Ca → Cb → Cc → R; with `fourth_order` also a far corner before or after (C T, T C) | both links free and shorter than `third_order_far` |
 
-A reflection on a face of a corner right before or after that corner is excluded: the wedge coefficient holds it.
+A wedge coefficient already includes reflections at its two faces. The path search
+excludes those reflections immediately before and after the edge.
+
+With `match_reflection_order=True`, `max_reflections` limits the total number of wall
+reflections on a path with one or two edges. Each reflected term in a wedge coefficient
+uses one reflection. For two edges, write each coefficient as a direct part $D$ and a
+reflected part $R$. With one reflection left after counting the walls on all three
+legs, the product is $D_a(D_b + R_b) + R_a D_b$. With none left, only $D_a D_b$
+contributes. The second-order integral evaluates these terms on the same grid.
+The [shared-face UTD product](#double-diffraction) accounts for coincident terms separately.
+Floor and ceiling images and paths with three or more edges keep their own limits.
+
+For an impedance wedge, the two terms of the Biot–Tolstoy–Medwin (BTM)
+coefficient that share a face factor can be large and opposite in sign near
+the extension of a face. The model keeps their regular impedance correction
+in $D$. It computes $R$ from the plane-wave reflection coefficient at each
+face, using the mean of the incoming and outgoing incidence cosines weighted
+by leg length. The face weights and shadow-boundary taper also apply to $R$.
+
 A reflection at the end of a wall, and a leg through a corner, count with weight 1/2 when the line passes within 10⁻⁷
 m of the wall end or corner; farther on the solid side the leg is blocked. Such a path lies on a shadow or reflection
 boundary, where the geometrical field is half its value, and the diffraction term supplies the rest. In a concave
@@ -154,7 +172,8 @@ the corner does.
 **Floor and ceiling.** Rigid or absorbing horizontal planes at z = 0 and z = H are unfolded into images of the source
 at heights 2mH + z_s (2|m| reflections) and 2mH − z_s (|2m − 1| reflections), up to 2 `floor_ceiling_order` + 1
 reflections. Walls are vertical, so each plan path combines with every image; the 3D length is √(L_plan² + Δz²) and
-every leg keeps the slope of the unfolded path.
+every leg keeps the slope of the unfolded path. Order 0 keeps the source and its first
+image in each plane. With `floor_ceiling_order=None` only the source height enters the calculation.
 
 **Reflection coefficients.** Walls, floor and ceiling are locally reacting with a real specific impedance ξ = Z/(ρc):
 
@@ -180,8 +199,11 @@ reflections. For a finite edge integral the model uses the direction of the shor
 path through the edges for that image. A narrow beam can vary over the integration
 points, which this approximation omits. The diffuse tail is unchanged.
 
-`Auralizer` uses the same pattern for all sources. Keep it fixed while reusing cached
-responses. A zero gain can silence a path without changing its geometric arrival time.
+`Auralizer` uses its directivity function as the default for simulated sources.
+`add_source` can override it for one source. The cache and interpolation grids
+distinguish functions by object identity. A zero gain can silence a path without
+changing its geometric arrival time. Recorded responses already include the
+directivity of the measured source.
 
 ## Single diffraction (UTD)
 
@@ -213,20 +235,83 @@ R_0 and R_n multiply the reflection terms of the two faces (1 for rigid faces); 
 
 ## Double diffraction
 
-**UTD.** For corners far apart, the product of two UTD coefficients with the distance parameters and spreading of
-the unfolded path (legs s₁, s₂, s₃):
+**UTD.** In a one-way calculation the distance at the second edge includes
+the path to the first. Reversing the path then changes the pressure. The
+two-edge model uses a symmetric approximation for every pair evaluated by
+UTD, including distant pairs in `hybrid` mode.
 
-    G = w ∏R_i D_A(L₁) D_B(L₂) e^{−jk(s₁+s₂+s₃)} / s₁ · √(s₁ / (s₂(s₁+s₂))) · √((s₁+s₂) / (s₃(s₁+s₂+s₃)))
-    L₁ = s₁s₂ sin²β / (s₁+s₂),      L₂ = s₃(s₁+s₂) sin²β / (s₁+s₂+s₃)
+Let $x,y,z$ be the unfolded leg lengths, $s=x+y+z$ and $b=\sin\beta$.
+For path weight $w$, wall reflection factors $R_i$ and a pair coefficient
+$C$, the transfer function is
 
-When the middle leg runs along the face the two corners share (a wall end, a door jamb), it lies on a shadow boundary
-of both corners and the pair gets weight 1/2, as in BTM below; this matters only where such a pair is computed by UTD
-(`double_diffraction="utd"`), since the other settings integrate it by BTM.
+$$
+G = w\left(\prod_i R_i\right)\frac{C e^{-jks}}{\sqrt{xyzs}}.
+$$
 
-**Second-order BTM.** For close corners (the two corners of a 0.2 m wall end or door jamb, or a middle leg shorter
-than `btm_near`; with `double_diffraction="btm"` for every pair) the UTD fails: one corner lies in the transition
-region of the other. These pairs use the second-order edge-source integral of Biot and Tolstoy (1957) and Medwin
-(1981) in the formulation of Svensson, Fred and Vanderkooy (1999):
+Evaluate each edge coefficient with the adjacent legs and again with the
+path continued through the other edge. The four distance parameters are
+
+$$
+L_A=\frac{xyb^2}{x+y},\quad L_B=\frac{yzb^2}{y+z},\quad
+L'_A=\frac{x(y+z)b^2}{s},\quad L'_B=\frac{(x+y)zb^2}{s}.
+$$
+
+Write $A,A',B,B'$ for the corresponding coefficients. The local clearance
+sets the grazing tolerance for both evaluations. The face factors use the
+continued lengths $(x,y+z)$ and $(x+y,z)$. With $\rho=\sqrt{ys/((x+y)(y+z))}$,
+
+$$
+C=P(A,B)+\frac{\rho}{1-\rho}P(A'-A,B'-B).
+$$
+
+The jump at a shadow boundary scales as $\sqrt{L}$. Since
+$L_A/L'_A=L_B/L'_B=\rho^2$, crossing the boundary at B leaves the jump of
+B multiplied by the continued coefficient $A'$. Reversing the path gives
+the same relation at A. Other paths can still enter or leave the calculation
+at the same position.
+
+For separate edges $P$ is the ordinary product, subject to the
+[reflection limit](#paths). The product changes when the middle leg
+runs along a shared face.
+
+The direct and reflected parts coincide on a rigid shared face. To count
+the common term once, let $q=1$ for the plane model or $q=Q(0,s)$ for the
+spherical model, with zero incidence cosine. Let $D_i$ and $R_i$ denote
+the direct and reflected parts of each argument of $P$. With $j$ reflections
+left, use
+
+$$
+\begin{aligned}
+P_0 &= D_A D_B, \\
+P_1 &= P_0 + D_A R_B + R_A D_B - qP_0, \\
+P_2 &= P_1 + \tfrac12(R_A-qD_A)(R_B-qD_B).
+\end{aligned}
+$$
+
+Use $P_2$ for two or more reflections or no total limit. For $q=1$ this is
+half the ordinary product.
+
+**Shadow boundaries.** A single diffraction path can appear or disappear when
+a ray grazes a second edge. Near this boundary the two-edge UTD product uses
+the same transition function as the single-edge field. The BTM integral can
+give a different jump in pressure.
+
+With `blend_shadow_boundaries=True` in `hybrid` mode, the model measures how
+far the two rays at each edge depart from a straight line in the floor plan.
+It uses the smaller angle for the pair. Within 1° the pair uses UTD alone.
+From 1° to 10°, the complex pressure changes from UTD to BTM with a BTM weight
+of $t^2(3-2t)$, where $t$ increases linearly from 0 to 1. Both methods run
+in this interval. Beyond 10° the original BTM weight is unchanged.
+Only the incident shadow sets the weight. The angle limits are fixed modeling
+choices. The switch at `btm_near` and higher orders are unchanged. At the end
+of a thin wall, a path through the same edges in reverse order can disappear
+at the same position. The resulting jump can increase with blending.
+
+**Second-order BTM.** In `hybrid` mode, pairs along a shared face and pairs with
+a middle leg shorter than `btm_near` use the integral unless blended as above.
+With `double_diffraction="btm"` all pairs use the integral. The model follows the
+edge-source formulation of Svensson, Fred and Vanderkooy (1999) based on
+Biot and Tolstoy (1957) and Medwin (1981).
 
     G₂ = ν²/(16π²) · w ∏R_i · ∫∫ β_A β_B / (m d l) · e^{−jk(m + d + l)} dz₁ dz₂,      ν = π/θ_W = 2/3
 
@@ -235,16 +320,43 @@ with m, d, l the distances source → point z₁ on edge A → point z₂ on edg
     β(θ_S, θ_R, x) = Σ_{a,c = ±1} sin(ν(π + aθ_S + cθ_R)) / ( cosh(ν η) − cos(ν(π + aθ_S + cθ_R)) ),      η = arcosh x
     x_A = (m d + (z₁ − z_S)(z₁ − z₂)) / (r_S d₀),      x_B = (d l + (z₂ − z₁)(z₂ − z_R)) / (d₀ r_R)
 
-(r_S, d₀, r_R: plan distances). When the middle leg runs along the face the two corners share, the pair gets weight
-1/2. The integral is summed on a grid of step Δ = c/(`btm_ppw` f_max) over ±`btm_span` around the stationary points
-with a cosine taper on the outer 20 %; when the span is within 10⁻⁶ of a whole number (one or more) of steps, the grid
-is moved by half a step so that no point falls on a stationary point. The contributions are binned in time with step
+(r_S, d₀, r_R are plan distances.) A middle leg along a shared face normally gives
+the pair weight 1/2. With `match_reflection_order=True` the weight depends on
+how many wall reflections remain after the three legs. It is 1 for zero, 2/3
+for one and 1/2 for two or more. On a rigid face the direct and reflected
+terms at each edge coincide. These weights retain one copy of the direct
+term and, when permitted, one copy of its reflection. The model uses the same
+weights for impedance faces to preserve the rigid limit.
+
+The grid extends ±`btm_span` from each stationary point. Here f_max is the highest
+requested frequency or `btm_grid_hz`, whichever is higher. The step Δ is the smaller
+of c/(`btm_ppw` f_max) and `btm_span`/10, so each 20 % cosine taper has at least
+two samples. For a span below the geometric tolerance and shorter than half the
+nominal step, a midpoint sample carries the integrated taper weight. When the span
+is within 10⁻⁶ of a whole number of steps the grid shifts by half a step. The contributions are binned in time with step
 1/(32 f_max) and linear interpolation, Fourier transformed, and divided by the interpolation loss sinc²(f Δt). Points
 arriving later than the cut length plus `btm_margin` are skipped.
 
-The Numba CPU kernel computes path lengths and amplitudes for a row of second-edge
-points together. It then adds them to the time bins in order, since several points
-can contribute to the same bin.
+For a pair of edges, a tight length limit can leave no grid points inside the
+allowed region. Within one step Δ of that limit, the solver finds the allowed
+heights on each edge from the ellipse of constant path length. It integrates
+over these intervals with a 16-point Gauss–Legendre rule on each subinterval.
+The nodes cluster near the two angular peaks. The solver blends back to the
+regular grid between Δ and 2Δ, or as the interval reaches the cosine taper.
+This calculation uses PyTorch on the selected device. With a compiled kernel,
+the profile reports `"length cutoff"` for this fallback.
+
+For large, uniformly spaced frequency bands, a zoom FFT evaluates the Fourier sum
+of the time bins. Bluestein's algorithm expresses the phase product as a
+convolution, so the transform needs no full matrix of frequencies by arrival
+times. Short or irregular sweeps use direct summation, in blocks when the
+matrix would exceed the memory limit.
+
+For each point on the first edge, the Numba CPU kernel builds one row of
+quadrature points on the second edge. Height images with the same horizontal
+geometry and refinement share that row. The kernel computes path lengths and
+amplitudes across the row, then updates the time bins in order because several
+points can contribute to one bin.
 
 **Near a shadow or reflection boundary.** Let φ be the distance of ν(π + aθ_S + cθ_R) to the nearest multiple of 2π,
 zero on a boundary of the edge. The term peaks along the line x = 1, on which the path runs straight across the edge:
@@ -256,7 +368,16 @@ with u, v the distances of z₁, z₂ from the stationary points. Along z₂ the
 or the receiver lies close to its extension. The uniform grid misses such a peak or hits it by chance. For every z₁
 the points z₂ are therefore the uniform grid and, around each of the two lines, points whose distance grows from 1/16
 of the peak width in steps 1.15 times larger each, up to Δ; the merged points have midpoint weights. Pairs whose
-peaks are wider than 8 Δ keep the uniform grid. Near the lines
+peaks are wider than 8 Δ keep the uniform grid along z₂.
+
+Two narrow peaks can overlap over less than one step along z₁. Their overlap width
+is the sum of the two widths along z₂ divided by the difference between the slopes
+above. Where it falls below Δ, the first grid gains points on both sides of u = 0.
+For a short source leg the phase along the first line can also vary by more than
+π per step. In that case the grid includes points projected from the second edge
+by u = v r_S/(r_S + d₀). New points gain weight gradually as the geometry changes.
+
+Near the lines
 
     x − 1 = (p b − q a)² / ((P Q + a b + p q) p q),      P² = p² + a²,  Q² = q² + b²
 
@@ -338,6 +459,12 @@ the three enters by its UTD coefficient as in third order. The integral costs N�
 (N ≈ 150 with the "fast" span and grid). For this cost and a mixed result deep in the shadow (fewer arrays off by
 more than 3 dB, a larger largest error; [validation](validation.md#random-floor-plans)) the presets leave it off.
 
+With `reflected_triples=True`, a path can visit one end of a shared face twice.
+For edges A and B, the sequences are A → A → B and A → B → B. A single wall reflection
+connects the two visits to the same edge. Its round trip and the shared face must
+each be shorter than `third_order_far`. The integral uses the unfolded distance
+for the reflected leg. The result contributes to `d3` even when `close_triples` is off.
+
 ## Absorbing faces
 
 **Malyuzhinets correction of the UTD.** Luebbers' heuristic (1984), R_0 and R_n as the plane-wave reflection
@@ -353,13 +480,28 @@ The exact far-field coefficient of the impedance wedge (Malyuzhinets 1958) in th
 
 with ψ the Malyuzhinets function of half-angle Φ. Both brackets have the same residues on the shadow and reflection
 boundaries, so Δ is finite and frequency independent. It is tabulated on a 1° grid of (φ, φ') for η' up to 0.95 and
-the three face combinations (both faces, face 0 only, face n only) and interpolated linearly (`impedance.py`; the
-table ships with the package); steeper paths (η' above 0.95) take its last value. The BTM terms of absorbing edges
+the three face combinations (both faces, face 0 only, face n only). The model uses the same linear interpolation
+weights for all three combinations. Paths with η' above 0.95 use the last value. The UTD correction stays in its
+stored single precision. Interpolation uses double precision. The first BTM calculation at an absorbing edge
+loads a separate table for the pole correction.
+
+The BTM terms of absorbing edges
 are multiplied term by term by the same T₁ (terms with −θ_R) and T₂ (terms with +θ_R), faded out within about 10° of
 the incident shadow boundary, where the edge field is half the incident wave whatever the faces. T₁ and T₂ are
 tabulated as products with their cotangent sums; near the reflection boundary of face 0 the product (T₁ − 1)(c(π −
 β⁻) + c(π − β⁺)) is itself singular, like (R_0 − 1) c(π − β⁺), so the table holds its regular part and the singular
-term is added back exactly.
+term is added back exactly. The cotangent sums can vanish on the extension of
+a face. Near that line, the outgoing angle stays on its original side at a distance
+of at least the smaller of $10^{-4}$ rad and 1% of the angular distance to the nearest
+shadow or reflection boundary. Angles within $10^{-7}$ rad of a boundary stay fixed.
+For second-order paths the same rule applies to the incoming angle.
+
+For two edges the model averages the four angular factors in $\beta$ over both
+propagation directions and both choices of reference face before integration.
+Reversing propagation exchanges the two angle differences. Changing the reference
+face reverses both signs. The angular factors are reciprocal, but exchanging
+the inner and outer integration grids can still change the result slightly.
+Higher orders retain the directional factors.
 
 **Face weights.** A wedge face that is short (a 0.2 m jamb or wall end) or seen at grazing incidence acts as a
 rigid face: the exact coefficient assumes infinitely long faces. Each face gets one weight from the spherical-wave
@@ -371,7 +513,63 @@ at 550 Hz, with d the face length (at most the leg on that side) and θ the inci
 receiver side (the smaller weight counts). A face along which a leg runs exactly, or on which the source or receiver
 lies, has W = 0. The reflection factors become R = 1 + W (R_plane − 1), the correction Δ is mixed bilinearly over the
 four face states (W₀W_n Δ(both) + W₀(1 − W_n) Δ(face 0) + (1 − W₀)W_n Δ(face n)), and the BTM factors T are mixed
-the same way, so that single, double and third-order terms treat each face alike.
+the same way.
+
+In the second-order BTM integral, a leg that passes beyond the extension of
+a face stops limiting its weight gradually over 10°. The weight also falls
+to zero as either leg approaches grazing incidence along the face.
+At a shadow boundary the single-edge UTD field and the two-edge integral
+can still differ enough to produce a level change during motion.
+
+### Single diffraction at a wall end
+
+For single diffraction and each edge of a UTD pair, the model uses both
+legs even along the extension of a face. It averages the regular correction
+over the two propagation directions and both choices of reference face. The correction fades to zero at the incident
+shadow boundary with the same 10° taper as the BTM factors.
+
+At a reflection boundary the specular path appears or disappears. Its change
+in pressure cancels the jump in the reflected term of the edge coefficient
+when both use the same reflection factor. For plane waves the model uses
+the length-weighted incidence cosine $c$ defined below and adjusts the
+weight of each face near its reflection boundary.
+
+Let $u$ and $v$ be the two plan angles measured from that face, $s_1$ and
+$s_2$ the leg lengths, $b=\sin\beta_0$ and $l$ the face length. Define
+$h=b s_1 s_2/(s_1+s_2)$. The model estimates the distance $d$ to the
+reflection boundary and limits the width $B$ of the correction on long
+walls. The angular limit uses the distance to the incident shadow boundary
+plus the 10° taper.
+
+$$
+d=h\lvert u+v-\pi\rvert,\qquad
+B=\min\left(\frac{lc}{b},h\left(\left\lvert\pi-\lvert u-v\rvert\right\rvert+\frac{\pi}{18}\right)\right).
+$$
+
+If both ends diffract and $u+v<\pi$, use the projections $x=b s_1\cos u$
+and $y=b s_2\cos v$ measured along the face from the current edge. When
+the projections lie beyond opposite ends, $a$ is the smaller clearance.
+The two edges retain the specular coefficient over a common interval.
+The interval shrinks as either projection approaches an end.
+
+$$
+a=\max(0,\min(-\min(x,y),\max(x,y)-l)),\qquad
+D=\min\!\left(B,\max(0,h\pi/18-B)\right)\min(1,a/l).
+$$
+
+Replace $d$ by $\max(0,d-D)$ in the reflection weight below.
+
+Write $P(t)=t^2(3-2t)$ with the argument clipped to $[0,1]$. As a leg
+approaches the face, its weight $W$ is multiplied by
+$P(b\sin(\min(u,v,\pi/2))/\sin(1^\circ))$. With the resulting weight
+$W_g$ and the wall-end tolerance $e$, the reflection term uses
+
+$$
+R=1+\left[1-(1-W_g)P\left(\frac{d-e}{\max(B-2e,e)}\right)\right](R_{\rm plane}(c)-1).
+$$
+
+This interpolation is a finite-face approximation. At very shallow angles
+the tolerances of the two ends can overlap and the response can still jump.
 
 ### Spherical reflections
 
@@ -398,12 +596,12 @@ $$
 
 At the reflection boundary both cosines equal the incidence cosine of the
 specular path. The two contributions then use the same $Q$. The regular
-correction averages $\Delta$ in both directions and uses the smaller face
-weight of the two legs, including along the extension of a wall.
+correction uses the smaller face weight of the two legs.
 
 This extension to a wedge is an approximation. It applies to vertical walls on
-specular paths and paths with one diffracting edge. Floor and ceiling reflections,
-higher diffraction orders and the diffuse tail keep their default models.
+specular paths, single diffraction and UTD pairs. The BTM integrals,
+higher orders, floor and ceiling reflections and the diffuse tail keep
+their default models.
 
 ## Diffuse tail
 
@@ -473,6 +671,15 @@ a band-limited pulse of spectrum 1/L (its sampled peak is lower).
 `Auralizer.step(n)` uses overlap-save convolution with the previous input samples. When the response
 changes, it filters the same input with both responses and fades between the outputs over one block.
 For sample $i$ in the block, starting at zero, the new output has weight $(i+0.5)/n$.
+All sources share the same fade weights. The renderer sums their spectra before
+the inverse transform, once per microphone for each side of the fade.
+
+For a long response and a short block, the renderer divides the response into
+equal parts of $w$ samples, padding the end with zeros if needed. Part $j$ acts
+on the input delayed by $jw$ samples. Each transform spans at least $w+n-1$
+samples. The renderer sums the products over all parts, then discards the first
+$w-1$ samples of the inverse transform. Both sides of a fade use the same input
+history, including when the block size changes.
 
 **Small moves.** The renderer checks the segment from each previous position to its new
 position before reusing a response within `tol`. A wall across a segment, a change in
@@ -524,6 +731,13 @@ its neighbours are unreachable, the sampler uses ordinary interpolation.
 Mixing reachable and unreachable positions raises `ValueError`. Keep separate
 grids for regions divided by a wall.
 
+`ResponseGrid.estimate_time_offset` finds the largest absolute sample in the
+search window of each recording. For a peak at sample $k_i$ and straight-line
+distance $r_i$, the estimated offset is the median of $k_i/f_s-r_i/c$.
+A positive offset places the alignment window later in the recording.
+The estimate excludes silent windows and, with a room, blocked direct paths.
+A strong reflection can move the peak away from the direct arrival.
+
 For a target path length $d$ and a recorded path length $d_i$, the sampler reads the recorded
 response at $t + (d_i-d)/c$. It uses a 33-tap Kaiser-windowed sinc for fractional delays
 and extends recordings with zeros. The output window is centred at $d/c$ plus
@@ -537,6 +751,11 @@ the removal window moves towards that arrival. Once the delay difference reaches
 `half_width` the window is centred on the recorded arrival. This keeps the
 original arrival from appearing twice. Reflections within a selected window
 can also shift. Check the result against recordings at intermediate positions.
+
+With `use_numba=True` on `ResponseGrid`, registration compiles the interpolation loops.
+The loops traverse each recorded response in time order and accumulate directly
+into the output. For fractional delays the compiled loop evaluates the Kaiser
+window once per filter tap and reuses it across the selected samples.
 
 For large errors near a corner, compare `Room.rir` at adjacent positions before interpolating.
 A reflection can enter or leave the path set as the source moves. Check the reflection orders
