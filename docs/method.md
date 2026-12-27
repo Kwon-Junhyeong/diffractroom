@@ -533,9 +533,10 @@ shadow boundary with the same 10° taper as the BTM factors.
 
 At a reflection boundary the specular path appears or disappears. Its change
 in pressure cancels the jump in the reflected term of the edge coefficient
-when both use the same reflection factor. For plane waves the model uses
-the length-weighted incidence cosine $c$ defined below and adjusts the
-weight of each face near its reflection boundary.
+when both use the same reflection factor. Near the boundary the plane-wave
+model uses the length-weighted incidence cosine $c$. Away from the boundary
+it averages the reflection coefficients of the two legs, as in the regular
+correction.
 
 Let $u$ and $v$ be the two plan angles measured from that face, $s_1$ and
 $s_2$ the leg lengths, $b=\sin\beta_0$ and $l$ the face length. Define
@@ -565,10 +566,19 @@ Replace $d$ by $\max(0,d-D)$ in the reflection weight below.
 Write $P(t)=t^2(3-2t)$ with the argument clipped to $[0,1]$. As a leg
 approaches the face, its weight $W$ is multiplied by
 $P(b\sin(\min(u,v,\pi/2))/\sin(1^\circ))$. With the resulting weight
-$W_g$ and the wall-end tolerance $e$, the reflection term uses
+$W_g$ and the wall-end tolerance $e$, define
 
 $$
-R=1+\left[1-(1-W_g)P\left(\frac{d-e}{\max(B-2e,e)}\right)\right](R_{\rm plane}(c)-1).
+c_1=b\lvert\sin u\rvert,\qquad c_2=b\lvert\sin v\rvert,\qquad
+c=\frac{s_1c_1+s_2c_2}{s_1+s_2},\qquad
+t=P\left(\frac{d-e}{\max(B-2e,e)}\right).
+$$
+
+The reflection factor for this face is
+
+$$
+R=(1-t)R_{\rm plane}(c)+t\left[1+W_g\left(
+\frac{R_{\rm plane}(c_1)+R_{\rm plane}(c_2)}{2}-1\right)\right].
 $$
 
 This interpolation is a finite-face approximation. At very shallow angles

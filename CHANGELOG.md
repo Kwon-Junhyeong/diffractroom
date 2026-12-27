@@ -34,6 +34,8 @@ third digit does not.
 
 ### Changed
 
+- Average the two plane-wave reflection factors away from a reflection boundary
+  in single diffraction and UTD pairs. This changes responses at absorbing walls.
 - Reduce memory use in `Room.render` by mixing one source at a time by default.
 - Mix sources in the frequency domain and reuse active response spectra during playback.
 - Split long impulse responses into partitions for short playback blocks.
