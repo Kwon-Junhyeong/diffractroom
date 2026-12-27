@@ -61,6 +61,33 @@ def _departure_vectors(group, source):
     return vectors
 
 
+def _has_mask(values):
+    if isinstance(values, (list, tuple)):
+        return any(_has_mask(row) for row in values)
+    return np.ma.is_masked(values)
+
+
+def _measurement(values, name):
+    if _has_mask(values):
+        raise ValueError(f"{name} contains masked values")
+    raw = np.asarray(values)
+    if np.iscomplexobj(raw):
+        raise ValueError(f"{name} must contain real values")
+    return raw
+
+
+def _frequencies(freqs):
+    """Keep a one-dimensional frequency array in the supplied order."""
+    raw = _measurement(freqs, "freqs")
+    if raw.ndim > 1 or raw.dtype.kind not in "fiu":
+        raise ValueError("freqs must be a 1D array of real frequencies in Hz")
+    f = np.atleast_1d(np.asarray(raw, float))
+    if not np.all(np.isfinite(f)):
+        raise ValueError("freqs must contain finite frequencies in Hz")
+    # Reversed views and packed record columns can have strides unsupported by PyTorch.
+    return f if f.strides[0] == f.itemsize else f.copy()
+
+
 def _source_gains(pattern, xy, rise, freqs):
     """Pressure gain for each path image at its stationary departure direction."""
     directions = np.column_stack((xy, rise))
@@ -887,6 +914,7 @@ class Model:
         ValueError
             If the torch backend receives a dtype other than torch.float32 or torch.float64.
         """
+        f = _frequencies(f)
         return self._transfer_channels(f, src, rec[2], (paths,), lmax, dtype, chunk_elems, collect, cache,
                                        source_directivity)
 

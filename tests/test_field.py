@@ -167,6 +167,41 @@ def test_common_diffraction_grid():
     np.testing.assert_allclose(paths.transfer([1800.]), sweep.transfer([1800.]), atol=1e-12)
 
 
+def test_frequency_views():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:42] = 1
+    occ[43:48, :37] = 1
+    room = Room(occ, cell=.02, btm_span=.5, btm_ppw=6, device="cpu", use_numba=False, reflected_triples=True)
+    s, m = [.425, .68, 1.25], [1.175, .840001, 1.25]
+    paths = room.prepare(s, m, lmax=1.31)
+    freq = np.array([250., 500., 1600.])
+    column = np.zeros(3, dtype=[("channel", "i2"), ("frequency", "f8")])["frequency"]
+    column[:] = freq
+    for view in (freq[::-1], freq[::-1][:1], column):
+        reference = paths.transfer(view.copy())
+        for size in (None, 1, 2):
+            value = paths.transfer(view, block_size=size)
+            np.testing.assert_allclose(value, reference, atol=1e-12)
+        rows = paths.path_transfers(view)
+        np.testing.assert_allclose(sum(row["transfer"] for row in rows), reference, atol=1e-12)
+
+
+@pytest.mark.parametrize("bad", [np.array([250.+1j]), np.ma.array([250., 500.], mask=[False, True]),
+                                 [np.ma.masked, 500.], np.array([True, False])])
+def test_invalid_frequency_values(bad):
+    room = Room(door_grid(), backend="numpy", double_diffraction="utd", use_numba=False)
+    s, m = [4.5, 4.5, 1.4], [3., 7.6, .2]
+    paths = room.prepare(s, m, lmax=8.)
+    for fn in (paths.estimate, paths.transfer, paths.path_transfers):
+        with pytest.raises(ValueError, match="freqs"):
+            fn(bad)
+    with pytest.raises(ValueError, match="freqs"):
+        room.model.transfer(bad, s, m, {})
+
+
+
+
 def test_frequency_blocks_keep_the_requested_frequencies():
     pytest.importorskip("torch")
     room = Room(door_grid(), device="cpu", use_numba=False, max_reflections=1)

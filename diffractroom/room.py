@@ -19,7 +19,7 @@ from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
 from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
                    _positions, _rasterize_outlines, _rasterize_segments, _region_changes, _routes, _wall_yaw,
                    coarsen, fit_grid, load_floorplan_image, load_ros_map)
-from .model import Model
+from .model import Model, _frequencies, _measurement
 from .tail import _band_taper, tail_ir
 
 
@@ -37,21 +37,6 @@ def _rotation(yaw):
 def _check_directivity(pattern):
     if pattern is not None and not callable(pattern):
         raise ValueError("source_directivity must be callable")
-
-
-def _has_mask(values):
-    if isinstance(values, (list, tuple)):
-        return any(_has_mask(row) for row in values)
-    return np.ma.is_masked(values)
-
-
-def _measurement(values, name):
-    if _has_mask(values):
-        raise ValueError(f"{name} contains masked values")
-    raw = np.asarray(values)
-    if np.iscomplexobj(raw):
-        raise ValueError(f"{name} must contain real values")
-    return raw
 
 
 def _array_scalar(value, name):
@@ -1519,7 +1504,8 @@ class Room:
         arrays : MicArray, array_like of shape (M, 3), or list of MicArray
             The microphones. With a list, the legs from the source are computed once for all arrays.
         freqs : array_like, shape (F,)
-            Frequencies in Hz. The response is zero below 1 Hz. The highest frequency
+            Finite real frequencies in Hz, in the desired output order.
+            The response is zero below 1 Hz. The highest frequency
             sets the BTM grid. Set btm_grid_hz when creating the room to use the same
             grid for separate sweeps up to that frequency.
         lmax : float, optional
@@ -1568,10 +1554,9 @@ class Room:
 
     def _transfer_params(self, freqs, lmax, dtype):
         self.model._check_dtype(dtype)
-        f = np.asarray(freqs, float)
-        if f.ndim > 1 or not f.size or not np.all(np.isfinite(f)):
-            raise ValueError("freqs must be a 1D array of finite frequencies, Hz")
-        f = np.atleast_1d(f)
+        f = _frequencies(freqs)
+        if not len(f):
+            raise ValueError("freqs must contain at least one frequency")
         lm = self.params["max_length"] if lmax is None else _positive("lmax", lmax, inf=True)
         return f, lm
 
