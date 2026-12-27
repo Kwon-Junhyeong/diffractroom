@@ -1906,6 +1906,55 @@ def test_rirs_layout():
     assert np.allclose(h[1], room.rir(srcs[1], rcv, fs=8000, duration=0.05))
 
 
+@pytest.mark.parametrize("as_array", [True, False])
+def test_iter_rirs_source_order_and_storage(monkeypatch, as_array):
+    room = Room(l_room(), double_diffraction="utd", backend="numpy", use_numba=False)
+    sources = np.array([(3., 1., 1.2), (1., 1., 1.)])
+    receivers = np.array([(1., 3., .5), (1.1, 3., .5)])
+    kw = dict(fs=8000, duration=.05, lmax=6.)
+    expected = room.rirs(sources, receivers, **kw)
+    early = room._early
+    calls = []
+
+    def count(s, *args):
+        calls.append(s)
+        return early(s, *args)
+
+    monkeypatch.setattr(room, "_early", count)
+    responses = room.iter_rirs(sources, MicArray(receivers) if as_array else receivers, **kw)
+    sources.fill(0)
+    receivers.fill(0)
+    assert not calls
+    first = next(responses)
+    assert len(calls) == 1
+    second = next(responses)
+    assert not np.shares_memory(first, second)
+    np.testing.assert_array_equal([first, second], expected)
+    with pytest.raises(StopIteration):
+        next(responses)
+    with pytest.raises(ValueError, match="source"):
+        room.iter_rirs([(1., 1., 1.), (0., 0., 0.)], (1., 3., .5), **kw)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("seed", [int, np.random.SeedSequence, np.random.default_rng])
+def test_iter_rirs_tail_streams(seed):
+    room = Room(box(20, 20), xi=18., double_diffraction="utd", backend="numpy", use_numba=False)
+    sources = [(1., 1., 1.4), (3., 1., 1.)]
+    mics = [(1., 3., .5), (2., 3., .5)]
+    kw = dict(fs=8000, duration=.08, lmax=5., tail=True)
+    a, b = seed(17), seed(17)
+    responses = room.iter_rirs(sources, mics, seed=a, **kw)
+    if isinstance(a, np.random.Generator):
+        assert a.bit_generator.state == b.bit_generator.state
+    if isinstance(a, np.random.SeedSequence):
+        assert a.n_children_spawned == len(sources)
+    expected = room.rirs(sources, MicArray(mics), seed=b, **kw)
+    np.testing.assert_array_equal(list(responses), expected)
+    if isinstance(a, np.random.Generator):
+        assert a.bit_generator.state == b.bit_generator.state
+
+
 def test_render_unequal_lengths():
     room = Room(box(20, 20), double_diffraction="utd", backend="numpy", use_numba=False)
     sources = [(1., 1., 1.4), (3., 1., 1.)]
