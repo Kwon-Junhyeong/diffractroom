@@ -197,6 +197,28 @@ def test_channel_refinement(integral):
     np.testing.assert_allclose(actual, expected, rtol=tol, atol=1e-7 if name == "triton" else 1e-13)
 
 
+def test_overlapping_diffraction_peaks(integral):
+    device, name, dt, tol = integral
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    opts = dict(cell=.2, height=3.4, device=device, max_reflections=0, diffraction_reflections=0, use_numba=False)
+    src = [.24, 4.005, 1.45]
+    mics = [[1.4, 4. + y, 1.95] for y in (-1e-6, 0., 1e-6)]
+    paths = Room(occ, btm_kernel=name, **opts).prepare(src, mics, lmax=1.75)
+    f = np.arange(200., 2400., 100.)
+    data, stats = paths.transfer(f, dtype=dt, channel_batch=3, components=True, profile=True)
+    assert stats["integration"] == paths.estimate(f, channel_batch=3)["integration"]
+    assert stats["btm_blocks"][name] > 0
+    single, double = data["d1"], data["d2"]
+    # The second edge replaces the contribution lost as the first edge goes out of view.
+    combined = single + double
+    scale = np.linalg.norm(single[0] - single[2])
+    assert np.linalg.norm(combined[0] - combined[2]) < .02 * scale
+    assert np.linalg.norm(combined[0] + combined[2] - 2 * combined[1]) < .005 * scale
+    ref = Room(occ, **opts).transfer(src, mics, f, lmax=1.75, components=True, dtype=dt)
+    assert np.linalg.norm(double - ref["d2"]) <= tol * np.linalg.norm(ref["d2"])
+
+
 def test_reflection_orders_at_two_edges(integral):
     device, name, dt, tol = integral
     items = np.array([[.6, .13, .5, 1.2, 1.28, 1.2, 2., .4, 3.31, 1., .83, .42, .97, .92],
