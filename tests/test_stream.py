@@ -2259,6 +2259,44 @@ def test_separate_recordings_at_the_same_coordinates(align):
     np.testing.assert_allclose(c, after[:, 80:], atol=1e-12)
 
 
+@pytest.mark.parametrize("align", [False, True])
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_colocated_channels_keep_their_own_recordings(align, layout):
+    p = np.array([[1., .5, 1.], [1.05, .5, 1.], [1.1, .5, 1.]])
+    h = np.random.default_rng(312).normal(size=(5, 3, 80))
+    src = [.2, .5, 1.]
+    grids = [ResponseGrid(p, rows, layout=layout) for rows in h]
+    grids[-1] = ResponseGrid(p[::-1], h[-1], layout=layout)
+    q = p[:2].mean(axis=0)
+    for points in ([q, q, p[1], p[1], p[1]], [p[0], p[0], p[0], p[0], p[0]]):
+        expected, indices = [], []
+        for grid, point in zip(grids, points):
+            if align:
+                row, i = grid.sample_aligned(point, src, FS, return_indices=True)
+            else:
+                row, i = grid.sample(point, return_indices=True)
+            expected.append(row)
+            indices.append(i)
+        with Auralizer(fs=FS, duration=.01) as player:
+            player.add_measured_source("s", src, [1.], grids, loop=False, align=align)
+            player.set_array(points)
+            np.testing.assert_allclose(player.step(80), expected, atol=1e-12)
+            np.testing.assert_array_equal(player.response("s")["recording_indices"], indices)
+
+
+def test_colocated_channel_precision():
+    point = [1., .5, 1.]
+    q = [1. + 1e-8, .5, 1.]
+    h = np.eye(1, 16)
+    low = ResponseGrid(np.float32([point]), h)
+    high = ResponseGrid([point], h)
+    with Auralizer(fs=FS, duration=.002) as player:
+        player.set_array([q, q])
+        player.add_measured_source("s", SRC, [1.], [low, high])
+        with pytest.raises(ValueError, match="channel 1"):
+            player.step(16)
+
+
 def test_recording_channel_count_and_retry():
     wide = ResponseGrid(MICS, np.eye(2, 16))
     narrow = ResponseGrid(MICS[:1], 3 * np.eye(1, 16))
@@ -2287,7 +2325,7 @@ def test_recording_error_identifies_source_and_channel():
     wide = ResponseGrid(p, np.eye(2, 16))
     tight = ResponseGrid(p, np.eye(2, 16), max_distance=.06)
     with Auralizer(fs=FS, duration=.002) as player:
-        player.set_array([p[0], p[1], [1.03, .5, 1.1]])
+        player.set_array([[1.03, .5, 1.1]] * 3)
         player.add_measured_source("left", SRC, [1.], wide)
         player.add_measured_source("right", SRC, [1.], [wide, wide, tight])
         error = r"source 'right', channel 2: position is 0\.07 m from recording 1"

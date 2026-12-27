@@ -10,8 +10,8 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.fft import irfft, next_fast_len, rfft
 
-from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _check_method, _copy_overlap,
-                           _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
+from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _recording_alignment, _check_method,
+                           _copy_overlap, _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
                            _shared_indices)
 from .floorplan import _whole
 from .room import MicArray, _batch_size, _measurement, _mic_input, _positive
@@ -134,24 +134,36 @@ def _drop(fut):
 class _ChannelSamplers:
     """Sample each microphone from its own set of recordings."""
 
-    def __init__(self, samplers, length):
-        self.samplers = samplers
-        self.length = length
+    def __init__(self, grids, method, room, arrival):
+        self.grids = grids
+        self.method = method
+        self.room = room
+        self.arrival = arrival
+        self.shared = [False] + [a._same_layout(b) for a, b in zip(grids, grids[1:])]
 
     def __call__(self, positions):
         points, dtype, error = _mic_input(positions)
-        h = np.empty((len(points), self.length))
+        h = np.empty((len(points), self.grids[0]._h.shape[1]))
         indices = np.empty(len(points), dtype=np.intp)
-        for i, sample in enumerate(self.samplers):
-            query = points[i:i + 1]
+        alignment = self.arrival() if self.arrival is not None else None
+        start = 0
+        while start < len(points):
+            end = start + 1
+            while (end < len(points) and self.shared[end] and np.array_equal(points[end], points[start])
+                   and (error is None or error[end] == error[start])):
+                end += 1
+            query = points[start:start + 1]
             if error is not None or dtype.itemsize < 8:
                 query = MicArray(query)
-                query._set_precision(dtype, None if error is None else error[i])
+                query._set_precision(dtype, None if error is None else error[start])
+            group = self.grids[start:end], h[start:end]
             try:
-                row, index = sample(query)
+                _, index = self.grids[start]._sample(query, self.method, alignment, self.room,
+                                                      return_indices=True, group=group)
             except ValueError as exc:
-                raise ValueError(f"channel {i}: {exc}") from exc
-            h[i], indices[i] = row[0], index[0]
+                raise ValueError(f"channel {start}: {exc}") from exc
+            indices[start:end] = index[0]
+            start = end
         return h, indices
 
 
@@ -159,7 +171,7 @@ def _check_channels(sources, count):
     for s in sources:
         if "measured" in s:
             sample = s["measured"][0]
-            if isinstance(sample, _ChannelSamplers) and len(sample.samplers) != count:
+            if isinstance(sample, _ChannelSamplers) and len(sample.grids) != count:
                 raise ValueError("provide one response grid per microphone")
 
 
@@ -553,19 +565,22 @@ class Auralizer:
         pos = _position(position)
         if self.room is not None:
             self.room._check(pos, "source")
-        samplers = []
+        arrival = None
+        if align:
+            arrival = partial(_recording_alignment, pos, self.fs, sound_speed, time_offset, half_width, self.room)
+        alignment = arrival() if align else None
         for g in grids:
-            if align:
-                sample = partial(g.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
-                                 sound_speed=sound_speed, time_offset=time_offset, half_width=half_width,
-                                 return_indices=True)
-            else:
-                sample = partial(g.sample, method=method, room=self.room, return_indices=True)
-            sample(np.empty((0, 3)))
-            samplers.append(sample)
+            g._sample(np.empty((0, 3)), method, alignment, self.room)
         for g in grids:
             g._prepare_playback(align)
-        sample = _ChannelSamplers(samplers, self.n_rir) if separate else samplers[0]
+        if separate:
+            sample = _ChannelSamplers(grids, method, self.room, arrival)
+        elif align:
+            sample = partial(grid.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
+                             sound_speed=sound_speed, time_offset=time_offset, half_width=half_width,
+                             return_indices=True)
+        else:
+            sample = partial(grid.sample, method=method, room=self.room, return_indices=True)
         self._add(name, pos, signal, loop, sample)
 
     def _add(self, name, position, signal, loop, sample=None):

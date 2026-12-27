@@ -311,6 +311,15 @@ def _arrival_params(source, fs, sound_speed, room):
     return source.astype(float), _positive("fs", fs), _positive("sound_speed", sound_speed)
 
 
+def _recording_alignment(source, fs, sound_speed, time_offset, half_width, room):
+    source, fs, speed = _arrival_params(source, fs, sound_speed, room)
+    if not isinstance(time_offset, (float, int, np.floating, np.integer)) or not np.isfinite(time_offset):
+        raise ValueError("time_offset must be finite")
+    radius = fs * _positive("half_width", half_width)
+    travel = _travel_samples(source, fs / speed, room)
+    return travel, fs * time_offset, radius
+
+
 class ResponseGrid:
     """Interpolate measured or simulated impulse responses for a fixed source.
 
@@ -549,14 +558,16 @@ class ResponseGrid:
             With return_indices=True, the original row for each recording
             or -1 for each mixture of recordings.
         """
-        source, fs, speed = _arrival_params(source, fs, sound_speed, room)
-        if not isinstance(time_offset, (float, int, np.floating, np.integer)) or not np.isfinite(time_offset):
-            raise ValueError("time_offset must be finite")
-        radius = fs * _positive("half_width", half_width)
-        travel = _travel_samples(source, fs / speed, room)
-        return self._sample(positions, method, (travel, fs * time_offset, radius), room, return_indices)
+        alignment = _recording_alignment(source, fs, sound_speed, time_offset, half_width, room)
+        return self._sample(positions, method, alignment, room, return_indices)
 
-    def _sample(self, positions, method, alignment=None, room=None, return_indices=False):
+    def _same_layout(self, other):
+        return (self._precision == other._precision and self._limit == other._limit
+                and (self._scattered is None) == (other._scattered is None)
+                and np.array_equal(self._positions, other._positions)
+                and np.array_equal(self._offset_error, other._offset_error))
+
+    def _sample(self, positions, method, alignment=None, room=None, return_indices=False, *, group=None):
         _check_method(method, measured=True)
         if self._scattered is not None and method != "linear":
             raise ValueError("scattered positions support only linear interpolation")
@@ -602,7 +613,12 @@ class ResponseGrid:
             centres = times + offset
             if not (np.isfinite(centres[np.isfinite(times)]).all() and np.isfinite(radius) and radius > 0):
                 raise ValueError("arrival times and window size must be finite")
-        out = np.empty((len(points), self._h.shape[1]))
+        if group is None:
+            out = np.empty((len(points), self._h.shape[1]))
+        else:
+            # A group shares one query and one layout, with distinct recordings per channel.
+            grids, out = group
+            targets = tuple((grid, out[i:i + 1]) for i, grid in enumerate(grids))
         for sl, rows, weights in batches:
             if self._limit is not None or room is not None:
                 i, j = np.nonzero(weights)
@@ -639,9 +655,12 @@ class ResponseGrid:
                     single = np.flatnonzero(np.count_nonzero(weights, axis=1) == 1)
                     if len(single):
                         indices[sl][single] = rows[single, weights[single].argmax(axis=1)]
-            self._mix(self._h, rows, weights, out[sl])
+            if group is None:
+                targets = ((self, out[sl]),)
+            for grid, dest in targets:
+                grid._mix(grid._h, rows, weights, dest)
             if alignment is not None and rows.shape[1] > 1:
-                self._align(out[sl], rows, weights, travel, times[sl], centres[sl], radius)
+                self._align(targets, rows, weights, travel, times[sl], centres[sl], radius)
         if not _finite_rows(out).all():
             raise FloatingPointError("interpolation produced nonfinite samples")
         if return_indices:
@@ -667,7 +686,7 @@ class ResponseGrid:
             rows = self._rows[k[sl, :, None, None], j[sl, None, :, None], i[sl, None, None, :]]
             yield sl, rows.reshape(-1, count), mix.reshape(-1, count)
 
-    def _align(self, out, rows, weights, travel, target, centres, radius):
+    def _align(self, targets, rows, weights, travel, target, centres, radius):
         active = np.count_nonzero(weights, axis=1) > 1
         query, slot = np.nonzero(active[:, None] & (weights != 0))
         if not len(query):
@@ -684,13 +703,13 @@ class ResponseGrid:
         shifts = times - target[query]
         gains = weights[query, slot]
         # A single remaining neighbour must have the same stride signature as a full batch.
-        if self._align_rows is _align_compiled:
-            query = np.ascontiguousarray(query)
-        width = min(out.shape[1], 2 * radius + 1)
+        query = np.ascontiguousarray(query)
+        width = min(self._h.shape[1], 2 * radius + 1)
         batch = max(1, int((1 << 16) / (width + len(_TAPS))))
         for start in range(0, len(query), batch):
             sl = slice(start, start + batch)
-            self._align_rows(out, self._h, query[sl], ids[sl], gains[sl], shifts[sl], centres, radius)
+            for grid, dest in targets:
+                grid._align_rows(dest, grid._h, query[sl], ids[sl], gains[sl], shifts[sl], centres, radius)
 
 
 def _mix_rows(h, rows, weights, out):
