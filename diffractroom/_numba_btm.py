@@ -53,9 +53,11 @@ def _beta_parts(p, e):
 
 
 @nb.njit(parallel=True, cache=True, error_model="numpy")
-def _accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed, parts, both):
+def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, both):
     for task in nb.prange(len(p) * parts):
         i, part = divmod(np.int64(task), parts)
+        u = offsets[0 if len(offsets) == 1 else i]
+        tap = weights[0 if len(weights) == 1 else i]
         rs, mid, rr, zs, zr, gain = p[i, :6]
         pa, pb = p[i, 6:14], p[i, 14:22]
         h = rs + mid + rr
@@ -123,7 +125,7 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     workers = nb.get_num_threads()
     parts = 1
     if 0 < len(p) < 2 * workers:
-        parts = max(1, min(workers // math.gcd(workers, len(p)), len(u) // 16, (8 << 20) // out.nbytes))
+        parts = max(1, min(workers // math.gcd(workers, len(p)), u.shape[1] // 16, (8 << 20) // out.nbytes))
     bins = out if parts == 1 else np.zeros((len(p) * parts, out.shape[1]), dtype=out.dtype)
     _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), buffers, speed, parts,
                 p[:, 22].numpy() if p.shape[1] == 23 else None)

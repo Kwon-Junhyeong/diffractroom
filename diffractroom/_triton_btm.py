@@ -24,7 +24,7 @@ def _beta(nums, dens, e, SPLIT: tl.constexpr):
 
 
 @triton.jit
-def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb, cut,
+def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, stride_u, stride_t, bins, dz, dtb, cut,
          REFINE: tl.constexpr, SPEED: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
     q = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -38,7 +38,7 @@ def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb,
     zs = tl.load(ptr + 3)
     zr = tl.load(ptr + 4)
     gain = tl.load(ptr + 5)
-    z1 = tl.load(u + i, mask, 0.)
+    z1 = tl.load(u + row * stride_u + i, mask, 0.)
     if REFINE:
         ix = tl.load(index + row) * N * M + q
         z2 = tl.load(vv + ix, mask, 0.)
@@ -50,7 +50,7 @@ def _bin(coeffs, u, tap, vv, da, db, weight, index, t0, ir, N, M, bins, dz, dtb,
         diff_a = z2 - libdevice.div_rn(z1 * (rs + mid), rs)
         diff_b = z2 - libdevice.div_rn(z1 * rr, rr + mid)
         w = dz * tl.load(tap + j, mask, 0.)
-    w = w * (dz * tl.load(tap + i, mask, 0.))
+    w = w * (dz * tl.load(tap + row * stride_t + i, mask, 0.))
     h = rs + mid + rr
     a = libdevice.div_rn((zr - zs) * rs, h) + z1
     b = libdevice.div_rn((zr - zs) * mid, h) + z2 - z1
@@ -84,14 +84,17 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     n, bins = ir.shape
     if grid is None:
         v = da = db = w = index = u
-        width = len(u)
+        width = u.shape[1]
     else:
         v, da, db, w, index = (x.contiguous() for x in grid)
         width = v.size(-1)
     with torch.cuda.device(u.device):
-        launch = (n, triton.cdiv(len(u) * width, 256))
-        _bin[launch](p, u, tap, v, da, db, w, index, t0, ir, len(u), width, bins, dz, dtb, float(cut),
-                     grid is not None, speed, p.shape[1] == 23, 256, enable_fp_fusion=False)
+        launch = (n, triton.cdiv(u.shape[1] * width, 256))
+        stride_u = u.stride(0) if len(u) > 1 else 0
+        stride_t = tap.stride(0) if len(tap) > 1 else 0
+        _bin[launch](p, u, tap, v, da, db, w, index, t0, ir, u.shape[1], width, stride_u, stride_t,
+                     bins, dz, dtb, float(cut), grid is not None, speed, p.shape[1] == 23, 256,
+                     enable_fp_fusion=False)
 
 
 @triton.jit

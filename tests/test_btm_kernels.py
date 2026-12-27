@@ -129,7 +129,7 @@ def test_numba_includes_path_at_exact_cut():
     r = 1. - 2**-14
     length = 3. + 2**-13
     items = [[r, 1., r, 1., 1., .8, 1.5 * math.pi, 0., math.pi + .9, 1., 1., .3, .7, .1]]
-    args = (items, np.array([250., 343. * 32 / 8.5]), 3 / 64, "cpu")
+    args = (items, np.array([250., 343. * 32 / 8.5]), 21 / 64, "cpu")
     kernel = diffraction._btm_kernel("numba", "cpu")
     expected = diffraction.btm2_each(*args, lcut=length)
     assert expected.abs().min() > 0
@@ -247,19 +247,36 @@ def test_first_edge_refinement_during_motion(integral):
     assert np.linalg.norm(response[0] - response[1]) < .0005 * np.linalg.norm(response[0])
 
 
-def test_short_source_leg_at_shadow_boundary(integral):
+@pytest.mark.parametrize("x, y, receiver, peak", [
+    (.54, 4.000001, 2.2, 500.), (.5775, 4.005, 1.4, 1000.),
+    (.597, 4.005, 1.4, 1000.), (.52, 4.000001, 2.2, 2300.),
+])
+def test_short_source_leg_at_shadow_boundary(integral, x, y, receiver, peak):
     device, name, dt, _ = integral
     occ = np.zeros((40, 20))
     occ[20:, 3:5] = 1
     room = Room(occ, cell=.2, height=3.4, device=device, max_reflections=0, diffraction_reflections=0,
                 use_numba=False, btm_kernel=name)
-    src, mic = [.54, 4.000001, 1.45], [2.2, 4., 1.95]
+    src, mic = [x, y, 1.45], [receiver, 4., 1.95]
 
     def pair(a, b):
-        return room.transfer(a, b, [100., 500.], lmax=2., dtype=dt, components=True)["d2"]
+        return room.transfer(a, b, [100., peak], lmax=2., dtype=dt, components=True)["d2"]
 
     forward, reverse = pair(src, mic), pair(mic, src)
     assert np.linalg.norm(forward - reverse) < .02 * np.linalg.norm(reverse)
+
+
+def test_projected_edge_grids(integral):
+    device, name, dt, tol = integral
+    pi = math.pi
+    rows = [[p, .4, 1.2, 1.45, 1.95, pi / 2 - angle, 1.5 * pi, 0., pi, .5] + [1.] * 4
+            for p, angle in ((.08, 1.e-4), (.04, 2.e-4), (.05, 1.e-4), (.005, 1.2), (.003, 1.3))]
+    f = np.array([100., 2300.])
+    ref = diffraction.btm2_each(rows, f, 1., "cpu", dtype=torch.float64)
+    kernel = diffraction._btm_kernel(name, device)
+    result = diffraction.btm2_each(rows, f, 1., device, dtype=dt, kernel=kernel)
+    for actual, expected in zip(result.cpu().numpy(), ref.numpy()):
+        assert np.linalg.norm(actual - expected) <= tol * np.linalg.norm(expected)
 
 
 def test_reflection_orders_at_two_edges(integral):

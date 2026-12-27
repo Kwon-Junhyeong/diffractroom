@@ -405,49 +405,68 @@ def btm2_each(items, f, span, device, dtype=None, lcut=None, ppw=8.5, chunk=None
     return out
 
 
-def _first_edge_depths(it, wA, wB, dz, wavelength):
+def _first_edge_depths(it, wA, wB, dz, wavelength, span):
     """Resolve the phase along a narrow peak and the overlap of the two peaks."""
     p, q, r = it[:, :3].T
     # The peak centres separate by (1 + q/p - r/(q+r)) per metre along z1.
     width = (wA + wB) * (p / (p + q + r)) * ((q + r) / q)
-    # Along a narrow first peak, the path length changes by at most 2 (p + q) / p
-    # per metre. A phase change of pi sets the largest step along z1.
-    phase_step = (.25 * wavelength) * p / (p + q)
-    width = np.minimum(width, np.maximum(phase_step, wA))
+    # Along the first peak the slopes of the two legs differ by at most
+    # span * (1 / (p + q) + 1 / r). Opposite slopes give the largest phase change.
+    h = p + q
+    phase_step = .25 * wavelength * np.hypot(1., 2 * h * r / (span * (h + r)))
+    projected = np.maximum(phase_step, wA) * (p / h)
     depth = np.zeros(len(it), dtype=int)
-    blend = np.zeros((len(it), 2))
+    blend = np.zeros((len(it), 3))
     narrow = width < dz
-    if not narrow.any():
-        return depth, blend
-    scale = dz / width[narrow]
-    # Nested offsets run from a gap of dz down to a radius of width / 16.
-    level = np.log(16 * scale / (BTM_RATIO - 1)) / math.log(BTM_RATIO)
-    depth[narrow] = np.ceil(level).astype(int) + 1
-    blend[narrow, 0] = np.minimum(1., np.log(scale) / math.log(BTM_RATIO))
-    blend[narrow, 1] = 1 + level - np.ceil(level)
+    steep = projected < dz
+    if narrow.any():
+        scale = dz / width[narrow]
+        # Nested offsets run from a gap of dz down to a radius of width / 16.
+        level = np.log(16 * scale / (BTM_RATIO - 1)) / math.log(BTM_RATIO)
+        depth[narrow] = np.ceil(level).astype(int) + 1
+        blend[narrow, 0] = np.minimum(1., np.log(scale) / math.log(BTM_RATIO))
+        blend[narrow, 1] = 1 + level - np.ceil(level)
+    if steep.any():
+        blend[steep, 2] = np.minimum(1., np.log(dz / projected[steep]) / math.log(BTM_RATIO))
     return depth, blend
 
 
-def _first_edge_grid(u, dz, span, depth, blend):
-    if not depth:
+def _first_edge_grid(u, dz, span, depth, blend, projection):
+    """Add points at the peak overlap and along the first peak, v = u (p + q) / p."""
+    if not depth and projection is None:
         return None
     torch = require_torch()
-
-    def weights(v):
-        step = (v[1:] - v[:-1]) / dz
-        return torch.cat([step[:1], .5 * (step[1:] + step[:-1]), step[-1:]])
-
-    k = torch.arange(depth, dtype=u.dtype, device=u.device)
-    off = (dz / (BTM_RATIO - 1)) * BTM_RATIO ** -k
-    base, i = torch.sort(torch.cat([u, -off[:-1], off[:-1]]))
-    v, j = torch.sort(torch.cat([base, -off[-1:], off[-1:]]))
-    # Both transitions use the same samples. Only the quadrature weights change.
-    pad = u.new_zeros(2)
-    uniform = torch.cat([(i < len(u)).to(u.dtype), pad])[j]
-    coarse = torch.cat([weights(base), pad])[j]
     mix = torch.as_tensor(blend, device=u.device, dtype=u.dtype)
-    fine = torch.lerp(coarse, weights(v), mix[:, 1:])
-    return v, _taper(v, span), torch.lerp(uniform, fine, mix[:, :1])
+
+    def weights(x):
+        v, order = torch.sort(x, dim=1)
+        step = (v[:, 1:] - v[:, :-1]) / dz
+        w = torch.cat([step[:, :1], .5 * (step[:, 1:] + step[:, :-1]), step[:, -1:]], 1)
+        return torch.empty_like(w).scatter_(1, order, w)
+
+    if depth:
+        k = torch.arange(depth, dtype=u.dtype, device=u.device)
+        off = (dz / (BTM_RATIO - 1)) * BTM_RATIO ** -k
+        extra = torch.stack([-off, off], 1).flatten()
+
+    def refine(x, w):
+        if not depth:
+            return x, w
+        v = torch.cat([x, extra.expand(len(x), -1)], 1)
+        coarse = torch.nn.functional.pad(weights(v[:, :-2]), (0, 2))
+        fine = torch.lerp(coarse, weights(v), mix[:, 1:2])
+        return v, torch.lerp(torch.nn.functional.pad(w, (0, 2 * depth)), fine, mix[:, :1])
+
+    if projection is None:
+        nodes, w = refine(u[None], torch.ones_like(u[None]))
+    else:
+        scale = torch.as_tensor(projection, device=u.device, dtype=u.dtype)[:, None]
+        x = torch.cat([scale * u, u.expand(len(scale), -1)], 1)
+        nodes, w = refine(x, weights(x))
+        if np.any(blend[:, 2] < 1):
+            _, base = refine(u[None], torch.ones_like(u[None]))
+            w = torch.lerp(torch.nn.functional.pad(base, (len(u), 0)), w, mix[:, 2:])
+    return nodes, w * _taper(nodes, span)
 
 
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
@@ -486,10 +505,10 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
     wA[~active] = wB[~active] = np.inf
     (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
-    outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / float(np.max(f)))
-    outer[~(onA | onB)] = 0
+    outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / float(np.max(f)), span)
+    project = blend[:, 2] > 0
     max_outer = int(outer.max())
-    points = (N + 2 * max_outer) * (N + 4 * K)
+    points = int(np.max(N + 2 * outer + N * project)) * (N + 4 * K)
     chunk = chunk or max(1, int(4e6 // points))
     if not preview:
         ft = torch.tensor(np.asarray(f, float), dtype=dt, device=device)
@@ -513,7 +532,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             depths[start:stop] = depth
             start = stop
         depths[~fine] = 0
-    groups = depths * (max_outer + 1) + outer
+    groups = 2 * (depths * (max_outer + 1) + outer) + project
     for s0 in range(0, len(it), chunk):
         n = min(chunk, len(it) - s0)
         if not preview:
@@ -521,26 +540,29 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
         level = groups[s0:s0 + n]
         valid = active[s0:s0 + n]
         for group in np.unique(level[valid]).tolist():
-            depth, first = divmod(group, max_outer + 1)
+            level_id, project_first = divmod(group, 2)
+            depth, first = divmod(level_id, max_outer + 1)
             sel = np.flatnonzero(valid & (level == group))
             g = s0 + sel
             if preview:
-                stats.pair(len(g), N + 2 * first, N, depth)
+                stats.pair(len(g), N * (1 + project_first) + 2 * first, N, depth)
                 continue
             rows = it[g]
             ir = None
             if cache is not None:
                 order = None if face_order is None else face_order[g].tobytes()
-                key = (rows.tobytes(), 2, depth, first, dz, dtb, span, lc, nloc, dt, device, kernel, sound_speed, order)
+                key = (rows.tobytes(), 2, depth, first, project_first, dz, dtb, span, lc,
+                       nloc, dt, device, kernel, sound_speed, order)
                 ir = cache.get(key)
             if ir is None:
                 # The product of reflected terms needs two reflections at the edges.
                 both = None
                 if face_order is not None and np.any(face_order[g] == 1):
                     both = (face_order[g] >= 2).astype(float)
+                scale = rows[:, 0] / (rows[:, 0] + rows[:, 1]) if project_first else None
                 ir = block(rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
                            depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed, both=both,
-                           outer=_first_edge_grid(u, dz, span, first, blend[g]))
+                           outer=_first_edge_grid(u, dz, span, first, blend[g], scale))
                 if cache is not None and ir is not None:
                     cache.put(key, ir)
             if ir is not None:
@@ -573,12 +595,12 @@ def _btm_kernel(name, device, *, triple=False):
     return backend.accumulate_triple if triple else backend.accumulate
 
 
-def _grid_rows(it, steps, on, K, outer=None):
+def _grid_rows(it, steps, on, K):
     """Adjacent height images can share the same planar quadrature grid."""
     change = np.any(it[1:, :3] != it[:-1, :3], axis=1)
     if K:
         for a, active in zip(steps, on, strict=True):
-            change |= (active[1:] != active[:-1]) | ((active[1:] | (outer is not None)) & (a[1:] != a[:-1]))
+            change |= (active[1:] != active[:-1]) | (active[1:] & (a[1:] != a[:-1]))
     first = np.r_[0, 1 + np.flatnonzero(change)]
     index = np.empty(len(it), np.int32)
     index[0] = 0
@@ -591,8 +613,8 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     """Pack the geometry, gain and four numerator and denominator pairs per edge into one row per path."""
     torch = require_torch()
     n, count = len(it), len(u)
-    first_u, first_tap = (u, tap) if outer is None else outer[:2]
-    points = len(first_u) * (count + 4 * K)
+    first_u, first_tap = (u[None], tap[None]) if outer is None else outer
+    points = first_u.shape[1] * (count + 4 * K)
     if u.is_cuda and (n * max(points, nloc, 23) >= 2 ** 31 or points > 65535 * 256):
         return _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, both, outer)
     columns = (it[:, :5], it[:, 9], *beta)
@@ -600,23 +622,22 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     p = torch.as_tensor(np.ascontiguousarray(p), dtype=u.dtype, device=u.device)
     p[:, 5] *= NU_W ** 2 / (16 * math.pi ** 2)
     grid = None
-    if K:
-        first, index = _grid_rows(it, steps, on, K, outer)
+    if K or outer is not None:
+        first, index = _grid_rows(it, steps, on, K)
         lengths = torch.as_tensor(it[first, :3], dtype=u.dtype, device=u.device)
         rs, mid, rr = (lengths[:, j, None, None] for j in range(3))
-        rows = first_u[None, :, None].expand(len(first), -1, 1)
+        rows = first_u[:, :, None]
+        rows = rows.expand(len(first), -1, 1) if len(rows) == 1 else rows[first]
         lines = [(rows * (rs + mid) / rs, steps[0][first], on[0][first]),
                  (rows * rr / (rr + mid), steps[1][first], on[1][first])]
         v, (da, db), w = _line_grid(u, rows, lines, K, dz)
-        if outer is not None:
-            w *= outer[2][first, :, None]
         grid = v, da, db, w * _taper(v, span), torch.as_tensor(index, device=u.device)
     ir = u.new_zeros((n, nloc))
     accumulate(p, first_u, first_tap, dz, dtb, lcut, ir, t0, grid, sound_speed)
     stats = _integration_stats.get()
     if stats is not None:
         stats.blocks["triton" if u.is_cuda else "numba"] += 1
-        stats.pair(n, len(first_u), count, K)
+        stats.pair(n, first_u.shape[1], count, K)
     return ir
 
 
@@ -625,18 +646,18 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     point is cut. beta: num, den of edge A and of edge B (_beta_terms); steps, on, K: the refined grids of z2 around
     the lines x_A = 1 and x_B = 1 (_refinement)."""
     torch = require_torch()
-    first_u, first_tap = (u, tap) if outer is None else outer[:2]
+    first_u, first_tap = (u[None], tap[None]) if outer is None else outer
     stats = _integration_stats.get()
     if stats is not None:
         stats.blocks["torch"] += 1
-        stats.pair(len(it), len(first_u), len(u), K)
+        stats.pair(len(it), first_u.shape[1], len(u), K)
     dt, device = u.dtype, u.device
     n = len(it)
     itt = torch.tensor(it[:, :10], dtype=dt, device=device)
     nA, cA, nB, cB = (torch.tensor(x, dtype=dt, device=device) for x in beta)
     rS, d0, rR, zs, zr = (itt[:, i, None, None] for i in range(5))
     H = rS + d0 + rR
-    U = first_u[None, :, None].expand(n, -1, 1)                                   # Offsets from the stationary heights
+    U = first_u[:, :, None].expand(n, -1, 1)                                   # Offsets from the stationary heights
     V, (DA, DB), w = _line_grid(u, U, [(U * (rS + d0) / rS, steps[0], on[0]),
                                        (U * rR / (rR + d0), steps[1], on[1])], K, dz)
     a = (zr - zs) * rS / H + U                                              # z1 - zs
@@ -646,9 +667,7 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     d = torch.sqrt(d0 ** 2 + b ** 2)
     l = torch.sqrt(rR ** 2 + c ** 2)
     L = m + d + l
-    if outer is not None:
-        w *= outer[2][:, :, None]
-    w = w * _taper(V, span) * (dz * first_tap)[None, :, None]
+    w = w * _taper(V, span) * (dz * first_tap)[:, :, None]
     keep = ((L <= lcut) & (w != 0)).nonzero(as_tuple=True)
     bi = keep[0]
     if not len(bi):
