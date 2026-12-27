@@ -4,12 +4,23 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
-## Unreleased
+## 0.6.0 - unreleased
 
 ### Added
 
-- Estimate diffraction grid sizes and output bytes before a sweep with `PreparedPaths.estimate`.
+- Compute impulse responses one source at a time with `Room.iter_rirs`.
+  Both `Room.rirs` and `Room.iter_rirs` accept a `MicArray` or microphone coordinates.
+- Calculate diffraction around a finite polygonal screen with `screen_transfer`.
+- Omit floor and ceiling reflections with `floor_ceiling_order=None`.
+- Estimate diffraction grid sizes, bin storage and output bytes with `PreparedPaths.estimate`.
+- Check playback block duration and buffer sizes with `Auralizer.estimate`.
+- Find a common cutoff for recorded responses with `diffractroom.tail.response_length`.
+- Use a common BTM grid for separate frequency sweeps with `btm_grid_hz`.
+- Blend UTD and BTM near shadow boundaries with `blend_shadow_boundaries=True`.
+- Estimate a common recording offset with `ResponseGrid.estimate_time_offset`.
+- Set a separate directivity function for each speaker with `Auralizer.add_source`.
 - Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
+  Use one shared grid or a separate grid for each microphone.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.
 - Compile interpolation and arrival alignment with `ResponseGrid(use_numba=True)`.
@@ -22,15 +33,48 @@ third digit does not.
 
 ### Changed
 
+- Reduce memory use in `Room.render` by mixing one source at a time by default.
+- Mix sources in the frequency domain and reuse active response spectra during playback.
+- Split long impulse responses into partitions for short playback blocks.
+- Evaluate UTD transition series only where needed on the CPU.
+- Use a zoom FFT for long, evenly spaced diffraction sweeps.
+- Split microphone batches when binned edge responses exceed the cache budget.
+- Reuse wall factors and group cached edge responses across frequency blocks.
+- Compute prepared responses once per distinct microphone position.
+- Share interpolation weights across wedge faces and load the BTM correction on demand.
+- Merge and integrate double diffraction grids one row at a time on the CPU.
 - Reduce the cost of arrival alignment for individual positions and batches.
+- Accumulate third-order diffraction directly into time bins with Numba and Triton.
+- Evaluate double diffraction with a total reflection limit in one pass.
 - Skip unused recordings when microphones move along different axes.
 - Reject interpolation across walls when a room is supplied to `ResponseGrid` sampling methods.
+  Report the blocked microphone and recording indices.
 
 ### Fixed
 
+- Reject masked signals and masked or complex source coordinates in multi-source calculations.
+- Correct grazing reflections at the two ends of a short absorbing face.
+- Integrate close to the path length limit when the regular grid misses a two-edge path.
+- Respect `use_numba=False` in first-arrival and corner visibility searches.
+- Use reciprocal impedance factors in the second-order BTM integral.
+- Make two-edge UTD coefficients independent of propagation direction.
+- Limit the angular range of the reflection correction on long walls.
+- Match specular and single-edge reflection factors at a wall end.
+- Apply the same wall-end tolerance in both directions of a reflected path.
+- Warn when the selected frequency band leaves the early impulse response silent.
+- Keep double diffraction finite near an absorbing face when limiting wall reflections.
+- Support reversed arrays and frequency columns from packed records.
+- Reject masked frequencies and directivity gains, and require real frequencies.
+- Pass only requested frequencies of at least 1 Hz to source directivity functions.
+- Load rooms, prepared paths and response grids saved with 0.5.0.
+- Resolve overlapping diffraction peaks near a wall end.
+- Count coincident reflections along a rigid wall end in the second-order BTM integral.
+- Keep low-frequency diffraction contributions on short integration grids.
 - Keep prepared responses available after a rejected source or microphone position.
 - Preserve microphone coordinate precision when sampling at recorded positions.
 - Use consistent distance limits for path lists and synthesis.
+- Keep grazing rays on the correct face when a floor plan is mirrored.
+- Use the adjacent path segments to test clearance at the second diffracting edge.
 - Count a reflection at a wall end once, even at grazing incidence.
 - Match the diffraction limit to the path weight when a microphone is close to an edge.
 - Reject masked samples in lists and tuples of recordings.
