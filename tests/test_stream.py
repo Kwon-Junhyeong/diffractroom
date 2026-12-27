@@ -2561,6 +2561,16 @@ def test_lanczos_weights_and_limits(dtype):
         ResponseGrid(p[1:] ** 2, np.eye(len(p) - 1)).sample(q[-1], method="lanczos")
 
 
+def test_cubic_cancellation_in_last_sample():
+    points = np.column_stack((np.arange(1., 5.), np.ones((4, 2))))
+    q = [[2.39, 1., 1.], [2.5, 1., 1.]]
+    h = np.full((4, 32769), 30001.3)
+    h[::2] *= -1
+    full = ResponseGrid(points, h).sample(q, method="cubic")
+    last = ResponseGrid(points, h[:, -1:]).sample(q, method="cubic")
+    np.testing.assert_array_equal(full[:, -1:], last)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int16])
 def test_long_recordings_with_shared_neighbours(dtype):
     points = np.array([[1., 1., 1.], [2., 1., 1.], [3., 1., 1.]])
