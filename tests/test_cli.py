@@ -37,6 +37,68 @@ def test_wav_channels_and_decay(tmp_path, options):
     np.testing.assert_array_equal(wavfile.read(output)[1], y)
 
 
+def test_seeded_responses_in_source_order(tmp_path):
+    plan = tmp_path / "room.pgm"
+    plan.write_bytes(b"P5\n12 10\n255\n" + bytes([255]) * 120)
+    outputs = [tmp_path / "left.wav", tmp_path / "right.WAV"]
+    main([str(plan), "--cell", ".5", "--device", "cpu", "--fs", "8000", "--duration", ".02",
+          "--source", "1", "2", "1", "--source", "4", "2", "1",
+          "--mic", "3", "2", "1", "--mic", "2", "2", "1", "--channel-batch", "2",
+          "--absorption", ".25", "--tail", "--seed", "71", "--lmax", "3", "--fmax", "2000",
+          "-o", str(outputs[0]), "--output", str(outputs[1])])
+    room = Room.from_image(plan, .5, xi=xi_from_absorption(.25), device="cpu")
+    expected = room.rirs([(1, 2, 1), (4, 2, 1)], [(3, 2, 1), (2, 2, 1)], fs=8000, duration=.02,
+                         channel_batch=2, tail=True, seed=71, lmax=3, fmax=2000)
+    for path, response in zip(outputs, expected):
+        fs, audio = wavfile.read(path)
+        assert fs == 8000 and audio.dtype == np.float32
+        np.testing.assert_array_equal(audio, response.T.astype(np.float32))
+
+
+def test_write_each_response_before_computing_next(tmp_path, monkeypatch, capsys):
+    plan = tmp_path / "room.pgm"
+    plan.write_bytes(b"P5\n12 10\n255\n" + bytes([255]) * 120)
+    first, second = tmp_path / "a.wav", tmp_path / "b.wav"
+
+    def responses(self, sources, receivers, **options):
+        yield np.array([[0.], [-1.5], [1e-60]])
+        np.testing.assert_array_equal(wavfile.read(first)[1], [[0, -1.5, 0]])
+        yield np.zeros((3, 1))
+
+    monkeypatch.setattr(Room, "iter_rirs", responses)
+    main([str(plan), "--cell", ".5", "--device", "cpu",
+          "--source", "1", "2", "1", "--source", "4", "2", "1",
+          "--mic", "3", "2", "1", "--mic", "2", "2", "1", "--mic", "5", "2", "1",
+          "-o", str(first), "-o", str(second)])
+    a, b = capsys.readouterr().out.split(str(second))
+    assert "Channels 1, 3 are silent" in a and a.count("--arrivals") == 1
+    assert "Peak amplitude 1.5 exceeds full scale" in a
+    assert "All channels are silent" in b and b.count("--arrivals") == 1
+    assert "Peak amplitude" not in b
+
+
+@pytest.mark.parametrize("extra, error", [
+    ([], "one --output per --source"),
+    (["-o", "b.wav", "-o", "c.wav"], "one --output per --source"),
+    (["-o", "b.png"], "--output must be a .wav file"),
+    (["-o", "sub/../a.wav"], "duplicate output path"),
+    (["-o", "existing.wav"], "already exists"),
+    (["-o", "missing/b.wav"], "output directory"),
+    (["-o", "b.wav", "--signal", "x.wav", "--signal", "y.wav"], "exactly one --output"),
+])
+def test_check_all_outputs_before_loading_plan(tmp_path, monkeypatch, capsys, extra, error):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+    existing = tmp_path / "existing.wav"
+    existing.write_bytes(b"keep")
+    with pytest.raises(SystemExit):
+        main(["missing.pgm", "--cell", ".5", "--source", "1", "2", "1", "--source", "4", "2", "1",
+              "--mic", "3", "2", "1", "--preview", "plan.png", "-o", "a.wav", *extra])
+    assert error in capsys.readouterr().err
+    assert existing.read_bytes() == b"keep"
+    assert not (tmp_path / "a.wav").exists() and not (tmp_path / "plan.png").exists()
+
+
 def test_grid_info_rotated_image_and_ros_map(tmp_path, capsys):
     image = tmp_path / "floor.pgm"
     image.write_bytes(b"P5\n12 8\n255\n" + bytes([255]) * 96)
