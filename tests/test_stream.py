@@ -225,6 +225,76 @@ def test_mixed_source_blocks(monkeypatch):
             start += n
 
 
+@pytest.mark.parametrize("first,last,freq", [(120, 123, 8000), (123, 120, 8000), (130, 134, 16000)])
+def test_moving_arrival_and_fixed_reflection(first, last, freq):
+    fs = 48000
+    n = 512
+    offset = 64
+    t = np.arange(3 * n)
+    tone = lambda x: np.sin(2 * np.pi * freq / fs * x)
+    p = np.column_stack(((np.array([first, last]) - offset) * 343 / fs, np.ones((2, 2))))
+    h = np.zeros((2, n))
+    pulse = [.25, .5, .25]
+    for row, delay in zip(h, [first, last]):
+        row[delay:delay + len(pulse)] = pulse
+        row[400] = -.2
+    with Auralizer(fs=fs, duration=n / fs) as a:
+        a.add_measured_source("x", (0., 1., 1.), tone(t), ResponseGrid(p, h), align=True,
+                              time_offset=offset / fs, half_width=8 / fs, variable_delay=True)
+        a.set_array(p[0])
+        a.step(n)
+        a.set_array(p[1])
+        y = a.step(n)[0]
+        steady = a.step(n)[0]
+    delay = first + (last - first) * (np.arange(n) + .5) / n
+    expected = sum(g * tone(t[n:2*n] - delay - j) for j, g in enumerate(pulse))
+    expected -= .2 * tone(t[n:2*n] - 400)
+    assert np.linalg.norm(y - expected) < .001 * np.linalg.norm(expected)
+    np.testing.assert_allclose(steady, np.convolve(tone(t), h[1])[2*n:3*n], atol=1e-12)
+
+
+def test_variable_delay_requires_alignment_and_preserves_causality():
+    fs = 48000
+    p = np.array([[.3, 1., 1.], [.4, 1., 1.], [.5, 1., 1.]])
+    h = np.random.default_rng(97).standard_normal((3, 128))
+    grid = ResponseGrid(p, h)
+    signal = np.zeros(192)
+    signal[-1] = 1.
+    with Auralizer(fs=fs, duration=128 / fs) as a:
+        a.set_array(p[0])
+        with pytest.raises(ValueError, match="align=True"):
+            a.add_measured_source("x", SRC, signal, grid, variable_delay=True)
+        a.add_measured_source("x", (0., 1., 1.), signal, grid, align=True, variable_delay=True, half_width=16/fs)
+        a.step(128)
+        a.set_array(p[1])
+        np.testing.assert_allclose(a.step(64)[0, :-1], 0., atol=1e-13)
+
+
+@pytest.mark.parametrize("first", [1, 14, 490, 502])
+def test_moving_pulse_near_recording_ends(first):
+    fs = 48000
+    delays = np.array([first, first + 3])
+    p = np.column_stack((delays * 343 / fs, np.ones((2, 2))))
+    h = np.eye(512)[delays] - np.eye(512)[delays + 6]
+    x = np.sin(np.arange(2048) * (2 * np.pi / 6))
+    src = (0., 1., 1.)
+    with Auralizer(fs=fs, duration=512 / fs) as a:
+        a.add_measured_source("x", src, x, ResponseGrid(p, h), align=True, variable_delay=True)
+        a.set_array(p[0])
+        with pytest.raises(ValueError, match="16 samples"):
+            a.step(960)
+    padded = np.pad(h, ((0, 0), (128, 128)))
+    with Auralizer(fs=fs, duration=768 / fs) as a:
+        a.add_measured_source("x", src, x, ResponseGrid(p, padded), align=True, variable_delay=True,
+                              time_offset=128 / fs)
+        a.set_array(p[0])
+        a.step(960)
+        a.set_array(p[1])
+        np.testing.assert_allclose(a.step(512), 0., atol=1e-12)
+
+
+
+
 @pytest.mark.parametrize("length", [16384, 16411, 48000])
 def test_long_response_blocks_and_fades(length):
     blocks = [length + 5, 1, 32, 128, 128, 130, length // 16, length // 16 + 1, 960, 960, length]
