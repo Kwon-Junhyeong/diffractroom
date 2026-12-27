@@ -1,5 +1,7 @@
 """Array path correspondence and horizontal transfer functions."""
 
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -187,7 +189,17 @@ def test_frequency_views():
         np.testing.assert_allclose(sum(row["transfer"] for row in rows), reference, atol=1e-12)
 
 
-@pytest.mark.parametrize("bad", [np.array([250.+1j]), np.ma.array([250., 500.], mask=[False, True]),
+def test_numeric_frequency_types():
+    room = Room(door_grid(), backend="numpy", double_diffraction="utd", use_numba=False)
+    paths = room.prepare([4.5, 4.5, 1.4], [3., 7.6, .2], lmax=8.)
+    freqs = [250.5, 550.25]
+    expected = paths.transfer(freqs)
+    for values in (np.array(freqs, dtype=object), [Fraction(501, 2), Decimal("550.25")]):
+        np.testing.assert_array_equal(paths.transfer(values), expected)
+
+
+@pytest.mark.parametrize("bad", [np.array([250.+1j]), [True, 250.], np.array([250.+1j], dtype=object),
+                                 np.ma.array([250., 500.], mask=[False, True]),
                                  [np.ma.masked, 500.], np.array([True, False])])
 def test_invalid_frequency_values(bad):
     room = Room(door_grid(), backend="numpy", double_diffraction="utd", use_numba=False)

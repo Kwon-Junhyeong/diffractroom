@@ -4,6 +4,7 @@ Wall reflections unfold in the floor plan. Floor and ceiling reflections use sou
 """
 import math
 from functools import partial
+from numbers import Number
 
 import numpy as np
 from scipy.special import wofz
@@ -79,9 +80,18 @@ def _measurement(values, name):
 def _frequencies(freqs):
     """Keep a one-dimensional frequency array in the supplied order."""
     raw = _measurement(freqs, "freqs")
-    if raw.ndim > 1 or raw.dtype.kind not in "fiu":
+    if raw.ndim > 1:
         raise ValueError("freqs must be a 1D array of real frequencies in Hz")
-    f = np.atleast_1d(np.asarray(raw, float))
+    if isinstance(freqs, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in freqs):
+        raise ValueError("freqs must contain real frequencies in Hz")
+    if raw.dtype.kind not in "fiu":
+        if raw.dtype.kind != "O" or any(not isinstance(x, Number) or isinstance(x, bool) or np.iscomplexobj(x)
+                                         for x in raw.flat):
+            raise ValueError("freqs must contain real frequencies in Hz")
+    try:
+        f = np.atleast_1d(np.asarray(raw, float))
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("freqs must contain finite frequencies in Hz") from exc
     if not np.all(np.isfinite(f)):
         raise ValueError("freqs must contain finite frequencies in Hz")
     # Reversed views and packed record columns can have strides unsupported by PyTorch.
