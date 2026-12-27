@@ -267,6 +267,14 @@ def _refinement(widths, dz):
     return a, on, int(math.ceil(math.log(dz / amin) / math.log(BTM_RATIO))) + 1 if amin < dz else 0
 
 
+def _line_offsets(u, a, k, dz):
+    torch = require_torch()
+    a = torch.as_tensor(a, dtype=u.dtype, device=u.device)[:, None]
+    step = torch.clamp(a * BTM_RATIO ** k, max=dz)
+    off = torch.cumsum(step, 1) - 0.5 * step[:, :1]
+    return torch.cat([-off.flip(1), off], 1)
+
+
 def _line_grid(u, rows, lines, K, dz):
     """Merge uniform and refined edge grids for rows [n, R, 1].
 
@@ -278,11 +286,8 @@ def _line_grid(u, rows, lines, K, dz):
     own = []
     k = torch.arange(K, dtype=u.dtype, device=u.device)
     for centre, a, on in lines if K else ():
-        a = torch.as_tensor(a, dtype=u.dtype, device=u.device)[:, None]
         on = torch.as_tensor(on, device=u.device)[:, None, None]
-        step = torch.clamp(a * BTM_RATIO ** k, max=dz)
-        off = torch.cumsum(step, 1) - 0.5 * step[:, :1]
-        off = torch.cat([-off.flip(1), off], 1)[:, None, :].expand(n, R, 2 * K)
+        off = _line_offsets(u, a, k, dz)[:, None, :].expand(n, R, 2 * K)
         V.append(torch.where(on, centre + off, rows.expand(n, R, 2 * K)))
         own.append((off, on))
     D = [[v - centre for v in V] for centre, _, _ in lines]
@@ -659,8 +664,17 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
         rows = rows.expand(len(first), -1, 1) if len(rows) == 1 else rows[first]
         lines = [(rows * (rs + mid) / rs, steps[0][first], on[0][first]),
                  (rows * rr / (rr + mid), steps[1][first], on[1][first])]
-        v, (da, db), w = _line_grid(u, rows, lines, K, dz)
-        grid = v, da, db, w * _taper(v, span), torch.as_tensor(index, device=u.device)
+        if u.is_cuda:
+            v, (da, db), w = _line_grid(u, rows, lines, K, dz)
+            grid = v, da, db, w * _taper(v, span), torch.as_tensor(index, device=u.device)
+        else:
+            from ._numba_btm import _merge_grid
+            k = torch.arange(K, dtype=u.dtype)
+            centres = [centre[..., 0].numpy() for centre, _, _ in lines]
+            offsets = [_line_offsets(u, a, k, dz).numpy() for _, a, _ in lines]
+            active = [mask for _, _, mask in lines]
+            base = rows[..., 0].contiguous().numpy()
+            grid = (*_merge_grid(u.numpy(), base, *centres, *offsets, *active, dz, span), index)
     ir = u.new_zeros((n, nloc))
     accumulate(p, first_u, first_tap, dz, dtb, lcut, ir, t0, grid, sound_speed)
     stats = _integration_stats.get()

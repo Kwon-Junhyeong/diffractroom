@@ -140,6 +140,30 @@ def test_numba_includes_path_at_exact_cut():
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
 
 
+@pytest.mark.parametrize("depth", [0, 7, 42])
+def test_numba_coincident_grid_points(depth):
+    pytest.importorskip("numba")
+    from diffractroom._numba_btm import _merge_grid
+
+    dz, span = 1 / 32, .5
+    u = torch.arange(-span + dz / 2, span, dz, dtype=torch.float64)
+    rows = u[None, :, None].expand(3, -1, -1).contiguous()
+    # At u = dz / 2 the first point of each refinement coincides with u.
+    steps = np.full(3, dz / 2)
+    a, b = np.array([True, True, False]), np.array([True, False, True])
+    lines = [(1.5 * rows, steps, a), (.5 * rows, steps, b)]
+    v, (da, db), weight = diffraction._line_grid(u, rows, lines, depth, dz)
+    weight *= diffraction._taper(v, span)
+    off = diffraction._line_offsets(u, steps, torch.arange(depth, dtype=u.dtype), dz).numpy()
+    centres = [line[..., 0].numpy() for line, _, _ in lines]
+    *result, counts = _merge_grid(u.numpy(), rows[..., 0].numpy(), *centres, off, off, a, b, dz, span)
+    keep = weight.numpy() != 0.
+    np.testing.assert_array_equal(counts, keep.sum(axis=2))
+    packed = np.arange(v.shape[2]) < counts[..., None]
+    for got, ref in zip(result, (v, da, db, weight), strict=True):
+        np.testing.assert_allclose(got[packed], ref.numpy()[keep], rtol=1e-13, atol=1e-15)
+
+
 def test_numba_uniform_grid(monkeypatch):
     pytest.importorskip("numba")
     items = [[3., .2, 3., z, 1.2, .8, 1.5 * math.pi, 0., math.pi + .8, gain, 1., 1., 1., .7]
@@ -175,13 +199,14 @@ def test_height_image_grids(integral, monkeypatch):
     expected = diffraction.btm2_each(*args, dtype=dt)
     kernel = diffraction._btm_kernel(name, device)
     sizes = []
-    original = diffraction._line_grid
+    original = diffraction._grid_rows
 
-    def grid(u, rows, lines, K, dz):
-        sizes.append(len(rows))
-        return original(u, rows, lines, K, dz)
+    def grid(*args):
+        first, index = original(*args)
+        sizes.append(len(first))
+        return first, index
 
-    monkeypatch.setattr(diffraction, "_line_grid", grid)
+    monkeypatch.setattr(diffraction, "_grid_rows", grid)
     actual = diffraction.btm2_each(*args, dtype=dt, kernel=kernel)
     assert sizes == [2]
     for a, b in zip(actual, expected, strict=True):

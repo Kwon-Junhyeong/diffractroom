@@ -52,8 +52,76 @@ def _beta_parts(p, e):
     return direct, reflected
 
 
+@nb.njit(cache=True, error_model="numpy")
+def _merge_grid(u, rows, ca, cb, off_a, off_b, on_a, on_b, dz, span):
+    """Merge the base grid and two sorted refinements. Keep only nonzero weights."""
+    n, nr = rows.shape
+    width = off_a.shape[1]
+    shape = (n, nr, len(u) + 2 * width)
+    v, da, db, w = np.empty(shape), np.empty(shape), np.empty(shape), np.empty(shape)
+    counts = np.empty((n, nr), np.int32)
+    for i in range(n):
+        # Repeated points on an inactive line have zero weight except at the two ends.
+        count_a = width if on_a[i] else min(2, width)
+        count_b = width if on_b[i] else min(2, width)
+        for j in range(nr):
+            a, b = ca[i, j], cb[i, j]
+            base = rows[i, j]
+            ia = ib = iu = size = 0
+            last = -1
+            prev = prev_a = prev_b = left = 0.
+            # The final step closes the weight of the last point.
+            for k in range(len(u) + count_a + count_b + 1):
+                x = u[iu] if iu < len(u) else math.inf
+                xa = xb = math.inf
+                if ia < count_a:
+                    xa = a + off_a[i, ia] if on_a[i] else base
+                if ib < count_b:
+                    xb = b + off_b[i, ib] if on_b[i] else base
+                if x <= xa and x <= xb:
+                    line, dx, dy = 0, x - a, x - b
+                    iu += 1
+                elif xa <= xb:
+                    line, x = 1, xa
+                    dx = off_a[i, ia] if on_a[i] else x - a
+                    dy = x - b
+                    ia += 1
+                else:
+                    line, x = 2, xb
+                    dx = x - a
+                    dy = off_b[i, ib] if on_b[i] else x - b
+                    ib += 1
+                # Use local offsets when subtracting two close points on one line.
+                gap = x - prev
+                if last == line == 1:
+                    gap = dx - prev_a
+                elif last == line == 2:
+                    gap = dy - prev_b
+                if k and abs(prev) < span:
+                    weight = .5 * (left + gap)
+                    if not width:
+                        weight = dz
+                    elif k == 1:
+                        weight = gap
+                    elif x == math.inf:
+                        weight = left
+                    if abs(prev) > .8 * span:
+                        weight *= .5 + .5 * math.cos(math.pi * ((abs(prev) / span - .8) / .2))
+                    if weight:
+                        v[i, j, size] = prev
+                        da[i, j, size] = prev_a
+                        db[i, j, size] = prev_b
+                        w[i, j, size] = weight
+                        size += 1
+                prev, prev_a, prev_b, left, last = x, dx, dy, gap, line
+            counts[i, j] = size
+    return v, da, db, w, counts
+
+
 @nb.njit(parallel=True, cache=True, error_model="numpy")
 def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, both):
+    v, da, db, w, counts, index = grid
+    uniform = len(index) == 0
     for task in nb.prange(len(p) * parts):
         i, part = divmod(np.int64(task), parts)
         u = offsets[0 if len(offsets) == 1 else i]
@@ -62,12 +130,8 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, b
         pa, pb = p[i, 6:14], p[i, 14:22]
         h = rs + mid + rr
         z = zr - zs
-        if grid is None:
-            count = len(u)
-        else:
-            v, da, db, w, index = grid
-            row = index[i]
-            count = v.shape[2]
+        row = 0 if uniform else index[i]
+        count = len(u) if uniform else v.shape[2]
         lengths = np.empty(count, np.float64)
         amplitudes = np.empty(count, np.float64)
         for j in range(part * len(u) // parts, (part + 1) * len(u) // parts):
@@ -75,11 +139,13 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, b
             m = math.sqrt(rs * rs + a * a)
             if tap[j] == 0.0 or m + mid + rr > cut:
                 continue
-            if grid is None:
+            if uniform:
                 centre_a = u[j] * (rs + mid) / rs
                 centre_b = u[j] * rr / (rr + mid)
+            else:
+                count = counts[row, j]
             for k in range(count):
-                if grid is None:
+                if uniform:
                     z2 = u[k]
                     diff_a = z2 - centre_a
                     diff_b = z2 - centre_b
@@ -118,8 +184,13 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, b
                 ir[task, ix + 1] += amp * frac
 
 
+# A single array signature keeps uniform and refined grids in one compiled kernel.
+_UNIFORM_GRID = (np.empty((0, 0, 0)),) * 4 + (np.empty((0, 0), np.int32), np.empty(0, np.int32))
+
+
 def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
-    buffers = None if grid is None else tuple(x.numpy() for x in grid)
+    if grid is None:
+        grid = _UNIFORM_GRID
     out = ir.numpy()
     # Split short path batches along the first edge. Each task owns its time bins.
     workers = nb.get_num_threads()
@@ -127,7 +198,7 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     if 0 < len(p) < 2 * workers:
         parts = max(1, min(workers // math.gcd(workers, len(p)), u.shape[1] // 16, (8 << 20) // out.nbytes))
     bins = out if parts == 1 else np.zeros((len(p) * parts, out.shape[1]), dtype=out.dtype)
-    _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), buffers, speed, parts,
+    _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), grid, speed, parts,
                 p[:, 22].numpy() if p.shape[1] == 23 else None)
     if parts > 1:
         bins.reshape(len(p), parts, -1).sum(axis=1, out=out)
