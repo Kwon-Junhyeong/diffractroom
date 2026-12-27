@@ -892,13 +892,18 @@ def test_double_diffraction_grazing_distance(compiled):
     occ[20:, 3:] = 1
     occ[19:, 5:] = 1
     src = [.24, 4.55, 1.7]
-    mics = [[1.4, 3.6 + dy, 1.7] for dy in (-2e-7, 2e-7)]
+    # Rotate the ray at the first edge until it clears the second edge by exactly GRAZE.
+    angle = -math.atan(.5)
+    limit = math.asin(1.e-7 / math.hypot(.4, .2))
+    mics = [[1.4, 4. + .8 * math.tan(angle + a), 1.7] for a in (-.9 * limit, .9 * limit, -limit, limit)]
     room = Room(occ, cell=.2, height=3.4, max_reflections=0, max_length=1.7,
                 backend="numpy", double_diffraction="utd", match_reflection_order=True, use_numba=compiled)
     components = room.transfer(src, mics, np.arange(200., 1800., 100.), components=True)
+    blocked = [1.4, 3.6 + math.sqrt(5) * 1.e-7, 1.7]
+    assert not room.paths(src, blocked)["d1"]
     for name in ("d1", "d2"):
-        a, b = components[name]
-        assert np.linalg.norm(a - b) < 1e-4 * np.linalg.norm(a)
+        for a, b in components[name].reshape(2, 2, -1):
+            assert np.linalg.norm(a - b) < 1e-4 * np.linalg.norm(a)
 
 
 def test_matching_reflections_preserves_specular_paths():
@@ -1080,6 +1085,22 @@ def test_grazing_wall_step_after_transpose():
     reverse = Room(occ.T, **opts).transfer(src[[1, 0, 2]], mic[[1, 0, 2]], f, components=True)
     for name in forward:
         np.testing.assert_allclose(reverse[name], forward[name], atol=1e-11)
+
+
+def test_wall_step_at_grazing_limit():
+    pytest.importorskip("torch")
+    occ = np.zeros((80, 84))
+    occ[42:, 37:39] = 1
+    occ[44:49, :37] = 1
+    src = np.array([.425, .68, 1.25])
+    mic = np.array([1.175, .84 + 1.0875e-6, 1.25])
+    opposite = np.array([1.68, 1.6, 2.5])
+    opts = dict(cell=.02, btm_span=.65, btm_ppw=6, device="cpu", max_length=1.31, reflected_triples=True)
+    f = np.arange(500., 1501., 250.)
+    forward = Room(occ, **opts).transfer(src, mic, f, components=True)
+    rotated = Room(occ[::-1, ::-1], **opts).transfer(opposite - src, opposite - mic, f, components=True)
+    for name in forward:
+        np.testing.assert_allclose(rotated[name], forward[name], atol=1e-10)
 
 
 def test_reflected_triples_distance_threshold():

@@ -9,7 +9,7 @@ from contextvars import ContextVar
 import numpy as np
 from scipy.special import fresnel
 
-from .geometry import C_SOUND, GRAZE
+from .geometry import C_SOUND, grazing_limit
 
 NU_W = 2.0 / 3.0                          # pi divided by the exterior angle
 _integration_stats = ContextVar("integration_stats", default=None)
@@ -147,7 +147,7 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
     """
     x = (math.pi + sgn * beta) / (2 * n)
     d = x - math.pi * np.round(x / math.pi)
-    grazing = 2 * n * np.abs(d) * h < GRAZE
+    grazing = 2 * n * np.abs(d) * h <= grazing_limit(h)
     near = (np.abs(d) < 1e-6) | grazing
     s = np.where(grazing, 0.0, np.sign(d))
     T = lambda v: xp.as_tensor(v, dtype=k.dtype, device=k.device)[:, None] if _is_torch(xp) else v[:, None]
@@ -204,13 +204,14 @@ def _beta_terms(th_s, th_r, p, q, r0, rn):
     Terms within GRAZE of a boundary vanish. PHI_MIN bounds the angular distance for the remaining terms.
     """
     h = p * q / (p + q)
+    limit = grazing_limit(p + q) * NU_W
     num, den = [], []
     phi = np.full(len(th_s), np.pi)
     for a in (1, -1):
         for c in (1, -1):
             ph = NU_W * (np.pi + a * th_s + c * th_r)
             ph = ph - 2 * np.pi * np.round(ph / (2 * np.pi))
-            on = np.abs(ph) * h > GRAZE * NU_W
+            on = np.abs(ph) * h > limit
             ph = np.where(on & (np.abs(ph) < PHI_MIN), np.copysign(PHI_MIN, ph), ph)
             num.append(np.where(on, np.sin(ph), 0.0) * (rn if c == 1 else r0))
             den.append(np.where(on, 2 * np.sin(0.5 * ph) ** 2, 1.0))

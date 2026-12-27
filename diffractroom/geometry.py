@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import _numba_paths
-from ._numba_paths import AT_CORNER, GRAZE, ON_LINE
+from ._numba_paths import AT_CORNER, GRAZE, ON_LINE, grazing_limit
 
 C_SOUND = 343.0        # speed of sound (m/s)
 ON_WALL = 1e-6         # Wall contact tolerance (m)
@@ -271,7 +271,7 @@ class Geometry:
         L = math.sqrt(L2)
         s = r @ d / L
         off = np.abs(r[:, 0] * d[1] - r[:, 1] * d[0]) / L
-        crossed = (off < GRAZE) & (s > 10 * GRAZE) & (s < L - 10 * GRAZE)
+        crossed = (off <= grazing_limit(L)) & (s > 10 * GRAZE) & (s < L - 10 * GRAZE)
         # At grazing incidence the intersection can lie far along the wall from its counted end.
         for end in (first, last):
             if end is not None:
@@ -291,7 +291,7 @@ class Geometry:
         s = np.array([-(b[1] - a[1]), b[0] - a[0]]) * (GRAZE / L)
         a, b = np.asarray(a, float), np.asarray(b, float)
         # The shift already accounts for the full grazing tolerance.
-        tol = 8 * np.finfo(float).eps * self.cell * max(self.occ.shape)
+        tol = 2 * np.finfo(float).eps * max(1., abs(a[0]), abs(a[1]), abs(b[0]), abs(b[1]))
         return self._open(a + s, b + s, tol) == 2 or self._open(a - s, b - s, tol) == 2
 
     def _open(self, a, b, tol=ON_LINE):

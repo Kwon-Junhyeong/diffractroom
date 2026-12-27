@@ -14,7 +14,15 @@ GRAZE = 1e-7                              # Corner and wall-end tolerance (m)
 ON_LINE = 1e-9                            # Grid alignment tolerance (m)
 AT_CORNER = 1e-11                         # Concave corner tolerance (m)
 
+
+def grazing_limit(length):
+    """Allowance for roundoff in a projected distance at the grazing threshold."""
+    return GRAZE + 8 * np.finfo(np.float64).eps * np.maximum(1., length)
+
+
 if AVAILABLE:
+    nb.extending.register_jitable(grazing_limit)
+
     @nb.njit(cache=True)
     def free_pt(occ, cell, x, y, tol):
         H, W = occ.shape
@@ -91,7 +99,7 @@ if AVAILABLE:
         dx, dy = bx - ax, by - ay
         s = GRAZE / math.sqrt(dx * dx + dy * dy)
         sx, sy = -dy * s, dx * s
-        tol = 8 * np.finfo(np.float64).eps * cell * max(occ.shape)
+        tol = 2 * np.finfo(np.float64).eps * max(1., abs(ax), abs(ay), abs(bx), abs(by))
         return (_open(occ, pin, cell, ax + sx, ay + sy, bx + sx, by + sy, tol) == 2
                 or _open(occ, pin, cell, ax - sx, ay - sy, bx - sx, by - sy, tol) == 2)
 
@@ -122,11 +130,12 @@ if AVAILABLE:
         if L2 < 1e-12:
             return 0
         L = math.sqrt(L2)
+        limit = grazing_limit(L)
         c = 0
         for i in range(CP.shape[0]):
             rx, ry = CP[i, 0] - ax, CP[i, 1] - ay
             s = (rx * dx + ry * dy) / L
-            if abs(rx * dy - ry * dx) / L < GRAZE and 10 * GRAZE < s < L - 10 * GRAZE:
+            if abs(rx * dy - ry * dx) / L <= limit and 10 * GRAZE < s < L - 10 * GRAZE:
                 x, y = CP[i, 0], CP[i, 1]
                 if (x == x0 and y == y0) or (x == x1 and y == y1):
                     continue
