@@ -339,6 +339,16 @@ before playback advances.
 The extra filtering runs for each moving channel and can take longer than
 the block duration. Time the busiest part of the route before live playback.
 
+**Playback of a fixed signal.** For one shared grid per source,
+`precompute=True` with `loop=False` and `align=False` moves convolution to
+source registration. The microphone positions can still change. This saves
+work per block when a few long recordings serve many positions.
+With $M$ recordings of $L$ samples and $N$ input samples, the stored audio
+uses $8M(N+L-1)$ bytes per source. `max_bytes` limits this storage to 256 MiB
+per source by default. It excludes temporary buffers and interpolation weights.
+`estimate(n)` reports the stored audio in `precomputed_bytes` and the current
+indices and weights in `plan_bytes`. Measure setup time and block time separately.
+
 For large grids, `ResponseGrid(positions, responses, use_numba=True)` compiles the
 interpolation loops when you register the source. This requires Numba and float32
 or float64 recordings. Store each response contiguously along the time axis.

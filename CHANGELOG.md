@@ -23,6 +23,7 @@ third digit does not.
 - Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
   Use one shared grid or a separate grid for each microphone.
 - Vary the first arrival delay within each block with `variable_delay=True`.
+- Precompute playback on a shared recording grid with `precompute=True`.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.
 - Compile interpolation and arrival alignment with `ResponseGrid(use_numba=True)`.

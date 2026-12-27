@@ -777,6 +777,18 @@ contributions with weights $1-w$ and $w$. It uses a 33-tap Kaiser-windowed
 sinc with 4,096 fractional steps per sample. The rest of each response keeps
 its original delay. This assumes the delay varies linearly over the block.
 
+With `precompute=True` the renderer instead stores the full convolution of
+each recorded response with the input signal. For fixed input $x$, responses
+$h_j$ and spatial weights $a_j$, linearity gives
+
+$$
+x * \left(\sum_j a_j h_j\right) = \sum_j a_j (x * h_j).
+$$
+
+The renderer reads the current block from the stored signals, applies each
+position's weights and crossfades the results. Alignment changes the delays
+of individual arrivals, so this shortcut requires `align=False`.
+
 With `use_numba=True` on `ResponseGrid`, registration compiles the interpolation loops.
 The loops traverse each recorded response in time order and accumulate directly
 into the output. For fractional delays the compiled loop evaluates the Kaiser
