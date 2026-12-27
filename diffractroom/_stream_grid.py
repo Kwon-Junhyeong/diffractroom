@@ -748,11 +748,18 @@ def _mix_rows(h, rows, weights, out):
 
 
 def _weighted_sum(h, rows, weights, out):
-    if len(out) == 1 and 1 < rows.shape[1] <= _POINT_NEIGHBOURS and h.shape[1] > 1 and out.nbytes <= 1 << 20:
-        y = out[0]
-        y.fill(0.)
-        for i, gain in zip(rows[0], weights[0]):
-            y += np.multiply(h[i], gain, dtype=float)
+    if 1 < rows.shape[1] <= _POINT_NEIGHBOURS and (len(out) == 1 or h.shape[1] >= 4096):
+        # Reuse one buffer instead of gathering every neighbour for each microphone.
+        temp = np.empty(min(h.shape[1], 32768))
+        for y, indices, gains in zip(out, rows, weights):
+            for start in range(0, len(y), len(temp)):
+                cols = slice(start, start + len(temp))
+                block = y[cols]
+                np.multiply(h[indices[0], cols], gains[0], out=block, dtype=float)
+                scratch = temp[:len(block)]
+                for i, gain in zip(indices[1:], gains[1:]):
+                    np.multiply(h[i, cols], gain, out=scratch, dtype=float)
+                    block += scratch
         return
     width = (1 << 20) // (rows.shape[1] * h.itemsize)
     batch = max(1, width // h.shape[1])
