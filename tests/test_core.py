@@ -1342,6 +1342,22 @@ def test_edge_inputs():
     assert not np.any(btm.rir(near, far, fs=8000, duration=0.001, fmax=400.0))
 
 
+def test_restore_prepared_paths_with_missing_options():
+    pytest.importorskip("torch")
+    room = Room(two_rooms(), device="cpu", use_numba=False, max_reflections=0, diffraction_reflections=0,
+                floor_ceiling_order=0, third_order=False, btm_span=.5)
+    src, mic = (1., 1.5, 1.4), (5., 2.5, 1.)
+    paths = room.prepare(src, mic, lmax=7.)
+    f = [300., 500.]
+    ref = paths.transfer(f)
+    for key in ("match_reflection_order", "reflected_triples", "wall_reflection", "_length_tol", "_accumulate_triple"):
+        delattr(paths._room.model, key)
+    loaded = pickle.loads(pickle.dumps(paths))
+    assert loaded.estimate(f)["integration"]["btm2"]["points"] > 0
+    np.testing.assert_array_equal(loaded.transfer(f), ref)
+    np.testing.assert_array_equal(loaded._room.transfer(src, mic, f, lmax=7.), ref)
+
+
 def test_rirs_layout():
     room = Room(l_room(), preset="fast", double_diffraction="utd", backend="numpy", max_length=8.0)
     srcs = np.array([(3.0, 1.0, 1.2), (1.0, 1.0, 1.0)])

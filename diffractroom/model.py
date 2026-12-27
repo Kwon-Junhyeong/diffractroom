@@ -164,7 +164,6 @@ class Model:
         self.match_reflection_order = bool(match_reflection_order)
         self.sound_speed = _sound_speed(sound_speed)
         self.g, self.H, self.mz, self.xi = geo, float(H), int(mz), xi
-        self._length_tol = 8 * math.ulp(geo.cell * max(geo.occ.shape))
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
         self.btm, self.btm_near, self.btm_span = bool(btm), btm_near, btm_span
@@ -201,11 +200,22 @@ class Model:
         if btm_kernel != "torch" and not self.btm:
             raise ValueError("btm_kernel requires double_diffraction='btm' or 'hybrid'")
         self.btm_kernel = btm_kernel
-        self._accumulate = _btm_kernel(btm_kernel, self.device)
-        self._accumulate_triple = _btm_kernel(btm_kernel, self.device, triple=True)
+        self._configure_integrals()
         if backend == "torch" and device is not None and torch.device(device).type == "cuda":
             if not torch.cuda.is_available():
                 raise ValueError("CUDA is unavailable. Use the CPU or install PyTorch with CUDA support.")
+
+    def _configure_integrals(self):
+        self._length_tol = 8 * math.ulp(self.g.cell * max(self.g.occ.shape))
+        self._accumulate = _btm_kernel(self.btm_kernel, self.device)
+        self._accumulate_triple = _btm_kernel(self.btm_kernel, self.device, triple=True)
+
+    def __setstate__(self, state):
+        self.wall_reflection = "plane"
+        self.match_reflection_order = False
+        self.reflected_triples = False
+        self.__dict__.update(state)
+        self._configure_integrals()
 
     def _mid_legs(self, ca, cb, Lp, order=None):
         """Return cached legs from ca to cb up to Lp (m), extending the search if needed."""
