@@ -63,6 +63,21 @@ def test_impedance_table_against_exact():
         assert impedance.delta(phi, php, eta, eta) == pytest.approx(exact, abs=2e-3 * max(1.0, abs(exact)))
 
 
+def test_face_combinations_share_interpolation():
+    phi = np.radians([0., .25, 42., 90., 180., 270.])[None, :]
+    phip = np.pi - phi[:, :5].T
+    eta = np.array([0., .005, .12, .25, 1.1])[:, None]
+    w0, wn = np.abs(np.sin(phi)), np.abs(np.cos(phip))
+    a, b = impedance._tpm(phi, phip, eta)
+    d = []
+    for i, (x, y) in enumerate(((eta, eta), (eta, 0.), (0., eta))):
+        expected = impedance.tpm_T(phi, phip, x, y)
+        np.testing.assert_array_equal((a[i], b[i]), expected)
+        d.append(impedance.delta(phi, phip, x, y))
+    combined = w0 * wn * d[0] + w0 * (1 - wn) * d[1] + (1 - w0) * wn * d[2]
+    np.testing.assert_array_equal(impedance._mixed_delta(phi, phip, eta, w0, wn), combined)
+
+
 def test_table_closes_on_failure_and_reuses_success(monkeypatch):
     records = []
     table = dict(etas=np.array([.1]), phi=np.array([.1, .2]), phip=np.array([.3, .4]), dp1=np.zeros((3, 1, 2, 2)))
@@ -84,3 +99,9 @@ def test_table_closes_on_failure_and_reuses_success(monkeypatch):
     table["delta"] = np.ones_like(table["dp1"])
     assert impedance._table() is impedance._table()
     assert records == ["open", "closed"] * 2
+    tables = impedance._table()[0]
+    assert "g1" not in tables
+    impedance.tpm_T(.2, .3, .1, .1)
+    assert "g1" in tables
+    assert impedance._table(btm=True)[0] is tables
+    assert records == ["open", "closed"] * 3

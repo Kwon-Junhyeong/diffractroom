@@ -7,6 +7,7 @@ import math
 import os
 import warnings
 from functools import lru_cache
+from threading import Lock
 
 import numpy as np
 from scipy.special import wofz
@@ -241,12 +242,19 @@ def build_table(path=TABLE, verbose=True):
 
 
 _TAB = None
+_TABLE_LOCK = Lock()
 
 
 def delta(phi, phip, eta0, etan):
     """Table lookup, vectorized: phi, phip (radians from face 0), eta0, etan arrays (0 = rigid face; both faces
     must use the same eta' or one of them 0). Linear in all three coordinates; eta' clipped to 0.95."""
-    return _lookup("delta", phi, phip, eta0, etan)
+    return _interpolator(phi, phip, eta0, etan)("delta")
+
+
+def _mixed_delta(phi, phip, eta, w0, wn):
+    """Blend both absorbing faces, face 0 alone and face n alone at the same table coordinates."""
+    both, first, last = _interpolator(phi, phip, eta)("delta")
+    return w0 * wn * both + w0 * (1 - wn) * first + (1 - w0) * wn * last
 
 
 RB_WINDOW = math.radians(60.0)   # Face 0 reflection window (rad)
@@ -264,7 +272,13 @@ def tpm_T(phi, phip, eta0, etan):
     Interpolate the regular part of (T1 - 1) S1 and restore the pole at phi + phip = pi.
     Use unit factors where the corresponding cotangent sum has magnitude at most 1e-12.
     """
-    phi, phip, eta0, etan = np.broadcast_arrays(*(np.asarray(v, float) for v in (phi, phip, eta0, etan)))
+    return _tpm(phi, phip, eta0, etan)
+
+
+def _tpm(phi, phip, eta0, etan=None):
+    """With a single admittance, evaluate the three face combinations together."""
+    values = phi, phip, eta0, eta0 if etan is None else etan
+    phi, phip, e0, en = np.broadcast_arrays(*(np.asarray(v, float) for v in values))
     # Offset by 1e-7 rad to avoid cotangent poles at shadow and reflection boundaries.
     on = np.zeros(phi.shape, bool)
     for b in (phi - phip, phi + phip):
@@ -275,39 +289,55 @@ def tpm_T(phi, phip, eta0, etan):
     cm1, cp1, cm2, cp2 = _cot(math.pi - bm), _cot(math.pi - bp), _cot(math.pi + bm), _cot(math.pi + bp)
     S1, S2 = cm1 + cp1, cm2 + cp2
     R = lambda s, e: np.where(e > 0, (np.abs(np.sin(s)) - e) / np.maximum(np.abs(np.sin(s)) + e, 1e-300), 1.0)
-    R0, Rn = R(phip, eta0), R(N_W * math.pi - phi, etan)
+    R0, Rn = R(phip, e0), R(N_W * math.pi - phi, en)
+    if etan is None:
+        one = np.ones_like(R0)
+        R0 = np.stack((R0, R0, one))
+        Rn = np.stack((Rn, one, Rn))
     w = _rb_window(bp)
-    g = _lookup("g1", phi, phip, eta0, etan)
+    lookup = _interpolator(phi, phip, e0, etan, btm=True)
+    g = lookup("g1")
     P1 = S1 + g + (R0 - 1) * cp1 * w
-    P2 = cm2 + Rn * cp2 + _lookup("delta", phi, phip, eta0, etan) - g + (R0 - 1) * cp1 * (1 - w)
+    P2 = cm2 + Rn * cp2 + lookup("delta") - g + (R0 - 1) * cp1 * (1 - w)
     T1 = np.where(np.abs(S1) > 1e-12, P1 / np.where(np.abs(S1) > 1e-12, S1, 1.0), 1.0)
     T2 = np.where(np.abs(S2) > 1e-12, P2 / np.where(np.abs(S2) > 1e-12, S2, 1.0), 1.0)
     return T1, T2
 
 
-def _table():
+def _table(*, btm=False):
+    """Load the pole correction only for the BTM integrals."""
     global _TAB
-    if _TAB is None:
-        with np.load(TABLE) as z:
-            etas, ph, pp = z["etas"], z["phi"], z["phip"]
-            g1 = z["dp1"].astype(np.float64)
-            correction = z["delta"].astype(np.float64)
-        # Remove the pole at the face 0 reflection boundary for combinations 0 and 1.
-        bp = ph[:, None] + pp[None, :]
-        crb = _cot(math.pi - bp) * _rb_window(bp)
-        for ie, e in enumerate(etas):
-            R0 = (np.abs(np.sin(pp)) - e) / (np.abs(np.sin(pp)) + e)
-            g1[:2, ie] -= (R0[None, :] - 1) * crb
-        _TAB = ({"delta": correction, "g1": g1}, etas, ph, pp)
-    return _TAB
+    if _TAB is not None and (not btm or "g1" in _TAB[0]):
+        return _TAB
+    with _TABLE_LOCK:
+        if _TAB is None:
+            with np.load(TABLE) as z:
+                _TAB = ({"delta": z["delta"]}, z["etas"], z["phi"], z["phip"])
+        tables, etas, ph, pp = _TAB
+        if btm and "g1" not in tables:
+            with np.load(TABLE) as z:
+                g1 = z["dp1"].astype(np.float64)
+            # Remove the pole at the face 0 reflection boundary for combinations 0 and 1.
+            bp = ph[:, None] + pp[None, :]
+            crb = _cot(math.pi - bp) * _rb_window(bp)
+            for ie, e in enumerate(etas):
+                R0 = (np.abs(np.sin(pp)) - e) / (np.abs(np.sin(pp)) + e)
+                g1[:2, ie] -= (R0[None, :] - 1) * crb
+            tables["g1"] = g1
+        return _TAB
 
 
-def _lookup(name, phi, phip, eta0, etan):
-    D, etas, ph, pp = _table()
-    D = D[name]
-    phi, phip, eta0, etan = np.broadcast_arrays(*(np.asarray(v, float) for v in (phi, phip, eta0, etan)))
-    combo = np.where(eta0 <= 0, 2, np.where(etan <= 0, 1, 0))
-    eta = np.clip(np.maximum(eta0, etan), 0, etas[-1])
+def _interpolator(phi, phip, eta0, etan=None, *, btm=False):
+    """Share trilinear weights across tables and, for a single admittance, all face combinations."""
+    tables, etas, ph, pp = _table(btm=btm)
+    phi, phip, eta = (np.asarray(v, float) for v in (phi, phip, eta0))
+    if etan is None:
+        combo = slice(None)
+    else:
+        en = np.asarray(etan, float)
+        combo = np.where(eta <= 0, 2, np.where(en <= 0, 1, 0))
+        eta = np.maximum(eta, en)
+    eta = np.clip(eta, 0, etas[-1])
     ge = np.concatenate([[0.0], etas])                                   # eta' = 0: delta = 0
     ie = np.clip(np.searchsorted(ge, eta) - 1, 0, len(ge) - 2)
     we = (eta - ge[ie]) / (ge[ie + 1] - ge[ie])
@@ -316,11 +346,17 @@ def _lookup(name, phi, phip, eta0, etan):
     fj = np.clip((phip - pp[0]) / step, 0, len(pp) - 1.000001)
     i0, j0 = np.floor(fi).astype(int), np.floor(fj).astype(int)
     wi, wj = fi - i0, fj - j0
+    w00, w10 = (1 - wi) * (1 - wj), wi * (1 - wj)
+    w01, w11 = (1 - wi) * wj, wi * wj
 
-    def at(e_idx):
-        valid = e_idx >= 0
+    def at(D, e_idx):
         e = np.maximum(e_idx, 0)
-        v = ((1 - wi) * (1 - wj) * D[combo, e, i0, j0] + wi * (1 - wj) * D[combo, e, i0 + 1, j0]
-             + (1 - wi) * wj * D[combo, e, i0, j0 + 1] + wi * wj * D[combo, e, i0 + 1, j0 + 1])
-        return np.where(valid, v, 0.0)
-    return (1 - we) * at(ie - 1) + we * at(ie)
+        v = (w00 * D[combo, e, i0, j0] + w10 * D[combo, e, i0 + 1, j0]
+             + w01 * D[combo, e, i0, j0 + 1] + w11 * D[combo, e, i0 + 1, j0 + 1])
+        return np.where(e_idx >= 0, v, 0.)
+
+    def lookup(name):
+        values = tables[name]
+        return (1 - we) * at(values, ie - 1) + we * at(values, ie)
+
+    return lookup

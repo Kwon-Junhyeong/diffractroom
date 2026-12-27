@@ -33,10 +33,7 @@ def _single_delta(phi, phip, eta, w0, wn):
     a = np.stack((phi, phip, end - phi, end - phip))
     b = a[[1, 0, 3, 2]]
     u, v = np.stack((w0, w0, wn, wn)), np.stack((wn, wn, w0, w0))
-    z = np.zeros_like(eta)
-    return (u * v * impedance.delta(a, b, eta, eta)
-            + u * (1 - v) * impedance.delta(a, b, eta, z)
-            + (1 - u) * v * impedance.delta(a, b, z, eta)).mean(axis=0)
+    return impedance._mixed_delta(a, b, eta, u, v).mean(axis=0)
 
 
 def _estimating():
@@ -753,11 +750,9 @@ class Model:
             return one, one, np.zeros_like(ph)
         W0, Wn = self.edge_weights(ph, php, sb, ci, s_in, s_out)
         eta = 1.0 / (self.xi * np.maximum(sb, 1e-3))
-        z = np.zeros_like(ph)
         R0 = 1 + W0 * (self._refl_np(np.abs(np.sin(php)) * sb) - 1)
         Rn = 1 + Wn * (self._refl_np(np.abs(np.sin(1.5 * np.pi - ph)) * sb) - 1)
-        dl = (W0 * Wn * impedance.delta(ph, php, eta, eta) + W0 * (1 - Wn) * impedance.delta(ph, php, eta, z)
-              + (1 - W0) * Wn * impedance.delta(ph, php, z, eta))
+        dl = impedance._mixed_delta(ph, php, eta, W0, Wn)
         return R0, Rn, dl
 
     def _single_faces(self, ph, php, sb, ci, s_in, s_out):
@@ -822,18 +817,15 @@ class Model:
             one = np.ones_like(tS)
             return (one,) * (8 if reflections else 4)
         eta = 1.0 / (self.xi * np.maximum(sinb, 1e-3))
-        z = np.zeros_like(tS)
         out, reflected = [], []
         for php, ph, ci, si, so in ((tS, tA, ca, sS, s0), (tB, tR, cb, s0, sR)):
             W0, Wn = self.edge_weights(ph, php, sinb, ci, si, so)
-            Taa = impedance.tpm_T(ph, php, eta, eta)
-            Ta0 = impedance.tpm_T(ph, php, eta, z)
-            Tan = impedance.tpm_T(ph, php, z, eta)
+            factors = impedance._tpm(ph, php, eta)
             # The face correction vanishes at the incident shadow boundary, where T1 tends to 1.
             dsb = np.abs(np.abs(ph - php) - np.pi)
             fade = 1 - np.exp(-(dsb / SB_FADE) ** 2)
-            for i in (0, 1):
-                T = (1 - W0) * (1 - Wn) + W0 * (1 - Wn) * Ta0[i] + (1 - W0) * Wn * Tan[i] + W0 * Wn * Taa[i]
+            for both, first, last in factors:
+                T = (1 - W0) * (1 - Wn) + W0 * (1 - Wn) * first + (1 - W0) * Wn * last + W0 * Wn * both
                 out.append(1 + fade * (T - 1))
             if reflections:
                 # The regular impedance correction belongs to the edge even when a reflection is excluded.
