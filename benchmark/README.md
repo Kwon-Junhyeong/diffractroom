@@ -29,6 +29,7 @@ add `--plans 1081 --walls rigid`. Plan seeds must belong to the selected [splits
 Without `--splits`, the script runs `val,test`.
 
 To include a shortest path with five bends, add `--set shortest_fifth=true`.
+To omit floor and ceiling reflections, add `--set floor_ceiling_order=None`. The reference fields include both planes.
 Use `--kinds d5` to isolate its contribution. Arrays without such a path will be silent.
 
 The summary separates arrays with a direct path to the array centre (LOS) from those
