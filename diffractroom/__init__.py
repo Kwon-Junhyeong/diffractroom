@@ -8,11 +8,12 @@ from .model import Model
 from .paths import numba_available
 from .presets import PARAMETERS, PRESETS
 from .room import MicArray, PreparedPaths, Room
+from .screen import screen_transfer
 from .stream import Auralizer
 
 __version__ = "0.6.0.dev0"
 
 __all__ = ["Room", "MicArray", "PreparedPaths", "Auralizer", "ResponseGrid", "PRESETS", "PARAMETERS", "Geometry", "Model",
            "C_SOUND", "load_floorplan_image", "load_ros_map", "coarsen", "fit_grid", "rasterize_segments",
-           "mesh_first_hit", "slice_mesh",
+           "mesh_first_hit", "slice_mesh", "screen_transfer",
            "random_floorplan", "random_incidence_absorption", "xi_from_absorption", "numba_available", "__version__"]
