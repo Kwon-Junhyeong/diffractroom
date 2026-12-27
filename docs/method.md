@@ -627,8 +627,12 @@ validation.md).
 **Noise.** K = 256 plane waves from directions uniform on the sphere, each an independent white noise; microphone m
 receives Σ_k n_k(t − u_k·r_m/c)/√K (fractional delays in the frequency domain), so that the coherence of a
 microphone pair at distance d is sin(kd)/(kd), as in a diffuse field (Cook et al. 1955). All microphones of one
-call, of every array, hear the same plane waves. The noise is scaled by √(|h|²/f_s) and faded in with a raised cosine
-from `t_join` over `fade`.
+call, of every array, hear the same plane waves. The noise is scaled by √(|h|²/f_s).
+At each microphone, the raised cosine fade starts at the later of `t_join` and
+the travel time along the shortest path, including the height difference.
+The fade lasts `fade` seconds. A microphone with no path to the source receives
+no diffuse sound. This timing applies to the tail, before it is added to the
+band-limited early response.
 
 ### Clarity
 

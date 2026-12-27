@@ -212,6 +212,19 @@ method, it computes all responses before mixing.
 To save responses separately, iterate over `room.iter_rirs(sources, array)`.
 Write each array before requesting the next to keep memory use low. With the same integer
 seed, the diffuse tails match the corresponding rows of `room.rirs`.
+Use `rirs` or `iter_rirs` to reproduce the tails in `render`, even for a single
+source. These methods draw a separate noise sequence for each source.
+`rir` uses the supplied seed directly.
+
+With `tail=True`, the diffuse sound fades in at each microphone after both
+`t_join` and the first geometric arrival. The default `t_join` is the path
+length limit divided by the speed of sound. If the shortest path exceeds
+`lmax`, the early response omits it. Increase `lmax` and `duration` to include
+that arrival.
+
+Keep the original impulse responses if you need the exact samples from 0.5.0.
+Loading a saved room and recalculating its responses in 0.6.0 uses the revised
+reflection and diffraction coefficients, even when the paths are unchanged.
 
 ## Measured impulse responses
 

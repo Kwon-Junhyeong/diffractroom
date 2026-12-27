@@ -52,6 +52,7 @@ third digit does not.
 
 ### Fixed
 
+- Delay the diffuse tail at each microphone until sound can reach it.
 - Reject masked signals and masked or complex source coordinates in multi-source calculations.
 - Correct grazing reflections at the two ends of a short absorbing face.
 - Integrate close to the path length limit when the regular grid misses a two-edge path.
