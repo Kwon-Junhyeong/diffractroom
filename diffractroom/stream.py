@@ -1319,8 +1319,9 @@ class Auralizer:
 
         Notes
         -----
-        These sizes exclude temporary buffers, input signals and history,
-        paths and preloaded grids. The estimate leaves playback unchanged.
+        Active responses can also be cache entries. Adding the sizes can count
+        a response twice. Temporary buffers, input signals and history, paths
+        and preloaded grids are excluded. Playback stays unchanged.
         """
         if self._mics is None:
             raise ValueError("set_array first")
@@ -1393,6 +1394,9 @@ class Auralizer:
             if current is not None:
                 cached = s["spectrum"] if self._mix_shape == mix.shape else None
                 spectrum = mix.add(buf, current.response, previous, cached)
+            if previous is not None:
+                # response(previous=True) needs the pose and paths after the fade.
+                previous = previous._replace(response=previous.response._replace(h=None, delays=None))
             hist = buf[n:] if mix.retain else buf[n:].copy()
             updates.append((s, cursor, hist, previous, current, running, pending, spectrum if mix.retain else None))
         mix.write(out)

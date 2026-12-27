@@ -1,6 +1,7 @@
 import gc
 import threading
 import time
+import weakref
 from concurrent.futures import wait
 
 import numpy as np
@@ -287,6 +288,27 @@ def test_estimate_does_not_compute_a_room_response():
         assert player.estimate(128)["full_cache_bytes"] == 0
         assert player.computed == 0
         assert player.response("s") is None
+
+
+@pytest.mark.parametrize("cache", [0, 2])
+def test_outgoing_samples_follow_cache_policy(cache):
+    grid = ResponseGrid(MICS, np.eye(2, 16))
+    with Auralizer(fs=FS, duration=.002, cache=cache) as player:
+        player.add_measured_source("s", SRC, [1.], grid)
+        player.set_array(MICS[0])
+        player.step(8)
+        outgoing = weakref.ref(player._src["s"]["active"].response.h)
+        player.set_array(MICS[1])
+        player.step(8)
+        gc.collect()
+        assert (outgoing() is None) == (cache == 0)
+        previous = player.response("s", previous=True)
+        np.testing.assert_array_equal(previous["recording_indices"], [0])
+        np.testing.assert_array_equal(previous["microphones"], MICS[:1])
+        player.set_array(MICS[0])
+        np.testing.assert_allclose(player.step(8), 1., atol=1e-12)
+        if cache:
+            assert player._src["s"]["active"].response.h is outgoing()
 
 
 def test_large_source_sum():
