@@ -200,6 +200,20 @@ def test_invalid_frequency_values(bad):
         room.model.transfer(bad, s, m, {})
 
 
+def test_reversed_directivity_gains():
+    pytest.importorskip("torch")
+    room = Room(np.zeros((10, 10)), device="cpu", use_numba=False, max_reflections=0)
+    paths = room.prepare([.4, .4, 1.], [1.2, .4, 1.], lmax=1.)
+    freqs = np.array([1000., 500., 250.])
+    gains = np.array([.9 + .25j, .3 + .4j, .25 + .1j])
+
+    def pattern(d, f):
+        return np.interp(f[::-1], freqs[::-1], gains[::-1])[None, ::-1]
+
+    expected = paths.transfer(freqs) * gains
+    for size in (None, 1, 2):
+        result = paths.transfer(freqs, block_size=size, source_directivity=pattern)
+        np.testing.assert_allclose(result, expected, atol=1e-12)
 
 
 def test_frequency_blocks_keep_the_requested_frequencies():
@@ -393,7 +407,8 @@ def test_source_directivity_response_and_input():
     expected[1] = 0
     np.testing.assert_allclose(room.rir(s, mics, **opts, return_paths=True)[0], expected)
     np.testing.assert_allclose(room.rirs([s], mics, **opts)[0], expected)
-    for bad in (1, lambda d, f: np.inf, lambda d, f: np.zeros((len(d), 3)), lambda d, f: "loud"):
+    for bad in (1, lambda d, f: np.inf, lambda d, f: np.zeros((len(d), 3)), lambda d, f: "loud",
+                lambda d, f: np.ma.array([[1., 0.]], mask=[[False, True]])):
         with pytest.raises(ValueError, match="source_directivity"):
             room.transfer(s, mics, [300., 800.], source_directivity=bad)
 

@@ -92,7 +92,10 @@ def _source_gains(pattern, xy, rise, freqs):
     """Pressure gain for each path image at its stationary departure direction."""
     directions = np.column_stack((xy, rise))
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
-    gain = np.asarray(pattern(directions, freqs.copy()))
+    values = pattern(directions, freqs.copy())
+    if _has_mask(values):
+        raise ValueError("source_directivity returned masked pressure gains")
+    gain = np.asarray(values)
     if gain.ndim == 1:
         gain = gain[:, None]
     n, nf = len(directions), len(freqs)
@@ -101,7 +104,9 @@ def _source_gains(pattern, xy, rise, freqs):
                          "(N,), (N, 1), (1, F) or (N, F)")
     if not np.issubdtype(gain.dtype, np.number) or not np.isfinite(gain).all():
         raise ValueError("source_directivity must return finite pressure gains")
-    return np.ascontiguousarray(gain, dtype=complex)
+    gain = np.ascontiguousarray(gain, dtype=complex)
+    # NumPy ignores strides on length-one axes when checking contiguity.
+    return gain.copy() if any(s < 0 or s % gain.itemsize for s in gain.strides) else gain
 
 
 class Model:
