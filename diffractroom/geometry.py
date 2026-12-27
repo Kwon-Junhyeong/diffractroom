@@ -6,6 +6,7 @@ Grid values are 1 for solid and 0 for free. Solid cells that meet at a single ve
 import heapq
 import math
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import numpy as np
 
@@ -187,6 +188,22 @@ class Geometry:
             (a, sa), (b, sb) = ends[j, i]
             self.concave[a, sa], self.concave[b, sb] = b, a
         return out
+
+    @cached_property
+    def _paired_faces(self):
+        """Faces with a diffracting corner at both ends, in the same order as face_len."""
+        paired = np.zeros_like(self.face_len, dtype=bool)
+        ends = {}
+        for i, corner in enumerate(self.corners):
+            for k in corner.faces:
+                wall = self.walls[k]
+                other = wall.p1 if np.array_equal(corner.pos, wall.p0) else wall.p0
+                side = int(corner.phi(*other) > math.pi)
+                if k in ends:
+                    paired[ends[k]] = paired[i, side] = True
+                else:
+                    ends[k] = (i, side)
+        return paired
 
     def free(self, x, y, tol=GRAZE):
         """Free-space test of points. A point on a grid line (within tol, m) is free when a cell on either side is

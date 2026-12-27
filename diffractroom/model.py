@@ -787,10 +787,19 @@ class Model:
             # At the reflection boundary the specular and diffracted fields must use the same coefficient.
             h = sb * s_in * s_out / (s_in + s_out)
             margin = grazing_limit(h)
-            gap = h * np.abs(incident + outgoing - np.pi)
-            # Limit the influence of the specular boundary when both rays graze a long face.
+            offset = h * (incident + outgoing - np.pi)
             shadow = np.abs(np.pi - np.abs(incident - outgoing))
             width = np.minimum(length * cosine / sb, h * (shadow + SB_FADE))
+            # Negative offsets put the reflection on the face side of the corner.
+            # Keep both ends of a short face at the specular coefficient where their transitions overlap.
+            overlap = np.clip(h * SB_FADE - width, 0., width)
+            x = sb * s_in * np.cos(incident)
+            y = sb * s_out * np.cos(outgoing)
+            # On the face extension, the shift cannot exceed the distance beyond the nearer end.
+            beyond = np.minimum(-np.minimum(x, y), np.maximum(x, y) - length)
+            overlap *= np.clip(beyond / length, 0., 1.)
+            inside = self.g._paired_faces[ci, side] & (offset < 0.)
+            gap = np.where(inside, np.maximum(-offset - overlap, 0.), np.abs(offset))
             # Reserve the tolerance at each end of the projected face.
             t = (gap - margin) / np.maximum(width - 2 * margin, margin)
             weight = 1 - (1 - w) * _smoothstep(t)

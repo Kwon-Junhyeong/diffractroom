@@ -1150,6 +1150,67 @@ def test_shared_face_rigid_limit(order):
     np.testing.assert_allclose(pair(1e10), rigid, rtol=1e-5)
 
 
+@pytest.mark.parametrize("method", ["utd", "hybrid"])
+@pytest.mark.parametrize("xi, wave", [
+    (18., [.582299 - .032835j, .578271 + .003375j, .578118 + .024042j]),
+    (8., [.569876 - .033088j, .563311 - .000545j, .562498 + .018466j]),
+])
+def test_grazing_reflection_between_two_edges(method, xi, wave):
+    if method == "hybrid":
+        pytest.importorskip("torch")
+    occ = np.zeros((120, 122))
+    occ[60:, 59:63] = 1
+    centre = np.array([.7625, .75, 1.25])
+    source = centre + [.353125, -.009375, 0.]
+    offsets = np.array([-.002, -.001, 0., .001, .002, .003])
+    mics = centre + [-.328125, -.009375, 0.] + offsets[:, None] * [0., 1., 0.]
+    f = np.array([1000., 2750., 4500.])
+    options = dict(cell=.0125, xi=xi, height=2.5, max_reflections=1, diffraction_reflections=1,
+                   floor_ceiling_order=None, third_order=False, fourth_order=False, use_numba=False,
+                   btm_span=.62, btm_margin=0., device="cpu", double_diffraction=method,
+                   backend="numpy" if method == "utd" else "torch")
+    room = Room(occ, **options)
+    parts = room.transfer(source, mics, f, lmax=1.16, channel_batch=len(mics), components=True)
+    h = sum(parts.values())
+    # Pressure relative to free field at zero offset, from 3D FDTD with a 1/480 m grid.
+    length = np.linalg.norm(mics[2] - source)
+    relative = h[2] * length * np.exp(2j * np.pi * f * length / room.sound_speed)
+    np.testing.assert_allclose(relative, wave, rtol=.06, atol=0.)
+    assert np.max(abs(np.diff(h, axis=0))) < .03
+    swapped = room.transfer(mics[2], source, f, lmax=1.16, components=True)
+    for key in ("spec", "d1"):
+        np.testing.assert_allclose(parts[key][2], swapped[key][0], rtol=0., atol=1.e-11)
+    # The inner and outer BTM grids exchange roles on reversal.
+    tol = 1.e-3 if method == "hybrid" else 1.e-11
+    np.testing.assert_allclose(parts["d2"][2], swapped["d2"][0], rtol=tol, atol=1.e-11)
+    transposed = Room(occ.T, **options)
+    axes = [1, 0, 2]
+    other = transposed.transfer(source[axes], mics[:, axes], f, lmax=1.16, channel_batch=len(mics))
+    np.testing.assert_allclose(h, other, atol=1.e-11)
+
+
+@pytest.mark.parametrize("width, distance", [(.05, .01), (.05, .04), (.2, .16)])
+def test_short_face_at_either_extension(width, distance):
+    pytest.importorskip("torch")
+    occ = np.zeros((144, 144))
+    occ[72:, 72:72 + round(width / .0125)] = 1
+    centre = np.array([.9, .9, 1.25])
+    room = Room(occ, cell=.0125, xi=18., height=2.5, device="cpu", use_numba=False, max_reflections=1,
+                diffraction_reflections=1, floor_ceiling_order=None, third_order=False, fourth_order=False,
+                btm_span=.62, btm_margin=0.)
+    source = centre + [width + .328125, -.009375, 0.]
+    f = np.arange(1000., 4501., 250.)
+    for side in (1, -1):
+        mics = centre + [[-distance, -1.e-6, 0.], [-distance, 1.e-6, 0.]]
+        src = source.copy()
+        if side < 0:
+            src[0] = 2 * centre[0] + width - source[0]
+            mics[:, 0] = 2 * centre[0] + width - mics[:, 0]
+        h = room.transfer(src, mics, f, lmax=1.16, channel_batch=2)
+        step = np.linalg.norm(h[0] - h[1]) * np.linalg.norm(src - mics[0]) / np.sqrt(len(f))
+        assert step < .022
+
+
 @pytest.mark.parametrize("reflection", ["plane", "spherical"])
 @pytest.mark.parametrize("angle", [.25, .5, 2., 30.])
 def test_single_edge_at_reflection_boundary(reflection, angle):
