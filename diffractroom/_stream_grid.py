@@ -478,8 +478,10 @@ class ResponseGrid:
                 raise ValueError("window must contain two increasing nonnegative times in seconds")
 
             def bound(t):
-                k = int(min(stop, float(t) * fs))
-                return k + int(k < stop and k / fs < t)
+                # Compare the sample time and the stored boundary at the same precision.
+                t = float(t)
+                k = int(min(self._h.shape[1], t * fs))
+                return k + int(k < self._h.shape[1] and k / fs < t)
 
             start, stop = map(bound, times)
             if stop <= start:

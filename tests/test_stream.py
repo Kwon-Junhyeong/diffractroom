@@ -2416,6 +2416,21 @@ def test_recording_offset_and_search_window():
             grid.estimate_time_offset(**kw, window=window)
 
 
+def test_recording_offset_window_precision():
+    fs = 16000
+    h = np.zeros((1, 64))
+    h[0, [16, 21, 32]] = [2., 1., 3.]
+    grid = ResponseGrid([[.34, 0., 0.]], h)
+
+    def offset(window):
+        return grid.estimate_time_offset([0., 0., 0.], fs, sound_speed=340., window=window)
+
+    assert offset([16 / fs, 32 / fs]) == pytest.approx(0.)
+    rounded = np.array([16 / fs, 32 / fs], dtype=np.float32)
+    for times in (rounded, rounded.astype(float)):
+        assert offset(times) == pytest.approx(16 / fs)
+
+
 def test_recording_offset_skips_blocked_paths():
     occ = np.zeros((10, 10))
     occ[:7, 5] = 1
