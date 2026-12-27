@@ -154,18 +154,22 @@ thin screen in free space. The Kirchhoff approximation accounts for diffraction
 at the top and bottom as well as the sides. It omits transmission, thickness,
 material properties and room reflections.
 
-Give the corners of a flat, convex polygon in metres as `(x, y, z)` triples.
+Give the corners of a flat, strictly convex polygon in metres as `(x, y, z)` triples.
 Follow the perimeter in either direction and list each corner once. The source
 and every microphone must be on opposite sides of the screen plane. The direct
 path can pass outside the polygon. For points close to the plane, keep the
 coordinates in double precision or choose an origin near the screen.
 
-The NumPy result has one row per microphone and one column per frequency
-in Hz. Each value is the total complex pressure, including any direct sound.
-To compute insertion loss in dB, use `-20 * np.log10(abs(H) * distance)`
-at frequencies of at least 1 Hz, where `distance` is the source-to-microphone
-distance in metres for that row. Positive values mean the screen reduces
-the pressure level. The calculation runs on the CPU.
+The CPU calculation returns the total complex pressure `H`, including any
+direct sound, with one row per microphone and one column per frequency in Hz.
+For a `MicArray` named `array`, compute the distance in metres from the source
+to each microphone with `distance = np.linalg.norm(array.positions - source, axis=1, keepdims=True)`.
+Keeping the distances in one column applies the same distance to every
+frequency in a microphone's row.
+
+At frequencies of at least 1 Hz, the insertion loss in dB is
+`-20 * np.log10(np.abs(H) * distance)`. Positive values mean the screen
+reduces the pressure level.
 
 ## Recordings and WAV files
 
