@@ -184,7 +184,7 @@ def test_cache_empty_quadrature():
     room = Room(occ, device="cpu", use_numba=False, floor_ceiling_order=None, btm_span=.5, btm_margin=0.,
                 max_reflections=0, diffraction_reflections=0, third_order=False, fourth_order=False)
     src, mic = [.4, 4.2, 1.4], [1.2, 4.2, 1.4]
-    paths = room.prepare(src, mic, lmax=room.first_arrival(src, mic)["length"] + .001)
+    paths = room.prepare(src, mic, lmax=room.first_arrival(src, mic)["length"])
     f = [65., 200., 360., 550.]
     work = paths.estimate(f)
     expected = paths.transfer(f)

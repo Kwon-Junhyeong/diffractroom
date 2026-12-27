@@ -191,16 +191,88 @@ def test_numba_includes_path_at_exact_cut():
     # At equal heights of ±1/64 the outer legs are each exactly 1 + 2**-14.
     r = 1. - 2**-14
     length = 3. + 2**-13
-    items = [[r, 1., r, 1., 1., .8, 1.5 * math.pi, 0., math.pi + .9, 1., 1., .3, .7, .1]]
-    args = (items, np.array([250., 343. * 32 / 8.5]), 21 / 64, "cpu")
+    it = np.array([[r, 1., r, 1., 1., .8, 1.5 * math.pi, 0., math.pi + .9, 1., 1., .3, .7, .1]])
+    span = 21 / 64
+    dz, dtb, u, tap = diffraction._edge_grid([343. * 32 / 8.5], span, 8.5, torch.float64, "cpu")
+    beta = (*diffraction._pair_terms(it, 0, None)[:2], *diffraction._pair_terms(it, 1, None)[:2])
+    args = (it, beta, (None, None), (None, None), 0, u, tap, dz, dtb, span)
+    tail = (4, torch.tensor([(2 * r + 1) / 343.], dtype=torch.float64), 343.)
     kernel = diffraction._btm_kernel("numba", "cpu")
-    expected = diffraction.btm2_each(*args, lcut=length)
-    assert expected.abs().min() > 0
-    below = diffraction.btm2_each(*args, lcut=np.nextafter(length, 0.), kernel=kernel)
+    expected = diffraction._btm2_block(*args, length, *tail)
+    assert expected.abs().sum() > 0
+    below = diffraction._btm2_fused(*args, np.nextafter(length, 0.), *tail, kernel)
     assert not below.any()
     for cut in (length, np.nextafter(length, np.inf)):
-        actual = diffraction.btm2_each(*args, lcut=cut, kernel=kernel)
+        actual = diffraction._btm2_fused(*args, cut, *tail, kernel)
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
+
+
+@pytest.mark.parametrize("span", [.5, 2.])
+def test_short_pair_integral(integral, span):
+    device, name, dt, _ = integral
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    room = Room(occ, cell=.2, height=3.4, device=device, btm_kernel=name, use_numba=False,
+                floor_ceiling_order=None, btm_span=span, btm_margin=0., max_reflections=0,
+                diffraction_reflections=0, third_order=False, fourth_order=False)
+    src, mic = [.4, 4.2, 1.4], [1.2, 4.2, 1.4]
+    limit = room.first_arrival(src, mic)["length"] + .001
+    paths = room.prepare(src, mic, lmax=limit)
+    f = [65., 200., 360., 550.]
+    # Polar quadrature in the two height offsets, with the radial limit set by the path length.
+    ref = np.array([.00182225406192828 - .00407648452284702j, -.00411590821190163 + .00173136234694476j,
+                    .00444778976179191 - .00039424898803420j, -.00425291981776054 + .00136045678176433j])
+    expected = paths.estimate(f, dtype=dt)
+    h, stats = paths.transfer(f, dtype=dt, profile=True, block_size=2, cache_bytes=expected["bin_cache_bytes"])
+    assert stats["integration"] == expected["integration"]
+    assert stats["cache_hits"] == 1
+    assert stats["fallback"] == "length cutoff"
+    np.testing.assert_allclose(h[0], ref, atol=0., rtol=.003)
+    np.testing.assert_allclose(h[0], room.transfer(mic, src, f, dtype=dt, lmax=limit)[0], atol=1e-7)
+
+
+def test_cut_grid_near_grazing():
+    occ = np.zeros((80, 90))
+    occ[30:, 30:32] = 1
+    room = Room(occ, cell=.2, height=4.1, device="cpu", use_numba=False, floor_ceiling_order=None,
+                btm_span=.5, btm_margin=0., max_reflections=0, diffraction_reflections=0,
+                third_order=False, fourth_order=False)
+    src = [6. - .28 / np.sqrt(2.), 6. + .28 / np.sqrt(2.), 1.4]
+    angles = np.radians([87.689461, 87.689463, 89.5])
+    mics = np.column_stack((6.4 + .28 * np.sin(angles), 6. + .28 * np.cos(angles), np.full(3, 1.4)))
+    f = [65., 200., 360., 550.]
+    paths = room.prepare(src, mics, lmax=.961)
+    h = paths.transfer(f, channel_batch=3)
+    # Magnitudes from radial integration up to the same length limit.
+    np.testing.assert_allclose(abs(h[:, 0]), [.03709282024, .03709283109, .04884009], rtol=4e-4)
+    backward = room.transfer(mics[-1], src, f, lmax=.961)
+    np.testing.assert_allclose(h[-1], backward[0], rtol=4e-4)
+    peak = 343. / (8.5 * .02)
+    mic = [6.4 + .28 / np.sqrt(2.), src[1], 1.4]
+    paths = room.prepare(src, mic, lmax=.98)
+    low, high = (paths.transfer([65., peak + d])[0, 0] for d in (-1.e-5, 1.e-5))
+    np.testing.assert_allclose(low, high, rtol=1e-7)
+
+
+def test_cut_grid_mixed_rows(integral):
+    device, name, dt, tol = integral
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    room = Room(occ, height=3.4, device=device, btm_kernel=name, use_numba=False, floor_ceiling_order=None,
+                btm_span=1., btm_margin=0., max_reflections=1, match_reflection_order=True, xi=18.,
+                diffraction_reflections=0, third_order=False, fourth_order=False)
+    src = [.4, 4.2, 1.4]
+    mics = [[1. + r / np.sqrt(2.), 4. + r / np.sqrt(2.), 1.5] for r in (.28, .21, .11)]
+    f = [65., 200., 360., 550.]
+    paths = room.prepare(src, mics, lmax=1.)
+    work = paths.estimate(f, dtype=dt, channel_batch=3)
+    a, stats = paths.transfer(f, dtype=dt, profile=True, block_size=2, channel_batch=3)
+    assert stats["fallback"] == "length cutoff"
+    assert stats["btm_blocks"][name] > 0
+    assert stats["integration"] == work["integration"]
+    assert stats["cache_hits"] > 0
+    assert np.all(np.abs(a) > 0)
+    np.testing.assert_allclose(a, paths.transfer(f, dtype=dt), rtol=tol, atol=tol * abs(a).max())
 
 
 @pytest.mark.parametrize("depth", [0, 7, 42])

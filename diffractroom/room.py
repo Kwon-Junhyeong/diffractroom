@@ -2147,7 +2147,10 @@ class PreparedPaths:
         fallback = None
         if (stats.blocks["torch"] or stats.triple_blocks["torch"]) and model.btm_kernel != "torch":
             native = "float64" if model.btm_kernel == "numba" else "float32"
-            fallback = "precision" if precision != native else "grid size"
+            if precision != native:
+                fallback = "precision"
+            else:
+                fallback = "length cutoff" if stats.cut_blocks else "grid size"
         size = sum(v.nbytes for v in result.values()) if components else result.nbytes
         return result, dict(prepare_seconds=self._seconds, transfer_seconds=elapsed, output_bytes=size,
                             backend=model.backend, device=str(model.device), precision=precision,

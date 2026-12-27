@@ -5,6 +5,7 @@ With time dependence exp(j omega t), a path of length L has phase factor exp(-j 
 import math
 import sys
 from contextvars import ContextVar
+from functools import lru_cache
 
 import numpy as np
 from scipy.fft import next_fast_len
@@ -23,6 +24,7 @@ class _IntegrationStats:
         self.bins_only = bins_only
         self.preview = preview or bins_only
         self.bin_bytes = 0
+        self.cut_blocks = 0
         self.batches = 0
         self.blocks = dict(torch=0, numba=0, triton=0)
         self.triple_blocks = self.blocks.copy()
@@ -683,6 +685,87 @@ def _pair_terms(it, edge, order):
     return num, den, width, reflected
 
 
+_CUT_POINTS = 16
+_CUT_SIZE = 4 * _CUT_POINTS
+
+
+def _cut_interval(p, q, rise, cut):
+    """Centre and half width, relative to the shortest path, of a vertical section of the path ellipse."""
+    h = p + q
+    direct = np.hypot(h, rise)
+    excess = np.maximum(0., (cut - direct) * (cut + direct))
+    den = h * h + excess
+    centre = rise * (q - p) * excess / (2 * h * den)
+    half = cut * np.sqrt(excess * (4 * p * q + excess)) / (2 * den)
+    return centre, half
+
+
+def _short_pairs(it, cut, dz, span):
+    """Weight the bounded grid over the last two steps before the length cutoff."""
+    weight = np.zeros(len(it))
+    if cut is None or not math.isfinite(cut):
+        return weight
+    p, q, r, zs, zr = it[:, :5].T
+    slack = cut - np.hypot(p + q + r, zr - zs)
+    rows = (slack >= 0.) & (slack < 2 * dz)
+    if rows.any():
+        p, q, r, rise = p[rows], q[rows], r[rows], (zr - zs)[rows]
+        a, u = _cut_interval(p, q + r, rise, cut)
+        b, v = _cut_interval(p + q, r, rise, cut)
+        # Keep the bounded grid within the flat part of the cosine taper.
+        extent = np.maximum(np.abs(a) + u, np.abs(b) + v)
+        t = np.clip(np.minimum(2 - slack[rows] / dz, (.8 - extent / span) / .2), 0., 1.)
+        weight[rows] = t * t * (3 - 2 * t)
+    return weight
+
+
+@lru_cache(maxsize=1)
+def _cut_rule():
+    return np.polynomial.legendre.leggauss(_CUT_POINTS)
+
+
+def _cut_grid(it, cut, u, widths):
+    """Integrate the two height intervals, resolving the angular peaks at both edges."""
+    torch = require_torch()
+    nodes, weights = _cut_rule()
+
+    def segment(lo, hi, centre, scale):
+        # A hyperbolic sine keeps nodes near a narrow peak on either side of its centre.
+        a = np.arcsinh((lo - centre) / scale)
+        b = np.arcsinh((hi - centre) / scale)
+        step = .5 * (b - a)
+        t = a + step * (1 + nodes)
+        return centre + scale * np.sinh(t), step * weights * scale * np.cosh(t)
+
+    p, q, r, zs, zr = (it[:, j, None] for j in range(5))
+    rise = zr - zs
+    ca, ha = _cut_interval(p, q + r, rise, cut)
+    cb, hb = _cut_interval(p + q, r, rise, cut)
+    # For a first-edge offset x, the peaks on the second edge lie at alpha*x and beta*x.
+    alpha, beta = (p + q) / p, r / (q + r)
+    wa, wb = (w[:, None] for w in widths)
+    scale = (wa + wb) * (p / (p + q + r)) * ((q + r) / q)
+    # The first peak enters and leaves the allowed interval at the projected extrema of edge B.
+    ends = (ca - ha, (cb - hb) / alpha, np.zeros_like(p), (cb + hb) / alpha, ca + ha)
+    pieces = [segment(a, b, 0., scale) for a, b in zip(ends[:-1], ends[1:], strict=True)]
+    x, wx = (np.concatenate(arrays, axis=1) for arrays in zip(*pieces, strict=True))
+    a = rise * p / (p + q + r) + x
+    centre, half = _cut_interval(q, r, rise - a, cut - np.hypot(p, a))
+    ridge = beta * x
+    lo, hi = ridge + centre - half, ridge + centre + half
+    left, right = np.minimum(alpha * x, ridge), np.maximum(alpha * x, ridge)
+    mid = np.clip(.5 * (left + right), lo, hi)
+    la, lb = np.where(x < 0., wa, wb), np.where(x < 0., wb, wa)
+    starts = np.stack([lo, np.maximum(left, lo), mid, np.minimum(right, hi)], axis=-1)
+    stops = np.concatenate([starts[..., 1:], hi[..., None]], axis=-1)
+    peaks = np.stack([left, left, right, right], axis=-1)
+    widths = np.stack([la, la, lb, lb], axis=-1)
+    v, w = segment(starts[..., None], stops[..., None], peaks[..., None], widths[..., None])
+    v = v.reshape(len(it), x.shape[1], -1)
+    w = w.reshape(v.shape) * wx[:, :, None]
+    return tuple(torch.as_tensor(y, dtype=u.dtype, device=u.device) for y in (x[:, :, None], v, w))
+
+
 def _bin_layout(it, edges, span, dtb, lcut, speed, active=True):
     """Return the start time of each row and the shared length of its time grid."""
     h = it[:, 0] + it[:, 1] + it[:, 2]
@@ -725,14 +808,19 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             return
     nA, cA, wA, rA = _pair_terms(it, 0, face_order)
     nB, cB, wB, rB = _pair_terms(it, 1, face_order)
+    mix = _short_pairs(it, lcut, dz, span)
     wA = wA * (it[:, 0] + it[:, 1]) / it[:, 0]                   # for fixed z1, along z2
-    # Zero-weight rows retain their indices for factor(sl) but do not set the refinement depth.
-    wA[~active] = wB[~active] = np.inf
+    # Only rows on the ordinary grid affect its refinement depth.
+    if mix.any():
+        cut_widths = wA.copy(), wB.copy()
+    wA[~active | (mix == 1.)] = wB[~active | (mix == 1.)] = np.inf
     (aA, aB), (onA, onB), K = _refinement([wA, wB], dz)
     outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / peak, span)
     project = blend[:, 2] > 0
     max_outer = int(outer.max())
     points = int(np.max(N + 2 * outer + N * project)) * (N + 4 * K)
+    if mix.any():
+        points = max(points, _CUT_SIZE ** 2)
     chunk = chunk or max(1, int(4e6 // points))
     if not preview:
         ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
@@ -757,25 +845,32 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             start = stop
         depths[~fine] = 0
     groups = 2 * (depths * (max_outer + 1) + outer) + project
+    # Split rows that need the ordinary grid, both grids, or the bounded grid alone.
+    groups = 3 * groups + (mix > 0)
+    groups[mix == 1.] = 2
     for s0 in range(0, len(it), chunk):
         n = min(chunk, len(it) - s0)
         G = None
         level = groups[s0:s0 + n]
         valid = active[s0:s0 + n]
         for group in np.unique(level[valid]).tolist():
-            level_id, project_first = divmod(group, 2)
+            ordinary, mode = divmod(group, 3)
+            level_id, project_first = divmod(ordinary, 2)
             depth, first = divmod(level_id, max_outer + 1)
             sel = np.flatnonzero(valid & (level == group))
             g = s0 + sel
             if preview:
-                stats.pair(len(g), N * (1 + project_first) + 2 * first, N, depth)
+                if mode > 0:
+                    stats.pair(len(g), _CUT_SIZE, _CUT_SIZE, 0)
+                if mode < 2:
+                    stats.pair(len(g), N * (1 + project_first) + 2 * first, N, depth)
                 continue
             rows = it[g]
             ir = None
             if cache is not None:
                 order = None if face_order is None else face_order[g].tobytes()
                 key = (rows.tobytes(), 2, rows.shape, depth, first, project_first, dz, dtb, span, lc,
-                       nloc, dt, device, kernel, sound_speed, order)
+                       nloc, dt, device, kernel, sound_speed, order, mode)
                 ir = cache.get(key)
             if ir is None:
                 # The product of reflected terms needs two reflections at the edges.
@@ -783,9 +878,21 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                 if face_order is not None and np.any(face_order[g] == 1):
                     excluded = np.column_stack((rA[g], rB[g]))
                 scale = rows[:, 0] / (rows[:, 0] + rows[:, 1]) if project_first else None
-                ir = block(rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
-                           depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed, excluded=excluded,
-                           outer=_first_edge_grid(u, dz, span, first, blend[g], scale))
+                args = (rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
+                        depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed)
+                if mode < 2:
+                    ir = block(*args, excluded=excluded, outer=_first_edge_grid(u, dz, span, first, blend[g], scale))
+                if mode > 0:
+                    widths = tuple(x[g] for x in cut_widths)
+                    inner = _btm2_block(*args, excluded=excluded, cut_widths=widths)
+                    if mode == 2:
+                        ir = inner
+                    else:
+                        w = torch.as_tensor(mix[g, None], device=device, dtype=dt)
+                        if ir is not None:
+                            ir.mul_(1 - w)
+                        if inner is not None:
+                            ir = inner * w if ir is None else ir.addcmul_(inner, w)
                 if cache is not None:
                     # A path can pass the length test while all sampled points fall outside it.
                     cache.put(key, u.new_empty(0) if ir is None else ir)
@@ -883,7 +990,8 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     return ir
 
 
-def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, excluded=None, outer=None):
+def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, excluded=None,
+                outer=None, cut_widths=None):
     """Binned second-order BTM impulse responses [n, nloc] of the items it (time from t0 [n]), or None when every
     point is cut. beta: num, den of edge A and of edge B (_beta_terms); steps, on, K: the refined grids of z2 around
     the lines x_A = 1 and x_B = 1 (_refinement)."""
@@ -892,16 +1000,25 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     stats = _integration_stats.get()
     if stats is not None:
         stats.blocks["torch"] += 1
-        stats.pair(len(it), first_u.shape[1], len(u), K)
+        if cut_widths is not None:
+            stats.cut_blocks += 1
+            stats.pair(len(it), _CUT_SIZE, _CUT_SIZE, 0)
+        else:
+            stats.pair(len(it), first_u.shape[1], len(u), K)
     dt, device = u.dtype, u.device
     n = len(it)
     itt = torch.tensor(it[:, :10], dtype=dt, device=device)
     nA, cA, nB, cB = (torch.tensor(x, dtype=dt, device=device) for x in beta)
     rS, d0, rR, zs, zr = (itt[:, i, None, None] for i in range(5))
     H = rS + d0 + rR
-    U = first_u[:, :, None].expand(n, -1, 1)                                   # Offsets from the stationary heights
-    V, (DA, DB), w = _line_grid(u, U, [(U * (rS + d0) / rS, steps[0], on[0]),
-                                       (U * rR / (rR + d0), steps[1], on[1])], K, dz)
+    if cut_widths is not None:
+        U, V, w = _cut_grid(it, lcut, u, cut_widths)
+        DA, DB = V - U * (rS + d0) / rS, V - U * rR / (rR + d0)
+    else:
+        U = first_u[:, :, None].expand(n, -1, 1)
+        V, (DA, DB), w = _line_grid(u, U, [(U * (rS + d0) / rS, steps[0], on[0]),
+                                           (U * rR / (rR + d0), steps[1], on[1])], K, dz)
+        w = w * _taper(V, span) * (dz * first_tap)[:, :, None]
     a = (zr - zs) * rS / H + U                                              # z1 - zs
     b = (zr - zs) * d0 / H + V - U                                          # z2 - z1
     c = (zr - zs) * rR / H - V                                              # zr - z2
@@ -909,8 +1026,8 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     d = torch.sqrt(d0 ** 2 + b ** 2)
     l = torch.sqrt(rR ** 2 + c ** 2)
     L = m + d + l
-    w = w * _taper(V, span) * (dz * first_tap)[:, :, None]
-    keep = ((L <= lcut) & (w != 0)).nonzero(as_tuple=True)
+    keep = (w != 0) if cut_widths is not None else (L <= lcut) & (w != 0)
+    keep = keep.nonzero(as_tuple=True)
     bi = keep[0]
     if not len(bi):
         return None
