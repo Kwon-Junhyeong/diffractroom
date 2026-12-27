@@ -659,8 +659,14 @@ class ResponseGrid:
                             invalid = np.flatnonzero(~room._free_mask(room.to_grid(coordinates)))
                             if len(invalid):
                                 room._check(coordinates[invalid[0]], "microphone")
-                    if not np.all(room.line_of_sight(a, b)):
-                        raise ValueError("cannot interpolate through a wall. Use separate grids")
+                    visible = room.line_of_sight(a, b)
+                    if not np.all(visible):
+                        k = np.argmin(visible)
+                        channel = (sl.start or 0) + i[k]
+                        recording = rows[i[k], j[k]]
+                        label = f"microphone {channel}" if len(points) > 1 else "the requested position"
+                        raise ValueError(f"cannot interpolate through a wall between {label} and recording "
+                                         f"{recording}. Use separate grids")
             if return_indices:
                 if rows.shape[1] == 1:
                     indices[sl] = rows[:, 0]
