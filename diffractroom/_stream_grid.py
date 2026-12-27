@@ -298,6 +298,19 @@ class _Scattered:
         return self.mesh.simplices[idx], weights / weights.sum(axis=1, keepdims=True)
 
 
+def _arrival_params(source, fs, sound_speed, room):
+    source = _measurement(source, "source")
+    if source.shape != (3,) or source.dtype.kind not in "fiu" or not np.isfinite(source).all():
+        raise ValueError("source must contain finite (x, y, z) coordinates")
+    if room is not None:
+        if not isinstance(room, Room):
+            raise TypeError("room must be a Room")
+        room._check(source, "source")
+    if sound_speed is None:
+        sound_speed = C_SOUND if room is None else room.sound_speed
+    return source.astype(float), _positive("fs", fs), _positive("sound_speed", sound_speed)
+
+
 class ResponseGrid:
     """Interpolate measured or simulated impulse responses for a fixed source.
 
@@ -420,6 +433,77 @@ class ResponseGrid:
             raise TypeError("room must be a Room")
         return self._sample(positions, method, room=room, return_indices=return_indices)
 
+    def estimate_time_offset(self, source, fs, *, sound_speed=None, room=None, window=None, return_offsets=False):
+        """Estimate a common recording offset from direct sound peaks.
+
+        Use recordings in which the direct sound has the largest absolute peak
+        in the search window. A stronger reflection can bias the estimate.
+
+        Parameters
+        ----------
+        source : array_like of shape (3,)
+            Source coordinates in the frame of the recordings, m.
+        fs : float
+            Sampling rate, Hz.
+        sound_speed : float, optional
+            Propagation speed in m/s, as in sample_aligned.
+        room : Room, optional
+            Exclude microphones without a direct path to the source.
+        window : pair of floats, optional
+            Search from the first time up to but excluding the second, in
+            seconds from the start of each recording. Defaults to the full recording.
+        return_offsets : bool, optional
+            Also return each peak time minus its direct travel time.
+
+        Returns
+        -------
+        float
+            Median offset in seconds for time_offset in sample_aligned or
+            Auralizer.add_measured_source. A positive value means a later peak.
+        ndarray of shape (N,), optional
+            Individual offsets in recording order. Silent windows and blocked
+            paths have NaN offsets.
+
+        Raises
+        ------
+        ValueError
+            If the parameters are invalid or no direct path has a nonzero peak.
+        """
+        source, fs, speed = _arrival_params(source, fs, sound_speed, room)
+        start, stop = 0, self._h.shape[1]
+        if window is not None:
+            times = _measurement(window, "window")
+            if (times.shape != (2,) or times.dtype.kind not in "fiu" or not np.isfinite(times).all()
+                    or not 0 <= times[0] < times[1]):
+                raise ValueError("window must contain two increasing nonnegative times in seconds")
+
+            def bound(t):
+                k = int(min(stop, float(t) * fs))
+                return k + int(k < stop and k / fs < t)
+
+            start, stop = map(bound, times)
+            if stop <= start:
+                raise ValueError("window contains no samples")
+        points = self._positions
+        valid = np.ones(len(points), bool)
+        if room is not None:
+            invalid = np.flatnonzero(~room._free_mask(room.to_grid(points)))
+            if len(invalid):
+                room._check(points[invalid[0]], "microphone")
+            valid = room.line_of_sight(source, points)
+        travel = np.linalg.norm(points - source, axis=1) / speed
+        offsets = np.full(len(points), np.nan)
+        for i in np.flatnonzero(valid):
+            samples = self._h[i, start:stop].astype(float, copy=False)
+            peak = np.argmax(np.abs(samples))
+            if samples[peak] != 0.:
+                offsets[i] = (start + peak) / fs - travel[i]
+        used = offsets[np.isfinite(offsets)]
+        if not len(used):
+            raise ValueError("no direct path has a nonzero peak in the search window")
+        median = float(np.median(used))
+        return (median, offsets) if return_offsets else median
+
     def sample_aligned(self, positions, source, fs, *, method="linear", sound_speed=None,
                        time_offset=0., half_width=.002, room=None, return_indices=False):
         """Align the first arrivals before mixing neighbouring impulse responses.
@@ -463,21 +547,11 @@ class ResponseGrid:
             With return_indices=True, the original row for each recording
             or -1 for each mixture of recordings.
         """
-        source = _measurement(source, "source")
-        if source.shape != (3,) or source.dtype.kind not in "fiu" or not np.isfinite(source).all():
-            raise ValueError("source must contain finite (x, y, z) coordinates")
+        source, fs, speed = _arrival_params(source, fs, sound_speed, room)
         if not isinstance(time_offset, (float, int, np.floating, np.integer)) or not np.isfinite(time_offset):
             raise ValueError("time_offset must be finite")
-        if room is not None:
-            if not isinstance(room, Room):
-                raise TypeError("room must be a Room")
-            room._check(source, "source")
-        if sound_speed is None:
-            sound_speed = C_SOUND if room is None else room.sound_speed
-        fs = _positive("fs", fs)
-        scale = fs / _positive("sound_speed", sound_speed)
         radius = fs * _positive("half_width", half_width)
-        travel = _travel_samples(source.astype(float), scale, room)
+        travel = _travel_samples(source, fs / speed, room)
         return self._sample(positions, method, (travel, fs * time_offset, radius), room, return_indices)
 
     def _sample(self, positions, method, alignment=None, room=None, return_indices=False):

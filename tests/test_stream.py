@@ -2396,6 +2396,43 @@ def test_scattered_alignment_and_wall():
     np.testing.assert_array_equal(grid.sample_aligned(p, source, 17000, room=room), h)
 
 
+def test_recording_offset_and_search_window():
+    p = np.array([[1.04, 0., 0.], [1., 0., 0.], [1.08, 0., 0.], [1.12, 0., 0.]])
+    h = np.zeros((4, 160), dtype=np.int16)
+    h[0, 47] = -32768
+    h[1, 45] = 100
+    h[2, 49] = 50
+    h[:, 110] = 1000
+    grid = ResponseGrid(p, h)
+    kw = dict(source=[0., 0., 0.], fs=17000, sound_speed=340.)
+    lag, offsets = grid.estimate_time_offset(**kw, window=[45 / 17000, 110 / 17000], return_offsets=True)
+    np.testing.assert_allclose(offsets * 17000, [-5., -5., -5., np.nan], atol=1e-12)
+    assert lag == pytest.approx(-5 / 17000)
+    assert grid.estimate_time_offset(**kw) > 0.
+    with pytest.raises(ValueError, match="nonzero"):
+        grid.estimate_time_offset(**kw, window=(0., 45 / 17000))
+    for window in ([0.], [2., 1.], [-1., 1.], [0., np.nan], [1., 2.], [0., 1j], [0., np.ma.masked]):
+        with pytest.raises(ValueError, match="window"):
+            grid.estimate_time_offset(**kw, window=window)
+
+
+def test_recording_offset_skips_blocked_paths():
+    occ = np.zeros((10, 10))
+    occ[:7, 5] = 1
+    r = Room(occ, cell=.1, sound_speed=340., backend="numpy", double_diffraction="utd", use_numba=False)
+    p = [[.25, .45, 1.], [.75, .45, 1.]]
+    h = np.zeros((2, 80))
+    h[0, 17] = -1.
+    h[1, 70] = 2.
+    grid = ResponseGrid(p, h, layout="scattered")
+    s = [.15, .45, 1.]
+    lag, offsets = grid.estimate_time_offset(s, 17000, room=r, return_offsets=True)
+    assert lag == pytest.approx(12 / 17000)
+    assert offsets[0] == lag and np.isnan(offsets[1])
+    with pytest.raises(ValueError, match="direct path"):
+        ResponseGrid(p[1:], h[1:]).estimate_time_offset(s, 17000, room=r)
+
+
 def test_response_grid_aligned_impulse_and_late_reflection():
     p = [[1., 0., 0.], [1.04, 0., 0.]]
     h = np.zeros((2, 128))
@@ -2403,7 +2440,9 @@ def test_response_grid_aligned_impulse_and_late_reflection():
     h[1, [57, 116]] = [1., .3]
     grid = ResponseGrid(p, h)
     query = [1.02, 0., 0.]
-    kw = dict(source=[0., 0., 0.], fs=17000, sound_speed=340., time_offset=5/17000)
+    kw = dict(source=[0., 0., 0.], fs=17000, sound_speed=340.)
+    kw["time_offset"] = grid.estimate_time_offset(**kw)
+    assert kw["time_offset"] == pytest.approx(5 / 17000)
     expected = np.zeros(128)
     expected[[56, 111, 116]] = [1., .1, .15]
     np.testing.assert_allclose(grid.sample_aligned(query, **kw), expected, atol=1e-14)
