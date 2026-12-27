@@ -1,4 +1,5 @@
 import gc
+import pickle
 import threading
 import time
 import weakref
@@ -1768,6 +1769,40 @@ def test_grid_polynomial_playback(monkeypatch, compiled, dtype, method, degree):
         a.set_array(m)
         np.testing.assert_allclose(a.step(160), values(m), atol=1e-11)
         assert a.computed == 36
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_restore_response_grid_from_050(dtype):
+    from diffractroom._stream_grid import _Grid
+
+    axes = (np.array([.4, .6, .8]), np.array([1., 1.2]), np.array([.5, .9]))
+    rows = np.array([[[8, 2, 1], [3, 6, 0]], [[10, 9, 5], [4, 7, 11]]])
+    z, y, x = np.meshgrid(*axes[::-1], indexing="ij")
+    p = np.column_stack([v.ravel() for v in (x, y, z)])[rows.ravel().argsort()]
+    h = np.eye(len(p), 96, k=20)
+    saved = ResponseGrid.__new__(ResponseGrid)
+    saved._axes = tuple(a.astype(dtype).astype(float) for a in axes)
+    saved._precision = np.dtype(dtype) if dtype == np.float32 else None
+    saved._rows = rows
+    saved._grid = _Grid(*saved._axes, h, None, "linear", None, None, False)
+    grid = pickle.loads(pickle.dumps(saved))
+    values, ids = grid.sample(p, return_indices=True)
+    np.testing.assert_array_equal(values, h)
+    np.testing.assert_array_equal(ids, np.arange(len(h)))
+    q = [.5, 1.1, .7]
+    source = [.1, 1., .75]
+    fresh = ResponseGrid(p.astype(dtype), h)
+    np.testing.assert_array_equal(grid.sample(q), fresh.sample(q))
+    np.testing.assert_array_equal(grid.sample_aligned(q, source, FS), fresh.sample_aligned(q, source, FS))
+
+
+@pytest.mark.parametrize("layout", ["grid", "scattered"])
+def test_restore_response_grid_distance_limit(layout):
+    grid = ResponseGrid([[1., 1., 1.], [2., 1., 1.]], np.eye(2), layout=layout, max_distance=.6)
+    restored = pickle.loads(pickle.dumps(grid))
+    np.testing.assert_array_equal(restored.sample([1.5, 1., 1.]), [.5, .5])
+    with pytest.raises(ValueError, match="max_distance"):
+        restored.sample([1.2, 1., 1.])
 
 
 @pytest.mark.parametrize("method", ["linear", "cubic", "quintic"])
