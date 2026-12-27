@@ -1700,9 +1700,10 @@ class Room:
             Add the diffuse tail (needs xi). The same frequency tapers apply to the
             diffuse field before the time envelope and fade.
         t_join : float, optional
-            Start of the fade-in of the tail, s; default lmax / c (to be given with lmax inf).
+            Earliest start of the tail in seconds. Defaults to lmax / c and is required
+            for infinite lmax. Each microphone waits for its first geometric arrival.
         fade : float, optional
-            Length of the fade-in, s; 0 gives a step at t_join.
+            Length of the fade-in in seconds. Zero gives a step.
         seed : None, int or numpy.random.Generator, optional
             Seed of the noise of the tail. None draws new noise at every call; equal seeds give equal noise, so a
             data set needs a seed per response or one Generator for all.
@@ -1841,10 +1842,16 @@ class Room:
         if t_join is None and not math.isfinite(plan.lmax):
             raise ValueError("with lmax inf the tail needs t_join (by default lmax / c)")
         tj = plan.lmax / self.sound_speed if t_join is None else float(t_join)
-        return tail_ir(self.geometry.occ, self.cell, self.height, s[:2],
-                       [self.to_grid(a.positions) for a in arrs], self.xi, plan.fs, plan.n,
+        arrays = [self.to_grid(a.positions) for a in arrs]
+
+        def arrival(p):
+            length, _ = self.geometry.shortest_path(s[:2], p[:2], use_numba=self.model.pf.use_numba)
+            return np.hypot(length, s[2] - p[2]) / self.sound_speed
+
+        times = [[arrival(p) for p in mics] for mics in arrays]
+        return tail_ir(self.geometry.occ, self.cell, self.height, s[:2], arrays, self.xi, plan.fs, plan.n,
                        t_join=tj, fade=fade, seed=seed, at_mics=at_mics, band=(plan.fmin, plan.fmax),
-                       sound_speed=self.sound_speed)
+                       sound_speed=self.sound_speed, arrival_times=times)
 
     def rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
         """Impulse responses from each of several sources to each of several receivers, in the layout of gpuRIR.

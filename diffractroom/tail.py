@@ -118,11 +118,13 @@ def diffuse_noise(mics_xyz, fs, n, rng, K=256, band=None, *, sound_speed=C_SOUND
 
 
 def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed=None, at_mics=False, band=None,
-            *, sound_speed=C_SOUND):
+            *, sound_speed=C_SOUND, arrival_times=None):
     """Return a diffuse tail [M_a, n] for each array of microphone positions [M_a, 3] in grid coordinates.
 
     Arrays share the same noise field. Use the centre envelope only when the centre and all microphones
-    can reach the source and at_mics is false. The raised cosine fade starts at t_join and lasts fade seconds.
+    can reach the source and at_mics is false. The raised cosine fade lasts fade seconds
+    and starts at t_join or the microphone's arrival time, whichever is later.
+    When supplied, arrival_times gives seconds per microphone in each array.
     """
     if xi is None:
         raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
@@ -144,10 +146,13 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     e, dt = _envelope(region, cell, H, src_xy, np.concatenate(where), alpha, n / fs, _sound_speed(sound_speed))
     t = np.arange(n) / fs
     te = np.arange(e.shape[0]) * dt
-    if fade > 0:
-        ramp = 0.5 - 0.5 * np.cos(np.pi * np.clip((t - t_join) / fade, 0, 1))
-    else:
-        ramp = (t >= t_join).astype(float)
+
+    def ramp(start):
+        if fade == 0:
+            return t >= start
+        return 0.5 - 0.5 * np.cos(np.pi * np.clip((t - start) / fade, 0, 1))
+
+    common = ramp(t_join)
     sizes = [len(m) for m in arrays_xyz]
     positions = np.concatenate([np.asarray(m, float) for m in arrays_xyz])
     field = diffuse_noise(positions, fs, n, rng, band=band, sound_speed=sound_speed)
@@ -156,7 +161,13 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     for nz, w in zip(noise, where):
         env = np.stack([np.interp(t, te, e[:, col + k], right=0.0) for k in range(len(w))])  # |h|^2 per second
         col += len(w)
-        out.append(nz * np.sqrt(env / fs) * ramp)
+        samples = nz * np.sqrt(env / fs)
+        if arrival_times is None:
+            samples *= common
+        else:
+            for row, start in zip(samples, arrival_times[len(out)], strict=True):
+                row *= common if start <= t_join else ramp(start)
+        out.append(samples)
     return out
 
 
