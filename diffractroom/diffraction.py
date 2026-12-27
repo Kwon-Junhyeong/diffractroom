@@ -156,10 +156,25 @@ def F_t(xp, X):
     i = _as_index(xp, i)
     out = Tb[i] * (1 - w) + Tb[i + 1] * w
     e = _E_P4
-    small = (xp.sqrt(math.pi * X) - 2 * X * e) * e
-    big = 1 + 1j / (2 * X) - 3 / (4 * X ** 2)
-    out = xp.where(X < 1e-8, _cast(xp, small, out), out)
-    return xp.where(X > 1e5, _cast(xp, big, out), out)
+
+    def small(x):
+        return (xp.sqrt(math.pi * x) - 2 * x * e) * e
+
+    def large(x):
+        return 1 + 1j / (2 * x) - 3 / (4 * x ** 2)
+
+    low, high = X < 1e-8, X > 1e5
+    if xp is np or X.device.type == "cpu":
+        if xp is np and not X.ndim:
+            out = np.asarray(out)
+        if low.any():
+            out[low] = small(X[low])
+        if high.any():
+            out[high] = large(X[high])
+        return out
+    # Keep mask selection on the device without synchronizing the GPU.
+    out = xp.where(low, _cast(xp, small(X), out), out)
+    return xp.where(high, _cast(xp, large(X), out), out)
 
 
 def a_pm(beta, n, sign):
@@ -182,9 +197,16 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
     T = lambda v: xp.as_tensor(v, dtype=k.dtype, device=k.device)[:, None] if _is_torch(xp) else v[:, None]
     kL = k[None, :] * T(L)
     far = F_t(xp, kL * T(a_pm(beta, n, sgn))) / T(np.where(near, 1.0, np.tan(x)))
+    if not near.any():
+        return far
+    if xp is np:
+        kL, s, d = kL[near], s[near], d[near]
     e = _E_P4
     nearv = n * (T(s) * xp.sqrt(2 * math.pi * kL) - 4 * kL * n * T(d) * e) * e
-    near = xp.as_tensor(near, device=k.device) if _is_torch(xp) else near
+    if xp is np:
+        far[near] = nearv
+        return far
+    near = xp.as_tensor(near, device=k.device)
     return xp.where(near[:, None], _cast(xp, nearv, far), far)
 
 

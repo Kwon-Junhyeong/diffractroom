@@ -1776,6 +1776,22 @@ def test_missing_torch(monkeypatch):
     assert np.all(np.isfinite(G))
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_utd_transition_at_table_limits(backend):
+    from scipy.special import erfcx
+
+    xp = np if backend == "numpy" else pytest.importorskip("torch")
+    x = np.array([[0., 1e-13, 1e-8, 2e-8], [.125, 1e5, 2e5, 1e8]]).T
+    z = np.sqrt(1j * x)
+    expected = np.sqrt(np.pi) * z * erfcx(z)
+    values = x if xp is np else xp.as_tensor(x)
+    with np.errstate(divide="raise", invalid="raise"):
+        result = diffraction.F_t(xp, values)
+        zero = diffraction.F_t(xp, values[0, 0])
+    np.testing.assert_allclose(result, expected, rtol=3e-8, atol=0.)
+    assert zero == 0.
+
+
 def test_torch_and_numpy_utd_agree():
     pytest.importorskip("torch")
     kw = dict(preset="fast", double_diffraction="utd", xi=10.0, max_length=8.0)
