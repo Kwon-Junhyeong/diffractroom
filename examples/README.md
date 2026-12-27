@@ -149,9 +149,10 @@ and the adjacent `rclpy` directory to `PYTHONPATH`. Set `ROS_DISTRO=humble`,
 With `paths = room.prepare(source, array)`, use `response, stats = paths.transfer(freqs, profile=True)`
 to measure a sweep. Set `block_size` to limit the number of frequencies per block.
 The highest frequency sets the edge grid for the entire sweep. Blocks share up to 32 MiB of binned
-edge responses and geometry keys per channel batch. The cache is cleared between batches and calls.
-Set `cache_bytes=0` to disable reuse. For sweeps that fit in memory, omit `block_size` to evaluate all
-frequencies together.
+edge responses, wall factors and geometry keys per channel batch. The cache is cleared between batches and calls.
+If the binned responses exceed the budget, a batch can split into smaller groups. The timing report
+gives the actual number of groups in `channel_batches`. Set `cache_bytes=0` to disable reuse and splitting.
+For sweeps that fit in memory, omit `block_size` to evaluate all frequencies together.
 
 On a GPU, try `channel_batch=4` to evaluate up to four consecutive microphones at the same height
 together. Larger batches use more memory. The default is one. This option also applies to
@@ -160,7 +161,7 @@ together. Larger batches use more memory. The default is one. This option also a
 `paths.estimate(freqs, channel_batch=n)` counts integration points before a sweep.
 Use the same `channel_batch` in `transfer`. Compare the `integration` entries for
 `btm2` and `btm3` with those in `stats`. Each row counts one integral for one
-height image. `points` includes all candidates before the length cutoff.
+height image. `points` counts candidates before tapering and the length cutoff.
 `max_block_points` gives the largest number processed together. Both depend on
 grid refinement near a shadow or reflection boundary.
 
@@ -180,17 +181,32 @@ python benchmark.py --device cpu --presets fast --btm-kernel numba --repeat 3 --
 ```
 
 Use `--btm-kernel torch` for the default, or `--device cuda --btm-kernel triton` on CUDA.
-With `--repeat`, the script builds the paths once per array, discards one warm-up transfer and records the median
-and all timed samples in seconds.
+With `--repeat` alone, the script builds the paths once per array, discards one warm-up
+transfer and records the median and all timed samples in seconds.
 
 Use `--sweep LOW HIGH COUNT` to time prepared paths on a uniform frequency grid in Hz.
-The script warms up at the two highest frequencies and times the full sweep first.
-With `--blocks`, it rotates the order of the block sizes and the full sweep on each repeat.
+Include at least one frequency of 1 Hz or more. Responses below 1 Hz are zero.
+Use `--channel-batch` to process several microphones at the same height together.
+The sweep records the time to find the path length limit in `first_arrival_s`.
+The first call to `Room.prepare` can include compilation. The script records it
+in `paths_warmup_s`, repeats the search in the same room and reports the median
+in `paths_s` and individual times in `paths_samples_s`.
+
+All transfers use the last set of paths. The first run at each block size is
+recorded under `warmup`. Later runs can reuse compiled code. The order of the
+block sizes rotates on each repeat.
 
 ```bash
 python benchmark.py --presets fast --device cuda --btm-kernel triton --seeds 202,707,1001,1002 \
-    --sweep 100 1000 4096 --blocks 1024 256 --repeat 3
+    --sweep 100 1000 4096 --blocks 1024 256 --channel-batch 4 --repeat 3
 ```
 
-Each sample includes transfer time, integral counts, cache use and peak CUDA allocation in bytes.
-The JSON file also records the source, microphone positions and path length limit for each array.
+Each sample records transfer time, integration points, transform counts and cache use.
+`peak_cuda_bytes` includes tensors already allocated at the start of the call.
+`extra_cuda_bytes` gives the peak above that starting value. Both refer to PyTorch allocations.
+`search` names the path search implementation. The older `numba` flag also refers
+to path search. `numba_available` reports whether Numba is installed and usable.
+`btm_kernel` is the requested integration kernel. Check `btm_blocks` and `btm3_blocks`
+for the kernels that ran. The thread counts are the PyTorch and Numba settings
+before and after the call.
+The Numba count is null until its parallel runtime starts.
