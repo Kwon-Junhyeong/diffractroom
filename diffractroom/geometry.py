@@ -485,8 +485,9 @@ def hit(a, b, w, concave=(-1, -1)):
     t = (r[0] * e[1] - r[1] * e[0]) / den
     u = (r[0] * d[1] - r[1] * d[0]) / den
     end = 0 if abs(u) < abs(u - 1) else 1
-    out = (u - end if end else -u) * abs(den) / math.hypot(d[0], d[1])
-    if abs(out) >= (AT_CORNER if concave[end] >= 0 else GRAZE):
+    span = math.hypot(d[0], d[1])
+    out = (u - end if end else -u) * abs(den) / span
+    if not _numba_paths.at_wall_end(out, span, concave[end] >= 0):
         end = -1
     return a + t * d, (0 < t < 1 - 1e-9) and (0 <= u <= 1 or end >= 0), end
 

@@ -875,6 +875,26 @@ def test_field_symmetric_in_height(xi):
 
 
 @pytest.mark.parametrize("compiled", [False, True])
+def test_reflection_at_wall_end_tolerance(compiled):
+    if compiled and not numba_available():
+        pytest.skip("Numba unavailable")
+    occ = np.zeros((60, 60))
+    occ[30:, 30:] = 1
+    room = Room(occ, cell=.2, height=3., use_numba=compiled, backend="numpy", double_diffraction="utd",
+                max_reflections=1, diffraction_reflections=0, floor_ceiling_order=None)
+    for angle, p, q in ((30., 2., .25), (.25, 1., 1.)):
+        theta = np.deg2rad(angle)
+        src = (6 + p * np.cos(theta), 6 - p * np.sin(theta), 1.4)
+        for sign in (-1, 1):
+            offset = sign * 1e-7 * (p + q) / (p * q)
+            phi = theta + offset
+            mic = (6 - q * np.cos(phi), 6 - q * np.sin(phi), 1.4)
+            for a, b in ((src, mic), (mic, src)):
+                legs = [leg for leg in room.paths(a, b)["spec"] if leg.walls and leg.length < p + q + .1]
+                assert [leg.weight for leg in legs] == [.5]
+
+
+@pytest.mark.parametrize("compiled", [False, True])
 def test_grazing_reflection_counts_a_wall_end_once(compiled):
     if compiled and not numba_available():
         pytest.skip("Numba unavailable")
@@ -991,6 +1011,73 @@ def test_shared_face_rigid_limit(order):
     rigid = pair(None)
     assert np.linalg.norm(rigid) > 1e-4
     np.testing.assert_allclose(pair(1e10), rigid, rtol=1e-5)
+
+
+@pytest.mark.parametrize("reflection", ["plane", "spherical"])
+@pytest.mark.parametrize("angle", [.25, .5, 2., 30.])
+def test_single_edge_at_reflection_boundary(reflection, angle):
+    occ = np.zeros((60, 60))
+    occ[30:, 30:] = 1
+    room = Room(occ, cell=.2, height=3., xi=18., wall_reflection=reflection, use_numba=False,
+                max_reflections=1, diffraction_reflections=0, floor_ceiling_order=None,
+                match_reflection_order=True, backend="numpy", double_diffraction="utd")
+    theta = np.deg2rad(angle)
+    src = (6 + np.cos(theta), 6 - np.sin(theta), 1.4)
+    a = theta + np.deg2rad([-.0001, 0., .0001])
+    mics = np.column_stack((6 - np.cos(a), 6 - np.sin(a), np.full(3, 1.4)))
+
+    def response(s, m):
+        return room.transfer(s, m, [130., 415., 805., 1150.], lmax=2.3, channel_batch=3)
+
+    h = response(src, mics)
+    # The reflected path disappears here. Its jump must cancel the change in the edge term.
+    assert np.linalg.norm(np.diff(h, axis=0)) < 1e-4
+    np.testing.assert_allclose(h[1], response(mics[1], src)[0], atol=1e-11)
+    np.testing.assert_allclose(h, response((src[1], src[0], src[2]), mics[:, [1, 0, 2]]), atol=1e-11)
+
+
+def test_short_wall_at_grazing_limit():
+    occ = np.zeros((60, 60))
+    occ[30:, 30:31] = 1
+    room = Room(occ, cell=.2, height=3., xi=18., use_numba=False, floor_ceiling_order=None,
+                max_reflections=1, diffraction_reflections=0, backend="numpy", double_diffraction="utd")
+    theta = np.deg2rad(.0001)
+    src = (6 + np.cos(theta), 6 - np.sin(theta), 1.4)
+
+    def differences(step):
+        offsets = np.array([-1 - step, -1 + step, 1 - step, 1 + step])
+        angles = theta + 2e-7 * offsets
+        mics = np.column_stack((6 - np.cos(angles), 6 - np.sin(angles), np.full(4, 1.4)))
+        h = room.transfer(src, mics, [130., 415., 805., 1150.], lmax=3., channel_batch=4)
+        return np.linalg.norm(h[::2] - h[1::2], axis=1)
+
+    large, small = differences(.01), differences(.0001)
+    assert max(large) < .001
+    assert np.all(small < .02 * large)
+
+
+@pytest.mark.parametrize("match", [False, True])
+def test_grazing_incidence_at_an_absorbing_wall(match):
+    occ = np.zeros((40, 20))
+    occ[20:, 3:5] = 1
+    f = [130., 415., 805., 1150.]
+    # Both receivers are on the same side of the wall extension.
+    src = (.24, 4.005, 1.45)
+    mics = [(1.4, 4. - offset, 1.95) for offset in (1.e-6, .5e-6)]
+    opts = dict(cell=.2, height=2.5, xi=18., max_reflections=1, diffraction_reflections=0,
+                match_reflection_order=match, backend="numpy", double_diffraction="utd", use_numba=False)
+    room = Room(occ, **opts)
+    mirrored = Room(occ[:, ::-1], **opts)
+
+    def single(r, s, m):
+        return r.transfer(s, m, f, lmax=1.75, components=True)["d1"]
+
+    forward = single(room, src, mics)
+    reverse = np.concatenate([single(room, mic, src) for mic in mics])
+    reflected = single(mirrored, (3.76, *src[1:]), [(2.6, *mic[1:]) for mic in mics])
+    for values in (forward, reverse, reflected):
+        assert np.linalg.norm(values[0] - values[1]) < 1e-5
+        assert np.linalg.norm(values - forward) < 1e-4 * np.linalg.norm(forward)
 
 
 def test_shared_face_reflection_count():

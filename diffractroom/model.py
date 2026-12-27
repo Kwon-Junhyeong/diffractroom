@@ -12,13 +12,31 @@ from scipy.special import wofz
 from . import impedance
 from .diffraction import _btm_kernel, _integration_stats, _sum_rows
 from .diffraction import btm2_batch, btm2_each, btm2_weighted, btm3_weighted, require_torch, utd_D
-from .geometry import C_SOUND, _sound_speed
+from .geometry import C_SOUND, _sound_speed, grazing_limit
 from .paths import Leg, PathFinder
 from .presets import _image_order
 
 _COMPONENTS = ("spec", "d1", "d2", "d3", "d4")
 FC_WEIGHT = 550.0                     # Face weighting frequency (Hz)
-BTM_SB_FADE = math.radians(10.0)      # Shadow boundary fade (rad)
+SB_FADE = math.radians(10.0)          # Shadow boundary fade (rad)
+UTD_GRAZING = math.sin(math.radians(1.))  # One angular interval of the impedance table
+
+
+def _smoothstep(t):
+    u = np.clip(t, 0., 1.)
+    return u * u * (3 - 2 * u)
+
+
+def _single_delta(phi, phip, eta, w0, wn):
+    """Average the regular term over source reversal and the choice of reference face."""
+    end = 1.5 * np.pi
+    a = np.stack((phi, phip, end - phi, end - phip))
+    b = a[[1, 0, 3, 2]]
+    u, v = np.stack((w0, w0, wn, wn)), np.stack((wn, wn, w0, w0))
+    z = np.zeros_like(eta)
+    return (u * v * impedance.delta(a, b, eta, eta)
+            + u * (1 - v) * impedance.delta(a, b, eta, z)
+            + (1 - u) * v * impedance.delta(a, b, z, eta)).mean(axis=0)
 
 
 def _estimating():
@@ -742,29 +760,42 @@ class Model:
               + (1 - W0) * Wn * impedance.delta(ph, php, z, eta))
         return R0, Rn, dl
 
-    def _spherical_faces(self, ph, php, sb, ci, s_in, s_out):
-        """Incidence cosines and reciprocal regular term for a single edge."""
-        length = s_in + s_out
+    def _single_faces(self, ph, php, sb, ci, s_in, s_out):
+        """Single-edge reflection factors or spherical incidence cosines and the regular term."""
+        if self.xi is None or _estimating():
+            one = np.ones_like(ph)
+            return one, one, np.zeros_like(ph)
         faces = self.g.face_len[ci]
+        spherical = self.wall_reflection == "spherical"
 
-        def face(projection, side):
-            a = np.abs(projection(php)) * sb
-            b = np.abs(projection(ph)) * sb
-            cosine = (s_in * a + s_out * b) / length
-            weight = np.minimum(self.face_W(a, np.minimum(faces[:, side], s_in)),
-                                self.face_W(b, np.minimum(faces[:, side], s_out)))
-            return cosine, weight
+        def face(incident, outgoing, side):
+            a = np.abs(np.sin(incident)) * sb
+            b = np.abs(np.sin(outgoing)) * sb
+            length = faces[:, side]
+            w = np.minimum(self.face_W(a, np.minimum(length, s_in)), self.face_W(b, np.minimum(length, s_out)))
+            cosine = (s_in * a + s_out * b) / (s_in + s_out)
+            if spherical:
+                return cosine, w
 
-        c0, w0 = face(np.sin, 0)
-        cn, wn = face(np.cos, 1)
+            near = sb * np.sin(np.minimum(np.minimum(incident, outgoing), .5 * np.pi))
+            w *= _smoothstep(near / UTD_GRAZING)
+            # At the reflection boundary the specular and diffracted fields must use the same coefficient.
+            h = sb * s_in * s_out / (s_in + s_out)
+            margin = grazing_limit(h)
+            gap = h * np.abs(incident + outgoing - np.pi)
+            width = length * cosine / sb
+            # Reserve the tolerance at each end of the projected face.
+            t = (gap - margin) / np.maximum(width - 2 * margin, margin)
+            weight = 1 - (1 - w) * _smoothstep(t)
+            r = self._refl_np(cosine)
+            return 1 + weight * (r - 1), w
+
+        r0, w0 = face(php, ph, 0)
+        rn, wn = face(1.5 * np.pi - php, 1.5 * np.pi - ph, 1)
         eta = 1. / (self.xi * np.maximum(sb, 1e-3))
-        z = np.zeros_like(eta)
-
-        def regular(e0, en):
-            return .5 * (impedance.delta(ph, php, e0, en) + impedance.delta(php, ph, e0, en))
-
-        dl = w0 * wn * regular(eta, eta) + w0 * (1 - wn) * regular(eta, z) + (1 - w0) * wn * regular(z, eta)
-        return c0, cn, dl
+        regular = _single_delta(ph, php, eta, w0, wn)
+        gap = np.pi - np.abs(ph - php)
+        return r0, rn, regular * (1 - np.exp(-(gap / SB_FADE) ** 2))
 
     def _btm_out(self, php, ph):
         """Regularize outgoing angles near the extensions of absorbing faces.
@@ -800,7 +831,7 @@ class Model:
             Tan = impedance.tpm_T(ph, php, z, eta)
             # The face correction vanishes at the incident shadow boundary, where T1 tends to 1.
             dsb = np.abs(np.abs(ph - php) - np.pi)
-            fade = 1 - np.exp(-(dsb / BTM_SB_FADE) ** 2)
+            fade = 1 - np.exp(-(dsb / SB_FADE) ** 2)
             for i in (0, 1):
                 T = (1 - W0) * (1 - Wn) + W0 * (1 - Wn) * Ta0[i] + (1 - W0) * Wn * Tan[i] + W0 * Wn * Taa[i]
                 out.append(1 + fade * (T - 1))
@@ -813,7 +844,7 @@ class Model:
         return tuple(out + reflected)
 
     def _face_functions(self, cache):
-        functions = self.utd_faces, self.btm_faces, self._spherical_faces
+        functions = self.utd_faces, self.btm_faces, self._single_faces
         if cache is None or self.xi is None:
             return functions
         return tuple(partial(cache.face_terms, fn) for fn in functions)
@@ -974,7 +1005,7 @@ class Model:
         if peak < 1.0:
             return {key: np.zeros(shape, complex) for key in self.components}
         grid_hz = self._grid_frequency(grid_hz if grid_hz is not None else peak)
-        utd_faces, btm_faces, spherical_faces = self._face_functions(cache)
+        utd_faces, btm_faces, single_faces = self._face_functions(cache)
         k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
         rows = max(1, int(chunk_elems // max(nf, 1)))
         Z = np.array(z_images(source[2], self.H, self.mz), float)
@@ -1100,14 +1131,14 @@ class Model:
                 orders = np.array([len(a.walls) + len(b.walls) for _, a, b in d1])
                 reflect = Pz(orders[:, None] < self.pf.max_order, m.shape)[m]
             if sphere is None:
-                R0, Rn, dl = utd_faces(phm, phpm, sb, cim, spv[m], sv[m])
+                R0, Rn, dl = single_faces(phm, phpm, sb, cim, spv[m], sv[m])
                 if reflect is not None:
                     R0, Rn = R0 * reflect, Rn * reflect
 
                 def single(sl):
                     return utd_t(phm, phpm, Lum, sb, sl, R0, Rn, dl)
             else:
-                c0, cn, dl = spherical_faces(phm, phpm, sb, cim, spv[m], sv[m])
+                c0, cn, dl = single_faces(phm, phpm, sb, cim, spv[m], sv[m])
                 distances = length[m]
 
                 def single(sl):

@@ -20,8 +20,15 @@ def grazing_limit(length):
     return GRAZE + 8 * np.finfo(np.float64).eps * np.maximum(1., length)
 
 
+def at_wall_end(offset, length, concave):
+    if concave:
+        return abs(offset) < AT_CORNER
+    return abs(offset) <= grazing_limit(length)
+
+
 if AVAILABLE:
     nb.extending.register_jitable(grazing_limit)
+    nb.extending.register_jitable(at_wall_end)
 
     @nb.njit(cache=True)
     def free_pt(occ, cell, x, y, tol):
@@ -282,13 +289,14 @@ if AVAILABLE:
                 t = (rx * ey - ry * ex) / den
                 u = (rx * dy - ry * dx) / den
                 end = 0 if abs(u) < abs(u - 1) else 1
-                out = (u - 1.0 if end else -u) * abs(den) / math.sqrt(dx * dx + dy * dy)
+                span = math.sqrt(dx * dx + dy * dy)
+                out = (u - 1.0 if end else -u) * abs(den) / span
                 c = CV[k, end]                               # Adjacent wall at a concave corner
                 if c >= 0:
                     d0 = (cx - W0[c, 0]) * WN[c, 0] + (cy - W0[c, 1]) * WN[c, 1]
                     if abs(d0) <= GRAZE and abs(d0 + dx * WN[c, 0] + dy * WN[c, 1]) <= GRAZE:
                         c = -1
-                if abs(out) >= (AT_CORNER if c >= 0 else GRAZE):
+                if not at_wall_end(out, span, c >= 0):
                     end = -1
                 if not (0 < t < 1 - 1e-9 and (0 <= u <= 1 or end >= 0)):
                     good = False
