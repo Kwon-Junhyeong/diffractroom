@@ -174,6 +174,77 @@ def test_crossfade_block():
     assert np.allclose(y, y0 * (1 - w) + y1 * w, atol=1e-9 * np.abs(y0).max())
 
 
+def test_mixed_source_blocks(monkeypatch):
+    from diffractroom import stream
+
+    # These block sizes give transform lengths 80 and 81 with the same number of bins.
+    blocks = [17, 17, 18, 18, 18, 130, 17, 17]
+    signals = np.random.default_rng(314).standard_normal((3, sum(blocks)))
+    r = room()
+    opts = dict(fs=FS, duration=64 / FS, fmax=2000)
+    mics = np.array([[2.2, 1.4, 1.], [2.3, 1.4, 1.]])
+    source = np.array([[1., 1., 1.], [1.2, 1.3, 1.], [1.45, 1.5, 1.]])
+    poses = (source, source + [.25, 0., 0.])
+    reference = []
+    for positions in poses:
+        h = [r.rir(pos, mics, **opts) for pos in positions]
+        reference.append(np.array([[np.convolve(x, row) for row in ir] for x, ir in zip(signals, h, strict=True)]))
+    transforms = []
+    original = stream.rfft
+
+    def record(x, length, **kwargs):
+        if x.ndim == 2:
+            transforms.append(length)
+        return original(x, length, **kwargs)
+
+    monkeypatch.setattr(stream, "rfft", record)
+    with Auralizer(r, **opts) as player:
+        player.set_array(mics)
+        for i, x in enumerate(signals):
+            player.add_source(i, source[i], x, loop=False)
+        state = [0, 0, 0]
+        start = 0
+        for step, n in enumerate(blocks):
+            previous = state.copy()
+            if step in (1, 3, 7):
+                i = {1: 1, 3: 0, 7: 2}[step]
+                state[i] = 1
+                player.move_source(i, poses[1][i])
+            part = slice(start, start + n)
+            w = (np.arange(n) + .5) / n
+            expected = sum((1 - w) * reference[previous[i]][i, :, part] + w * reference[state[i]][i, :, part]
+                           for i in range(3))
+            transforms.clear()
+            np.testing.assert_allclose(player.step(n), expected, atol=1e-12)
+            if step == 1:
+                assert transforms == [80]
+            if step == 4:
+                assert not transforms
+            start += n
+
+
+def test_large_source_sum():
+    p = [[1., 1.2, 1.3]]
+    grid = ResponseGrid(p, [[1., 0.]])
+    with Auralizer(fs=48000, duration=2 / 48000, cache=0) as player:
+        player.set_array(p)
+        for i in range(2):
+            player.add_measured_source(i, SRC, [1e305], grid)
+        np.testing.assert_allclose(player.step(1023), 2e305, rtol=1e-14)
+
+
+def test_failed_output_keeps_playback_position():
+    p = [[1., 1.2, 1.3]]
+    with Auralizer(fs=FS, duration=2 / FS) as player:
+        player.set_array(p)
+        player.add_measured_source("dry", SRC, [1., 2., 3.], ResponseGrid(p, [[1., 0.]]))
+        player.add_measured_source("loud", SRC, [1e308], ResponseGrid(p, [[4., 0.]]))
+        with np.errstate(over="ignore", invalid="ignore"), pytest.raises(FloatingPointError, match="nonfinite"):
+            player.step(1)
+        player.remove_source("loud")
+        np.testing.assert_allclose(player.step(2), [[1., 2.]], atol=1e-13)
+
+
 def test_background_and_labels():
     r = room()
     r.rir(SRC, MicArray(MICS + [0.3, 0, 0]), fs=FS, duration=0.05, fmax=2000)

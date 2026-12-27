@@ -130,6 +130,52 @@ def _drop(fut):
     fut.set_running_or_notify_cancel()
 
 
+class _BlockMix:
+    """Sum source spectra before applying one inverse transform per side of a fade."""
+
+    def __init__(self, length, n):
+        self.nfft = next_fast_len(length - 1 + n, real=True)
+        self.start = length - 1
+        self.current = self.outgoing = None
+
+    def add(self, signal, response, previous, cached):
+        # Scale the input before summing spectra across sources.
+        x = rfft(signal, self.nfft, norm="forward")
+        if previous is not None:
+            before = cached if cached is not None else rfft(previous.response.h, self.nfft)
+            if self.outgoing is None:
+                self.outgoing = before * x
+                # Sources already mixed before the first fade stay on both sides.
+                if self.current is not None:
+                    self.outgoing += self.current
+            else:
+                self.outgoing += before * x
+            cached = None
+        spectrum = cached if cached is not None else rfft(response.h, self.nfft)
+        term = spectrum * x
+        if previous is None and self.outgoing is not None:
+            self.outgoing += term
+        if self.current is None:
+            self.current = term
+        else:
+            self.current += term
+        return spectrum
+
+    def write(self, out):
+        if self.current is None:
+            return
+        n = out.shape[1]
+        # Overlap-save discards the prefix affected by circular wraparound.
+        take = slice(self.start, self.start + n)
+        out[:] = irfft(self.current, self.nfft, norm="forward", overwrite_x=True)[:, take]
+        if self.outgoing is not None:
+            w = (np.arange(n) + .5) / n
+            out *= w
+            out += irfft(self.outgoing, self.nfft, norm="forward", overwrite_x=True)[:, take] * (1 - w)
+        if not np.isfinite(out).all():
+            raise FloatingPointError("nonfinite output. Reduce the signal level or response gain")
+
+
 def _position(p):
     p = np.asarray(_measurement(p, "source"), float)
     if p.shape != (3,) or not np.all(np.isfinite(p)):
@@ -277,6 +323,8 @@ class Auralizer:
     Responses are cross-faded when a source or microphone moves beyond tol.
     In background mode, playback uses the current responses until replacements are ready.
     A source is silent until its first responses arrive.
+    Each active source retains one spectrum per microphone for reuse across blocks
+    with the same transform length, up to twice the impulse response length.
     Exiting a context manager waits for the running calculation to finish.
     """
 
@@ -315,6 +363,7 @@ class Auralizer:
             raise ValueError("use track_paths to keep the paths of each response")
         self.track_paths = bool(track_paths)
         self._sample = 0
+        self._nfft = None
         self.room, self.fs, self.duration, self.tol = room, int(fs), float(duration), float(tol)
         self.n_rir = round(samples)
         self.rir_kw = rir_kw
@@ -460,7 +509,7 @@ class Auralizer:
             self.remove_source(name)
         self._src[name] = dict(pos=pos, sig=sig.copy(), loop=bool(loop), i=0,
                                hist=np.zeros(self.n_rir - 1), active=None, previous=None, running=None,
-                               pending=None, grid=grid, segments=segments)
+                               pending=None, grid=grid, segments=segments, spectrum=None)
         if sample is not None:
             self._src[name]["measured"] = sample, object()
         if window is not None:
@@ -1177,6 +1226,8 @@ class Auralizer:
         ------
         ValueError
             If no array was set, n is not a nonnegative integer or the requested positions are invalid.
+        FloatingPointError
+            If the mixed samples are outside the finite range.
         """
         if self._mics is None:
             raise ValueError("set_array first")
@@ -1188,6 +1239,8 @@ class Auralizer:
             return out
         updates, requests = [], []
         recordings = self._prepare_block()
+        mix = _BlockMix(self.n_rir, n)
+        retain = mix.nfft <= 2 * self.n_rir
         for name, s in self._src.items():
             if "measured" in s:
                 current = recordings[name]
@@ -1206,19 +1259,18 @@ class Auralizer:
             previous = old if current is not old else None
             samples, cursor = self._take(s, n)
             buf = np.concatenate([s["hist"], samples])
-            updates.append((s, cursor, buf[n:], previous, current, running, pending))
-            if current is None:
-                continue
-            nfft = next_fast_len(len(buf), real=True)
-            x = rfft(buf, nfft)
-            y = self._conv(x, current.response.h, nfft, n)
-            if previous is not None:
-                w = (np.arange(n) + 0.5) / n
-                y = self._conv(x, previous.response.h, nfft, n) * (1 - w) + y * w
-            out += y
+            spectrum = None
+            if current is not None:
+                cached = s["spectrum"] if self._nfft == mix.nfft else None
+                spectrum = mix.add(buf, current.response, previous, cached)
+            hist = buf[n:] if retain else buf[n:].copy()
+            updates.append((s, cursor, hist, previous, current, running, pending, spectrum if retain else None))
+        mix.write(out)
         self._store_recordings(recordings)
-        for s, cursor, hist, previous, current, running, pending in updates:
+        self._nfft = mix.nfft
+        for s, cursor, hist, previous, current, running, pending, spectrum in updates:
             s["i"], s["hist"], s["previous"], s["active"] = cursor, hist, previous, current
+            s["spectrum"] = spectrum
             s["target"] = s["pos"], self._mics
             s["running"], s["pending"] = running, pending
         for s, pos, mics, grid in requests:
@@ -1265,11 +1317,6 @@ class Auralizer:
         seg = sig[i:i + n]
         x[:len(seg)] = seg
         return x, i + n
-
-    def _conv(self, x, h, nfft, n):
-        # Overlap-save discards the first n_rir - 1 samples affected by circular wraparound.
-        start = self.n_rir - 1
-        return irfft(rfft(h, nfft) * x, nfft)[:, start:start + n]
 
     def _distance(self, s, pos, mics):
         distance = max(np.abs(self._mics - mics).max(), np.linalg.norm(s["pos"] - pos))
