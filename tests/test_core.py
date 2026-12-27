@@ -987,6 +987,59 @@ def test_btm2_reflected_terms(kernel):
     np.testing.assert_allclose(grouped.numpy(), scale[:, None] * full, atol=1e-12)
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("order", [None, 0, 1, 2])
+def test_btm_pair_reciprocity(shared, order):
+    pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    if shared:
+        occ[20:, 3:5] = 1
+        src, mic, limit = [.24, 4.55, 1.7], [1.4, 4.01, .65], 1.95
+    else:
+        occ[18:, :3] = 1
+        occ[:21, 7:] = 1
+        src, mic, limit = [.24, 3.5, 1.7], [1.8, 4.21, .65], 2.23
+    room = Room(occ, cell=.2, height=3.4, xi=2., device="cpu", use_numba=False,
+                max_reflections=4 if order is None else order, diffraction_reflections=0,
+                floor_ceiling_order=None, match_reflection_order=order is not None)
+    f = [90., 120., 250., 510., 1000., 1540.]
+
+    def transfer(a, b):
+        paths = room.path_transfers(a, [b], f, lmax=limit)
+        assert len(paths) == 1 and paths[0]["kind"] == "d2"
+        return paths[0]["transfer"][0]
+
+    h = transfer(src, mic)
+    assert np.max(np.abs(h)) > 1e-3
+    # Reversal exchanges the inner and outer quadrature grids.
+    assert np.max(np.abs(h - transfer(mic, src))) < 1e-3 * np.max(np.abs(h))
+
+
+@pytest.mark.parametrize("xi", [2., 18.])
+def test_btm_pair_across_face_extension(xi):
+    pytest.importorskip("torch")
+    occ = np.zeros((40, 20))
+    occ[18:, :3] = 1
+    occ[:21, 7:] = 1
+    src = np.array([.24, 3.5, 1.7])
+    mics = np.array([[1.4 + d, 4.47, .65] for d in (-1e-8, 0., 1e-8)])
+
+    def response(plan, s, m):
+        room = Room(plan, cell=.2, height=3.4, xi=xi, device="cpu", use_numba=False,
+                    max_reflections=0, diffraction_reflections=0, floor_ceiling_order=0,
+                    third_order=False, fourth_order=False)
+        f = [90., 120., 250., 510., 1000., 1540.]
+        return room.transfer(s, m, f, lmax=5., channel_batch=3, components=True)["d2"]
+
+    # The paths stay visible on both sides of the vertical face at x = 1.4 m.
+    h = response(occ, src, mics)
+    transposed = response(occ.T, src[[1, 0, 2]], mics[:, [1, 0, 2]])
+    peak = np.max(np.abs(h))
+    assert peak > 1e-3
+    assert np.max(np.abs(h - h[1])) < 1e-3 * peak
+    assert np.max(np.abs(h - transposed)) < 1e-3 * peak
+
+
 @pytest.mark.parametrize("order", [0, 1])
 def test_doorway_at_face_extension(monkeypatch, order):
     torch = pytest.importorskip("torch")

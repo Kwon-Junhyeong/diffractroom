@@ -554,6 +554,8 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     Each item starts with the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
     face_order limits the number of reflected edge terms per item. For impedance
     wedges, four optional columns give the reflection factors in face order.
+    Reciprocal pairs use six columns per edge after the weight, with four angular
+    factors in sign order (++,+-,-+,--) and reflections for the first and last terms.
     channel_ends gives cumulative row counts for separate sums and refinement depths.
     record(slice, values) receives each weighted block before summation.
     """
@@ -654,14 +656,23 @@ def _pair_terms(it, edge, order):
     angles = it[:, lo], it[:, lo + 1]
     distances = it[:, edge], it[:, edge + 1]
     j = 10 + 2 * edge
-    if order is None:
+    if order is None and it.shape[1] != 22:
         return (*_beta_terms(*angles, *distances, it[:, j], it[:, j + 1]), None)
     num, den, width = _beta_terms(*angles, *distances, 1., 1.)
-    # Columns 0 and 3 contain the sum of the two angles. Remove only the
-    # reflected field, keeping the regular impedance correction on each edge.
-    r = j + 4 if it.shape[1] == 18 else j
-    reflected = num[:, [0, 3]] * it[:, [r + 1, r]]
-    num *= it[:, [j + 1, j, j + 1, j]]
+    if it.shape[1] == 22:
+        # Each edge has four angular factors followed by the two reflected terms.
+        k = 10 + 6 * edge
+        factors = it[:, k:k + 4]
+        reflection = it[:, k + 4:k + 6]
+    else:
+        r = j + 4 if it.shape[1] == 18 else j
+        factors = it[:, [j + 1, j, j + 1, j]]
+        reflection = it[:, [r + 1, r]]
+    if order is None:
+        return num * factors, den, width, None
+    # Only terms 0 and 3 include reflections. Keep the regular impedance correction.
+    reflected = num[:, [0, 3]] * reflection
+    num *= factors
     num[np.ix_(order == 0, [0, 3])] -= reflected[order == 0]
     reflected[order != 1] = 0.
     return num, den, width, reflected
@@ -744,7 +755,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             ir = None
             if cache is not None:
                 order = None if face_order is None else face_order[g].tobytes()
-                key = (rows.tobytes(), 2, depth, first, project_first, dz, dtb, span, lc,
+                key = (rows.tobytes(), 2, rows.shape, depth, first, project_first, dz, dtb, span, lc,
                        nloc, dt, device, kernel, sound_speed, order)
                 ir = cache.get(key)
             if ir is None:

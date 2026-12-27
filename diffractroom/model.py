@@ -809,17 +809,44 @@ class Model:
         move = (gap > 1e-7) & (np.abs(ph - near) < offset)
         return np.where(move, near + np.copysign(offset, ph - near), ph)
 
-    def _ordered_faces(self, *args):
-        return self.btm_faces(*args, reflections=True)
+    def _pair_faces(self, s, a, b, r, sb, ca, cb, x, y, z):
+        """Return the four angular factors and two reflection factors at each edge."""
+        end = 1.5 * np.pi
+        eta = 1. / (self.xi * np.maximum(sb, 1e-3))
 
-    def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR, *, reflections=False):
-        """Return two factors per edge and, if requested, the four plane-wave reflection factors."""
+        def edge(u, v, ci, si, so):
+            lengths = self.g.face_len[ci]
+            fade = 1 - np.exp(-((np.abs(u - v) - np.pi) / SB_FADE) ** 2)
+
+            def face(incident, outgoing, side):
+                def weight(angle, cosine, distance):
+                    w = self.face_W(cosine, np.minimum(lengths[:, side], distance))
+                    # The weight tends to one beyond the face extension.
+                    return w + (1 - w) * _smoothstep((angle - np.pi) / SB_FADE)
+
+                p = sb * np.abs(np.sin(incident))
+                q = sb * np.abs(np.sin(outgoing))
+                w = np.minimum(weight(incident, p, si), weight(outgoing, q, so))
+                near = sb * np.sin(np.minimum(np.minimum(incident, outgoing), .5 * np.pi))
+                w *= _smoothstep(near / UTD_GRAZING)
+                rr = self._refl_np((si * p + so * q) / (si + so))
+                return w, 1 + fade * w * (rr - 1)
+
+            w0, r0 = face(u, v, 0)
+            wn, rn = face(end - u, end - v, 1)
+            factors = impedance._pair_factors(u, v, eta, w0, wn, fade)
+            return factors + (rn, r0)
+
+        return edge(s, a, ca, x, y) + edge(b, r, cb, y, z)
+
+    def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
+        """Return two factors per edge for higher orders and rigid pairs."""
         tS, tA, tB, tR, sinb = (np.asarray(v, float) for v in (tS, tA, tB, tR, sinb))
         if self.xi is None or _estimating():
             one = np.ones_like(tS)
-            return (one,) * (8 if reflections else 4)
+            return (one,) * 4
         eta = 1.0 / (self.xi * np.maximum(sinb, 1e-3))
-        out, reflected = [], []
+        out = []
         for php, ph, ci, si, so in ((tS, tA, ca, sS, s0), (tB, tR, cb, s0, sR)):
             W0, Wn = self.edge_weights(ph, php, sinb, ci, si, so)
             factors = impedance._tpm(ph, php, eta)
@@ -829,13 +856,7 @@ class Model:
             for both, first, last in factors:
                 T = (1 - W0) * (1 - Wn) + W0 * (1 - Wn) * first + (1 - W0) * Wn * last + W0 * Wn * both
                 out.append(1 + fade * (T - 1))
-            if reflections:
-                # The regular impedance correction belongs to the edge even when a reflection is excluded.
-                for project, weight in ((np.sin, W0), (np.cos, Wn)):
-                    normal = si * np.abs(project(php)) + so * np.abs(project(ph))
-                    r = self._refl_np(sinb * normal / (si + so))
-                    reflected.append(1 + fade * weight * (r - 1))
-        return tuple(out + reflected)
+        return tuple(out)
 
     def _face_functions(self, cache):
         functions = self.utd_faces, self.btm_faces, self._single_faces
@@ -1198,7 +1219,11 @@ class Model:
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
                 cols.append(Pz(zi[None, :], m.shape)[mb])
                 cols.append(np.full(int(mb.sum()), zr))
-                for x in (pap, self._btm_out(pap, pa), pbp, self._btm_out(pbp, pb)):
+                angles = (pap, pa, pbp, pb)
+                if self.xi is not None:
+                    angles = (self._btm_out(pa, pap), self._btm_out(pap, pa),
+                              self._btm_out(pb, pbp), self._btm_out(pbp, pb))
+                for x in angles:
                     cols.append(Pz(x[:, None], m.shape)[mb])
                 shared = kd[mb] == 2
                 weight = np.where(shared, 0.5, 1.0)
@@ -1209,8 +1234,8 @@ class Model:
                     weight[shared & (left == 1)] = 2.0 / 3.0
                 cols.append(weight * r[mb])
                 faces = btm_faces
-                if remaining is not None and self.xi is not None and np.any(remaining[mb] < 2):
-                    faces = self._ordered_faces if cache is None else partial(cache.face_terms, self._ordered_faces)
+                if self.xi is not None and not preview:
+                    faces = self._pair_faces if cache is None else partial(cache.face_terms, self._pair_faces)
                 cols.extend(faces(*cols[5:9], sinb[mb], Pz(cA[:, None], m.shape)[mb],
                                   Pz(cB[:, None], m.shape)[mb], s1[mb], s2[mb], s3[mb]))
                 cols.append(Pz(noref[:, None], m.shape)[mb].astype(float))

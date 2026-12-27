@@ -304,6 +304,24 @@ def _tpm(phi, phip, eta0, etan=None):
     return T1, T2
 
 
+def _pair_factors(incident, outgoing, eta, w0, wn, fade):
+    """Average the BTM angular factors over ray reversal and both choices of reference face."""
+    end = N_W * math.pi
+    ph = np.stack((outgoing, incident, end - outgoing, end - incident))
+    w0, wn = np.stack((w0, w0, wn, wn)), np.stack((wn, wn, w0, w0))
+    both, first, last = w0 * wn, w0 * (1 - wn), (1 - w0) * wn
+
+    def mix(values):
+        a, b, c = values
+        return 1 + fade * (both * (a - 1) + first * (b - 1) + last * (c - 1))
+
+    minus, plus = map(mix, _tpm(ph, ph[[1, 0, 3, 2]], eta))
+    # Reversing a ray exchanges the mixed signs. Swapping faces flips both signs.
+    pos, back_pos = .25 * (plus[:2] + minus[2:])
+    neg, back_neg = .25 * (minus[:2] + plus[2:])
+    return pos + back_pos, neg + back_pos, pos + back_neg, neg + back_neg
+
+
 def _table(*, btm=False):
     """Load the pole correction only for the BTM integrals."""
     global _TAB

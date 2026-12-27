@@ -78,6 +78,26 @@ def test_face_combinations_share_interpolation():
     np.testing.assert_array_equal(impedance._mixed_delta(phi, phip, eta, w0, wn), combined)
 
 
+def test_pair_factors_at_an_absorbing_face():
+    a, b = np.radians([[25., 54., 207.], [99., 235., 243.]])
+    eta = np.array([.01, .1, .3])
+    one, zero = np.ones_like(a), np.zeros_like(a)
+    weights = impedance._pair_factors(a, b, eta, one, zero, one)
+    np.testing.assert_array_equal(impedance._pair_factors(a, b, eta, one, zero, zero), np.ones((4, 3)))
+
+    def angular_sum(u, v, w):
+        angles = np.array([u + v, u - v, v - u, -u - v])
+        phase = (np.pi + angles) * (2 / 3)
+        return (w * np.sin(phase) / (1.3 - np.cos(phase))).sum(axis=0)
+
+    expected = []
+    for x, y, e0, en in ((a, b, eta, zero), (1.5 * np.pi - a, 1.5 * np.pi - b, zero, eta)):
+        for u, v in ((x, y), (y, x)):
+            minus, plus = impedance.tpm_T(v, u, e0, en)
+            expected.append(angular_sum(u, v, [plus, minus, plus, minus]))
+    np.testing.assert_allclose(angular_sum(a, b, weights), np.mean(expected, axis=0), atol=1e-13)
+
+
 def test_table_closes_on_failure_and_reuses_success(monkeypatch):
     records = []
     table = dict(etas=np.array([.1]), phi=np.array([.1, .2]), phip=np.array([.3, .4]), dp1=np.zeros((3, 1, 2, 2)))
