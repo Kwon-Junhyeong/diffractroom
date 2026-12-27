@@ -164,19 +164,27 @@ def test_frequency_sweep(tmp_path, monkeypatch):
 
     monkeypatch.setattr(benchmark, "outdir", lambda: str(tmp_path))
     args = ["benchmark.py", "--device", "cpu", "--arrays", "1", "--seeds", "202", "--presets", "fast",
-            "--sweep", "100", "200", "5", "--blocks", "3", "2", "--repeat", "2"]
+            "--sweep", "100", "200", "5", "--blocks", "3", "2", "--repeat", "2", "--channel-batch", "4"]
     monkeypatch.setattr(sys, "argv", args)
     benchmark.main()
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
     assert report["freqs"] == [100., 200., 5]
     row, = report["runs"]
     assert np.shape(row["microphones"]) == (4, 3)
+    assert row["channel_batch"] == 4
     assert [r["block_size"] for r in row["blocks"]] == [None, 3, 2]
     for block in row["blocks"]:
         times = [sample["seconds"] for sample in block["samples"]]
         assert len(times) == 2 and 0 < block["transfer_s"] == np.median(times)
-        assert all(s["peak_cuda_bytes"] is None for s in block["samples"])
-    for options in (["--blocks", "2"], ["--sweep", "200", "100", "5"], ["--sweep", "100", "200", "5", "--blocks", "5"]):
+        assert block["warmup"]["seconds"] > 0
+        for sample in [block["warmup"], *block["samples"]]:
+            assert sample["peak_cuda_bytes"] is None and sample["extra_cuda_bytes"] is None
+            assert sample["threads_before"]["torch"] > 0 and sample["threads_after"]["torch"] > 0
+            for key in ("transforms", "btm_blocks", "btm3_blocks", "integration"):
+                assert sample[key] == block["warmup"][key]
+    for options in (["--blocks", "2"], ["--channel-batch", "1"], ["--sweep", "200", "100", "5"],
+                    ["--sweep", "100", "200", "5", "--blocks", "5"],
+                    ["--sweep", "100", "200", "5", "--channel-batch", "0"]):
         monkeypatch.setattr(sys, "argv", ["benchmark.py", *options])
         with pytest.raises(SystemExit, match="2"):
             benchmark.main()

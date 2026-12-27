@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import platform
+import sys
 import time
 
 import numpy as np
@@ -20,35 +21,59 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
-def time_sweep(room, source, array, freqs, blocks, repeat):
+def thread_counts():
+    import torch
+
+    numba = sys.modules.get("numba")
+    threads = None
+    if numba is not None:
+        try:
+            numba.threading_layer()
+        except ValueError:
+            pass
+        else:
+            threads = numba.get_num_threads()
+    return dict(torch=torch.get_num_threads(), numba=threads)
+
+
+def time_sweep(room, source, array, freqs, blocks, repeat, channel_batch=1):
     device = room.model.device
     cuda = str(device).startswith("cuda")
     if cuda:
         import torch
     limit = min(room.first_arrival(source, m, check_model=False)["length"] for m in array.positions) + L_EXTRA
     paths = room.prepare(source, array, lmax=limit)
-    paths.transfer(freqs[-2:], block_size=1, components=True)
     sizes = [None, *blocks]
     samples = {size: [] for size in sizes}
-    for i in range(repeat):
-        offset = i % len(sizes)
+    for i in range(-1, repeat):
+        offset = max(i, 0) % len(sizes)
         for size in sizes[offset:] + sizes[:offset]:
             sync(device)
             if cuda:
+                baseline = torch.cuda.memory_allocated(device)
                 torch.cuda.reset_peak_memory_stats(device)
+            before = thread_counts()
             start = time.perf_counter()
-            response, info = paths.transfer(freqs, block_size=size, components=True, profile=True)
+            response, info = paths.transfer(freqs, block_size=size, components=True, profile=True,
+                                            channel_batch=channel_batch)
             sync(device)
             elapsed = time.perf_counter() - start
             peak = torch.cuda.max_memory_allocated(device) if cuda else None
             if not all(np.isfinite(x).all() for x in response.values()):
                 raise ValueError("nonfinite sweep response")
             del response
-            samples[size].append(dict(seconds=elapsed, peak_cuda_bytes=peak, cache_bytes=info["peak_cache_bytes"],
-                                      cache_hits=info["cache_hits"], btm_blocks=info["btm_blocks"]))
+            samples[size].append(dict(seconds=elapsed, threads_before=before, threads_after=thread_counts(),
+                                      peak_cuda_bytes=peak, extra_cuda_bytes=peak - baseline if cuda else None,
+                                      cache_bytes=info["peak_cache_bytes"], cache_hits=info["cache_hits"],
+                                      face_cache_hits=info["face_cache_hits"], transforms=info["transforms"],
+                                      btm_blocks=info["btm_blocks"], btm3_blocks=info["btm3_blocks"],
+                                      integration=info["integration"], fallback=info["fallback"]))
+    results = []
+    for size, (warmup, *runs) in samples.items():
+        median = float(np.median([sample["seconds"] for sample in runs]))
+        results.append(dict(block_size=size, warmup=warmup, transfer_s=median, samples=runs))
     return dict(paths_s=info["prepare_seconds"], lmax=limit, precision=info["precision"],
-                blocks=[dict(block_size=size, transfer_s=float(np.median([x["seconds"] for x in runs])), samples=runs)
-                        for size, runs in samples.items()])
+                channel_batch=channel_batch, blocks=results)
 
 
 def main():
@@ -59,6 +84,7 @@ def main():
     ap.add_argument("--sweep", nargs=3, metavar=("LOW", "HIGH", "COUNT"),
                     help="time prepared paths at COUNT frequencies from LOW to HIGH Hz")
     ap.add_argument("--blocks", type=int, nargs="+", help="block sizes to compare with an unblocked sweep")
+    ap.add_argument("--channel-batch", type=int, help="microphones per batch in a frequency sweep (default 1)")
     ap.add_argument("--seeds", default="202,707")
     ap.add_argument("--arrays", type=int, default=3)
     ap.add_argument("--presets", default="fast,accurate")
@@ -69,6 +95,11 @@ def main():
         ap.error("--repeat must be positive")
     if args.arrays < 1:
         ap.error("--arrays must be positive")
+    if args.channel_batch is not None:
+        if not args.sweep:
+            ap.error("--channel-batch requires --sweep")
+        if args.channel_batch < 1:
+            ap.error("--channel-batch must be positive")
     freqs = FREQS
     if args.sweep:
         try:
@@ -100,7 +131,8 @@ def main():
             for i, c in enumerate(centres):
                 arr = MicArray.square(c)
                 if args.sweep:
-                    row = time_sweep(room, src, arr, freqs, args.blocks or [], args.repeat or 1)
+                    row = time_sweep(room, src, arr, freqs, args.blocks or [], args.repeat or 1,
+                                     args.channel_batch or 1)
                     row.update(preset=preset, seed=seed, array=i, device=str(dev), source=src.tolist(),
                                microphones=arr.positions.tolist())
                     res["runs"].append(row)
