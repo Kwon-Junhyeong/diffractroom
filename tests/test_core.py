@@ -2147,6 +2147,37 @@ def test_rirs_reuses_frequency_grid(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("duration", [.06, .1])
+def test_tail_waits_for_distant_microphone(duration):
+    room = Room(np.zeros((20, 130)), cell=.2, xi=18., device="cpu", use_numba=False)
+    s, mics = (1., 2., 1.), [(2., 2., 1.), (23., 2., 1.)]
+    kw = dict(fs=8000, duration=duration, fmax=2000, tail=True, seed=117)
+    first = math.ceil(22 / room.sound_speed * kw["fs"])
+    h = room.rirs(s, mics, **kw)[0]
+    assert np.any(h[0]) and not np.any(h[1, :first])
+    assert np.any(h[1, first:]) == (h.shape[1] > first)
+    np.testing.assert_array_equal(h, room.render(s, mics, [1.], **kw))
+    late = room.rirs(s, mics, t_join=22 / room.sound_speed, **kw)[0]
+    np.testing.assert_array_equal(h[1], late[1])
+
+
+@pytest.mark.parametrize("fade", [0., .002])
+def test_tail_waits_for_path_around_partition(fade):
+    room = Room(two_rooms(), xi=18., sound_speed=320., double_diffraction="utd", backend="numpy", use_numba=False)
+    s, p = (2.8, .5, .5), (3.8, .5, 2.)
+    arrival = room.first_arrival(s, p, check_model=False)
+    assert arrival["corners"] == 2
+    delay = arrival["delay"]
+    assert delay > math.dist(s, p) / room.sound_speed
+    kw = dict(fs=8000, duration=.05, fmax=2000, lmax=1., tail=True, fade=fade, seed=13, components=True)
+    arr = MicArray([p])
+    tail = room.rir(s, arr, t_join=0., **kw)["tail"]
+    assert not tail[0, :math.ceil(delay * kw["fs"])].any() and tail.any()
+    np.testing.assert_array_equal(tail, room.rir(s, arr, t_join=delay, **kw)["tail"])
+    later = room.rir(s, arr, t_join=.03, **kw)["tail"]
+    assert not later[0, :240].any() and later.any()
+
+
 def test_rirs_tails_per_receiver_and_source():
     room = Room(two_rooms(), xi=18.0, preset="fast", double_diffraction="utd", backend="numpy", max_reflections=2)
     src, src2, near, far = (1.0, 1.5, 1.4), (1.6, 0.8, 1.2), (2.0, 2.5, 1.0), (5.0, 2.5, 1.0)
