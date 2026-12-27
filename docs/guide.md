@@ -298,6 +298,7 @@ by `fs`. No floor plan is required.
 
 Register each fixed source with `add_measured_source(name, position, signal, grid)`.
 The mono input signal and the impulse responses in `grid` must share a sampling rate.
+The input signal repeats by default. Pass `loop=False` to play it once.
 Use `align=True` if the recordings have a common time reference.
 
 For microphones with different responses at the same location, pass a list or tuple
@@ -307,8 +308,9 @@ Keep the channel order fixed when the array moves. Adjacent channels at the same
 position can share the search for neighbours if their grids use the same layout
 and recording order.
 
-For each block, set the microphone coordinates with `set_array` and call `step`. Consecutive blocks
-crossfade between the responses at the two positions. The fade lasts one block,
+Set the microphone coordinates with `set_array`, then call `step(n)` for the next
+`n` samples at each microphone. Consecutive blocks crossfade between the
+responses at the two positions. The fade lasts one block,
 even after a large jump. `max_distance` limits spatial interpolation at each
 position. It does not limit movement between blocks.
 
@@ -338,8 +340,10 @@ exceeds twice the response length.
 
 ## Moving sources and microphones
 
-`Auralizer` renders one block of microphone samples at a time. Set the array with `set_array` and
-add a signal with `add_source`. Before each `step`, call `move_source` or `set_array` with the new position.
+`Auralizer` renders one block of microphone samples at a time. Set the array with
+`set_array` and add a signal with `add_source`. The signal repeats unless you pass
+`loop=False`. Update the positions with `move_source` or `set_array` before calling
+`step(n)` for the next `n` samples per microphone.
 
 For speakers facing different directions, pass a [directivity function](#source-directivity)
 to each `add_source` with `source_directivity`. Omitting it or passing `None` uses the
