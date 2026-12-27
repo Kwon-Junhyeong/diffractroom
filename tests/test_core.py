@@ -410,6 +410,9 @@ def test_rir_full_band_warning():
         warnings.simplefilter("always")
         room.rir(src, mic, fs=16000, duration=0.01, fmax=4000)
     assert not any("fmax" in str(w.message) for w in got)
+    fixed = Room(box(10, 10), preset="fast", device="cpu", max_length=4.0, btm_grid_hz=8000)
+    with pytest.warns(UserWarning, match="btm_grid_hz .*8000 Hz"):
+        fixed.rir(src, mic, fs=16000, duration=0.01)
 
 
 def test_shapes_and_batches():

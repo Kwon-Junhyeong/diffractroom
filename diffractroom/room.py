@@ -1708,7 +1708,9 @@ class Room:
 
         Notes
         -----
-        The BTM grid spacing depends on fmax. Increasing lmax can add corner pairs and height images.
+        Lowering fmax reduces the number of frequencies. The BTM grid uses the higher of the
+        top frequency in the band and btm_grid_hz. Lowering fmax below btm_grid_hz leaves the
+        grid unchanged. Increasing lmax can add corner pairs and height images.
         """
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
@@ -1752,8 +1754,11 @@ class Room:
         if tail and self.xi is None:
             raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
         if fmax is None and fs / 2 > 4000.0 and self.model.btm and str(self.model.device).startswith("cpu"):
-            warnings.warn("fmax defaults to fs / 2 = %g Hz; on the CPU the BTM terms cost time with the square of "
-                          "fmax: pass a lower fmax or use a GPU" % (fs / 2), stacklevel=3)
+            advice = "A lower fmax can reduce the cost of BTM integrals on the CPU."
+            if self.model.btm_grid_hz is not None:
+                advice = (f"Lowering fmax below btm_grid_hz ({self.model.btm_grid_hz:g} Hz) reduces the "
+                          "bandwidth but leaves the BTM grid unchanged.")
+            warnings.warn(f"fmax defaults to fs / 2 = {fs / 2:g} Hz. {advice}", stacklevel=3)
         fmax = fs / 2 if fmax is None else min(_positive("fmax", fmax, inf=True), fs / 2)
         if not 0 <= fmin < fmax:
             raise ValueError("fmin (%g Hz; 100 by default, 0 turns the high-pass off) must lie in [0, fmax) with fmax "
