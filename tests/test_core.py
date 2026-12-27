@@ -1211,6 +1211,22 @@ def test_short_face_at_either_extension(width, distance):
         assert step < .022
 
 
+@pytest.mark.parametrize("xi", [2., 18.])
+def test_plane_reflection_away_from_the_boundary(xi):
+    room = Room(l_room(), xi=xi, backend="numpy", double_diffraction="utd", use_numba=False)
+    i = np.array([0])
+    u, v = np.deg2rad([[20.], [60.]])
+    a, b = np.array([2.]), np.array([9.])
+    forward = room.model._single_faces(u, v, np.ones(1), i, a, b)
+    reverse = room.model._single_faces(v, u, np.ones(1), i, b, a)
+    np.testing.assert_allclose(forward, reverse, atol=1e-12, rtol=0.)
+    c = np.sin([u, v])
+    length = room.geometry.face_len[0, 0]
+    weight = room.model.face_W(c, np.minimum(length, [a, b])).min(axis=0)
+    mean = ((xi * c - 1) / (xi * c + 1)).mean(axis=0)
+    np.testing.assert_allclose(forward[0], 1 + weight * (mean - 1), atol=1e-12, rtol=0.)
+
+
 @pytest.mark.parametrize("reflection", ["plane", "spherical"])
 @pytest.mark.parametrize("angle", [.25, .5, 2., 30.])
 def test_single_edge_at_reflection_boundary(reflection, angle):
