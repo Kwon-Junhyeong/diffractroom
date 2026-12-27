@@ -621,7 +621,8 @@ class ResponseGrid:
                         channel = (sl.start or 0) + i[k]
                         recording = rows[i[k], j[k]]
                         distance = np.linalg.norm(a[k] - b[k])
-                        raise ValueError(f"microphone {channel} is {distance:.9g} m from recording {recording}, "
+                        label = f"microphone {channel}" if len(points) > 1 else "position"
+                        raise ValueError(f"{label} is {distance:.9g} m from recording {recording}, "
                                          f"exceeding max_distance={self._limit:.9g} m")
                 if room is not None:
                     if alignment is None:

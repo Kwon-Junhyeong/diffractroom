@@ -2163,6 +2163,83 @@ def test_scattered_motion_along_a_sloping_face(sign):
             ResponseGrid(t, t, layout="scattered", max_distance=.05).sample(q)
 
 
+@pytest.mark.parametrize("align", [False, True])
+def test_separate_recordings_at_the_same_coordinates(align):
+    p = np.array([[1., .5, 1.1], [1.04, .5, 1.1]])
+    src = [.2, .5, 1.1]
+    rng = np.random.default_rng(69)
+    h = rng.normal(size=(2, 2, 80))
+    signal = rng.normal(size=120)
+    grids = [ResponseGrid(p, h[0]), ResponseGrid(p[::-1], h[1], layout="scattered")]
+    q = p.mean(axis=0)
+    start = np.stack([h[0, 0], h[1, 1]])
+    end = np.stack([g.sample_aligned(q, src, FS) if align else g.sample(q) for g in grids])
+    with Auralizer(fs=FS, duration=.01) as player:
+        player.add_measured_source("s", src, signal, grids, align=align, loop=False)
+        grids.reverse()
+        player.set_array(np.stack([p[0]] * 2).astype(np.float32))
+        player.preload()
+        a = player.step(40)
+        player.set_array([q, q])
+        b = player.step(40)
+        np.testing.assert_array_equal(player.response("s", previous=True)["recording_indices"], [0, 1])
+        np.testing.assert_array_equal(player.response("s")["recording_indices"], [-1, -1])
+        c = player.step(40)
+    before = np.stack([np.convolve(signal, row)[:120] for row in start])
+    after = np.stack([np.convolve(signal, row)[:120] for row in end])
+    fade = (np.arange(40) + .5) / 40
+    np.testing.assert_allclose(a, before[:, :40], atol=1e-12)
+    np.testing.assert_allclose(b, before[:, 40:80] * (1 - fade) + after[:, 40:80] * fade, atol=1e-12)
+    np.testing.assert_allclose(c, after[:, 80:], atol=1e-12)
+
+
+def test_recording_channel_count_and_retry():
+    wide = ResponseGrid(MICS, np.eye(2, 16))
+    narrow = ResponseGrid(MICS[:1], 3 * np.eye(1, 16))
+    args = ("s", SRC, [1., 2., 3.])
+    with Auralizer(fs=FS, duration=.002) as player:
+        for bad in ([], [wide, None]):
+            with pytest.raises(TypeError, match="ResponseGrid"):
+                player.add_measured_source(*args, bad)
+        player.add_measured_source(*args, [wide])
+        player.add_measured_source(*args, (wide, narrow))
+        with pytest.raises(ValueError, match="per microphone"):
+            player.add_measured_source("t", SRC, [1.], [wide])
+        with pytest.raises(ValueError, match="per microphone"):
+            player.set_array(MICS[0])
+        player.set_array(MICS)
+        with pytest.raises(ValueError, match="per microphone"):
+            player.add_measured_source(*args, [narrow])
+        with pytest.raises(ValueError, match="channel 1"):
+            player.step(3)
+        player.set_array(MICS[[0, 0]])
+        np.testing.assert_allclose(player.step(3), [[1., 2., 3.], [3., 6., 9.]], atol=1e-12)
+
+
+def test_recording_error_identifies_source_and_channel():
+    p = np.array([[1., .5, 1.1], [1.1, .5, 1.1]])
+    wide = ResponseGrid(p, np.eye(2, 16))
+    tight = ResponseGrid(p, np.eye(2, 16), max_distance=.06)
+    with Auralizer(fs=FS, duration=.002) as player:
+        player.set_array([p[0], p[1], [1.03, .5, 1.1]])
+        player.add_measured_source("left", SRC, [1.], wide)
+        player.add_measured_source("right", SRC, [1.], [wide, wide, tight])
+        error = r"source 'right', channel 2: position is 0\.07 m from recording 1"
+        with pytest.raises(ValueError, match=error):
+            player.preload()
+        with pytest.raises(ValueError, match=error):
+            player.step(8)
+
+
+def test_channel_grids_preserve_array_precision():
+    p = MicArray.square([1.1, 1.3, 1.2], side=.04)
+    grids = [ResponseGrid([point], [row]) for point, row in zip(p.positions, np.eye(4, 16))]
+    with Auralizer(fs=FS, duration=.002) as player:
+        player.set_array(MicArray.square(np.float32([1.1, 1.3, 1.2]), side=np.float32(.04)))
+        player.add_measured_source("s", SRC, [1.], grids, loop=False)
+        np.testing.assert_allclose(player.step(4), np.eye(4), atol=1e-12)
+
+
 def test_measured_source_configuration():
     p = np.array([[1., 1.2, 1.4], [1.04, 1.2, 1.4]])
     grid = ResponseGrid(p, np.eye(2, 16), layout="scattered")

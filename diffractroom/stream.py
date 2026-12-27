@@ -130,6 +130,38 @@ def _drop(fut):
     fut.set_running_or_notify_cancel()
 
 
+class _ChannelSamplers:
+    """Sample each microphone from its own set of recordings."""
+
+    def __init__(self, samplers, length):
+        self.samplers = samplers
+        self.length = length
+
+    def __call__(self, positions):
+        points, dtype, error = _mic_input(positions)
+        h = np.empty((len(points), self.length))
+        indices = np.empty(len(points), dtype=np.intp)
+        for i, sample in enumerate(self.samplers):
+            query = points[i:i + 1]
+            if error is not None or dtype.itemsize < 8:
+                query = MicArray(query)
+                query._set_precision(dtype, None if error is None else error[i])
+            try:
+                row, index = sample(query)
+            except ValueError as exc:
+                raise ValueError(f"channel {i}: {exc}") from exc
+            h[i], indices[i] = row[0], index[0]
+        return h, indices
+
+
+def _check_channels(sources, count):
+    for s in sources:
+        if "measured" in s:
+            sample = s["measured"][0]
+            if isinstance(sample, _ChannelSamplers) and len(sample.samplers) != count:
+                raise ValueError("provide one response grid per microphone")
+
+
 class _BlockMix:
     """Sum source spectra before applying one inverse transform per side of a fade."""
 
@@ -403,6 +435,8 @@ class Auralizer:
             raise ValueError("microphone positions must be an [M, 3] array of finite numbers")
         if self._mics is not None and p.shape != self._mics.shape:
             raise ValueError("the number of microphones cannot change")
+        if self._mics is None:
+            _check_channels(self._src.values(), len(p))
         self._mics = p.copy()
         dtype = dtype if dtype.kind == "f" and dtype.itemsize < 8 else self._mics.dtype
         self._mic_precision = dtype, error
@@ -452,8 +486,10 @@ class Auralizer:
             Fixed source coordinates in metres, in the frame of the recordings.
         signal : array_like of shape (N,)
             Mono input sampled at fs.
-        grid : ResponseGrid
+        grid : ResponseGrid or list or tuple of ResponseGrid
             Recorded impulse responses at fs, each of length round(duration * fs).
+            Pass a single grid to share recordings across the array or one grid per
+            microphone, in the same order as set_array.
         loop : bool, optional
             Repeat the signal or play once followed by silence.
         method : {"linear", "cubic", "quintic", "lanczos"}, optional
@@ -471,23 +507,36 @@ class Auralizer:
         For a grid with use_numba=True, this call compiles the interpolation loops
         before playback starts.
         """
-        if not isinstance(grid, ResponseGrid):
-            raise TypeError("grid must be a ResponseGrid")
-        if grid._h.shape[1] != self.n_rir:
+        separate = isinstance(grid, (list, tuple))
+        grids = tuple(grid) if separate else (grid,)
+        if not grids or not all(isinstance(g, ResponseGrid) for g in grids):
+            raise TypeError("grid must be a ResponseGrid or a nonempty list or tuple of ResponseGrid objects")
+        if separate:
+            if self._mics is not None and len(grids) != len(self._mics):
+                raise ValueError("provide one response grid per microphone")
+            old = self._src.get(name)
+            others = (s for s in self._src.values() if s is not old)
+            _check_channels(others, len(grids))
+        if any(g._h.shape[1] != self.n_rir for g in grids):
             raise ValueError(f"recorded responses must have {self.n_rir} samples at {self.fs} Hz")
         if not isinstance(align, (bool, np.bool_)):
             raise ValueError("align must be a boolean")
         pos = _position(position)
         if self.room is not None:
             self.room._check(pos, "source")
-        if align:
-            sample = partial(grid.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
-                             sound_speed=sound_speed, time_offset=time_offset, half_width=half_width,
-                             return_indices=True)
-        else:
-            sample = partial(grid.sample, method=method, room=self.room, return_indices=True)
-        sample(np.empty((0, 3)))
-        grid._prepare_playback(align)
+        samplers = []
+        for g in grids:
+            if align:
+                sample = partial(g.sample_aligned, source=pos, fs=self.fs, method=method, room=self.room,
+                                 sound_speed=sound_speed, time_offset=time_offset, half_width=half_width,
+                                 return_indices=True)
+            else:
+                sample = partial(g.sample, method=method, room=self.room, return_indices=True)
+            sample(np.empty((0, 3)))
+            samplers.append(sample)
+        for g in grids:
+            g._prepare_playback(align)
+        sample = _ChannelSamplers(samplers, self.n_rir) if separate else samplers[0]
         self._add(name, pos, signal, loop, sample)
 
     def _add(self, name, position, signal, loop, sample=None):
@@ -1144,8 +1193,8 @@ class Auralizer:
             Source and microphone positions in metres (source, microphones), the sample indices of the
             request and first block of use (requested, applied), and paths (PreparedPaths with track_paths,
             otherwise None). For an interpolated response, interpolated is True and paths is None.
-            For measured sources, recording_indices gives the original row at each microphone
-            or -1 for a blend. If any microphone uses a blend, interpolated is True.
+            For measured sources, recording_indices gives the row in each microphone's
+            grid or -1 for a blend. If any microphone uses a blend, interpolated is True.
             position_error is the largest Euclidean distance in metres between a source or microphone
             and its requested position in that block. Both sides of a fade use the same target.
             Returns None before the first response or when the requested side of a fade is absent.
@@ -1519,7 +1568,10 @@ class Auralizer:
         mics = None
         for name, s in self._src.items():
             if "measured" in s:
-                recordings[name] = self._recording(s)
+                try:
+                    recordings[name] = self._recording(s)
+                except ValueError as exc:
+                    raise ValueError(f"source {name!r}, {exc}") from None
             elif len(self._src) > 1:
                 target = s.get("target")
                 if target is not None and target[0] is s["pos"] and target[1] is self._mics:
