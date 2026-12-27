@@ -2002,6 +2002,20 @@ def test_render_respects_custom_rirs(monkeypatch):
     np.testing.assert_array_equal(y, [[1., 4.5]])
 
 
+def test_render_large_finite_signal(monkeypatch):
+    room = Room(box(30, 30), device="cpu", use_numba=False, xi=18.)
+    source, mic = (2., 2., 1.), (2., 3., 1.)
+    kw = dict(fs=8000, duration=.01, fmax=1000, lmax=2.)
+    signal = np.full(100, 1e307)
+    h = room.rirs(source, mic, **kw)[0, 0]
+    y = room.render(source, mic, signal, **kw)[0]
+    np.testing.assert_allclose(y / signal[0], np.convolve(signal, h) / signal[0], atol=1e-14)
+
+    monkeypatch.setattr(Room, "rirs", lambda *args, **kwargs: np.array([[[2.]]]))
+    with pytest.raises(FloatingPointError):
+        room.render(source, mic, [np.finfo(float).max], **kw)
+
+
 def test_render_unequal_lengths():
     room = Room(box(20, 20), double_diffraction="utd", backend="numpy", use_numba=False)
     sources = [(1., 1., 1.4), (3., 1., 1.)]
