@@ -10,6 +10,7 @@ third digit does not.
 
 - Compute impulse responses one source at a time with `Room.iter_rirs`.
   Both `Room.rirs` and `Room.iter_rirs` accept a `MicArray` or microphone coordinates.
+- Repeat `--output` to save one impulse response file per source. The command reports silent channels.
 - Calculate diffraction around a finite polygonal screen with `screen_transfer`.
 - Omit floor and ceiling reflections with `floor_ceiling_order=None`.
 - Estimate diffraction grid sizes, bin storage and output bytes with `PreparedPaths.estimate`.

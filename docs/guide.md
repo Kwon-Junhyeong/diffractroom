@@ -194,8 +194,13 @@ The second command renders the recording at the centre of the array in the Pytho
 | The shortest path is missing from the model | For five bends (`d5`), try `--shortest-fifth`. See [Model and limits](#model-and-limits) for the paths each preset includes. |
 
 Repeat `--mic X Y Z` in channel order. The output is a 32-bit float WAV without peak normalization.
-For a single source, omit `--signal` to save impulse responses. To mix recordings, repeat
-`--source` and `--signal` in matching order. All files must have the same sample rate.
+To save impulse responses, omit `--signal` and give one `-o` filename per `--source`, in source order.
+Each file contains all microphones. The command writes each file before computing the next response.
+If a channel is silent, match its number to the corresponding `--mic` (starting at 1)
+and check that pair with `--arrivals`.
+
+To mix recordings into one file, give a single `-o` filename and repeat `--source` and `--signal`
+in matching order. All input files must have the same sample rate.
 
 The high-pass filter rises from 0 to 100 Hz by default. Use `--fmin 0` to disable it.
 If you know the random-incidence absorption coefficient, use `--absorption` in place of `--xi`.
