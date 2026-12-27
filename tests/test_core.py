@@ -1955,6 +1955,53 @@ def test_iter_rirs_tail_streams(seed):
         assert a.bit_generator.state == b.bit_generator.state
 
 
+def test_render_releases_source_responses(monkeypatch):
+    import weakref
+
+    from scipy.signal import oaconvolve
+
+    room = Room(box(20, 20), xi=18., double_diffraction="utd", backend="numpy", use_numba=False)
+    sources = [(1., 1., 1.4), (3., 1., 1.)]
+    mics = [(1., 3., .5), (2., 3., .5)]
+    kw = dict(fs=8000, duration=.08, lmax=5., tail=True, seed=7)
+    x = np.random.default_rng(3).normal(size=(2, 8192))
+    h = room.rirs(sources, mics, **kw)
+    expected = [sum(oaconvolve(track, ir) for track, ir in zip(x, pair)) for pair in h.transpose(1, 0, 2)]
+    early = room._early
+    refs = []
+
+    def observe(*args):
+        assert not refs or refs[-1]() is None
+        response = early(*args)
+        refs.append(weakref.ref(response))
+        return response
+
+    monkeypatch.setattr(room, "_early", observe)
+    np.testing.assert_array_equal(room.render(sources, mics, x, **kw), expected)
+    assert len(refs) == len(sources)
+
+
+def test_multisource_missing_data():
+    room = Room(box(20, 20), double_diffraction="utd", backend="numpy", use_numba=False)
+    sources = np.array([(1., 1., 1.4), (3., 1., 1.)])
+    mics = [(1., 3., .5)]
+    for fn in (room.iter_rirs, room.rirs):
+        for invalid in (np.ma.masked_equal(sources, 1.4), sources + 1j):
+            with pytest.raises(ValueError, match="source positions"):
+                fn(invalid, mics)
+    tracks = np.ma.masked_equal([[1., 0.], [2., 1.]], 2.)
+    for signals in (tracks, list(tracks)):
+        with pytest.raises(ValueError, match="signals"):
+            room.render(sources, mics, signals, fs=8000)
+
+
+def test_render_respects_custom_rirs(monkeypatch):
+    room = Room(box(20, 20), double_diffraction="utd", backend="numpy", use_numba=False)
+    monkeypatch.setattr(Room, "rirs", lambda *args, **kw: np.array([[[1., .5]], [[0., 2.]]]))
+    y = room.render([(1., 1., 1.), (2., 1., 1.)], (3., 1., 1.), [[1.], [2.]], fs=8000)
+    np.testing.assert_array_equal(y, [[1., 4.5]])
+
+
 def test_render_unequal_lengths():
     room = Room(box(20, 20), double_diffraction="utd", backend="numpy", use_numba=False)
     sources = [(1., 1., 1.4), (3., 1., 1.)]
