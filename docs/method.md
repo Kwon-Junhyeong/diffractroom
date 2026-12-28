@@ -527,14 +527,17 @@ term is added back exactly. The cotangent sums can vanish on the extension of
 a face. Near that line, the outgoing angle stays on its original side at a distance
 of at least the smaller of $10^{-4}$ rad and 1% of the angular distance to the nearest
 shadow or reflection boundary. Angles within $10^{-7}$ rad of a boundary stay fixed.
-For second-order paths the same rule applies to the incoming angle.
+In two- and three-edge integrals the same rule applies to the incoming angle.
 
-For two edges the model averages the four angular factors in $\beta$ over both
+For two- and three-edge integrals the model averages the four angular factors in $\beta$ over both
 propagation directions and both choices of reference face before integration.
 Reversing propagation exchanges the two angle differences. Changing the reference
 face reverses both signs. The angular factors are reciprocal, but exchanging
 the inner and outer integration grids can still change the result slightly.
-Higher orders retain the directional factors.
+For three edges the middle grid is centred on the shortest path. The two
+outer grids exchange roles when source and receiver are swapped.
+Paths that combine a pair integral with a distant edge still use directional
+factors and need not be reciprocal.
 
 **Face weights.** A wedge face that is short (a 0.2 m jamb or wall end) or seen at grazing incidence acts as a
 rigid face: the exact coefficient assumes infinitely long faces. Each face gets one weight from the spherical-wave
