@@ -18,12 +18,15 @@ third digit does not.
 - Find a common cutoff for recorded responses with `diffractroom.tail.response_length`.
 - Use a common BTM grid for separate frequency sweeps with `btm_grid_hz`.
 - Blend UTD and BTM near shadow boundaries with `blend_shadow_boundaries=True`.
+  At a door jamb, the pressure can still change abruptly when a third edge blocks a two-edge path.
 - Estimate a common recording offset with `ResponseGrid.estimate_time_offset`.
 - Set a separate directivity function for each speaker with `Auralizer.add_source`.
 - Render moving microphones from recorded impulse responses with `Auralizer.add_measured_source`.
   Use one shared grid or a separate grid for each microphone.
-- Vary the first arrival delay within each block with `variable_delay=True`.
-- Precompute playback on a shared recording grid with `precompute=True`.
+- Reduce cancellation between arrivals of opposite phase during microphone motion with
+  `align=True` and `variable_delay=True` in `add_measured_source`. Isolate the direct arrival
+  and check that the extra filtering fits within the block duration.
+- Precompute playback on a shared recording grid with `precompute=True`, `loop=False` and `align=False`.
 - Use Lanczos interpolation on regular measurement grids with `method="lanczos"`.
 - Identify the recordings used at each microphone with `return_indices=True`.
 - Compile interpolation and arrival alignment with `ResponseGrid(use_numba=True)`.
@@ -37,7 +40,8 @@ third digit does not.
 ### Changed
 
 - Average the two plane-wave reflection factors away from a reflection boundary
-  in single diffraction and UTD pairs. This changes responses at absorbing walls.
+  in single diffraction and UTD pairs. Keep the original samples if you need an exact
+  match to 0.5.0, since recomputing a saved room uses the new coefficients.
 - Reduce memory use in `Room.render` by mixing one source at a time by default.
 - Mix sources in the frequency domain and reuse active response spectra during playback.
 - Split long impulse responses into partitions for short playback blocks.
