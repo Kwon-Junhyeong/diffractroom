@@ -9,7 +9,8 @@ room, see [floor plans](floor-plans.md).
 | Set different materials | [Surface impedances](#surface-impedances) |
 | Plot a sound field | [Maps by diffraction order](#maps-by-diffraction-order) |
 | Check when sound first reaches a microphone | [The doorway example](#the-doorway-example) |
-| Inspect paths, pressure or source directivity | [Analyse the response](#analyse-the-response) |
+| Inspect paths and pressure | [Analyse the response](#analyse-the-response) |
+| Set microphone and source patterns | [Directivity](#directivity) |
 | Calculate diffraction around a thin plate | [Freestanding screens](#freestanding-screens) |
 | Simulate a recording | [Recordings and WAV files](#recordings-and-wav-files) |
 | Interpolate between recorded positions | [Measured impulse responses](#measured-impulse-responses) |
@@ -148,23 +149,34 @@ In coupled rooms the decay rate can change over time. Use
 in a measured or simulated impulse response. For C50 or C80, pass the time of the first arrival
 to [`diffractroom.tail.clarity`](method.md#clarity).
 
-### Source directivity
+### Directivity
 
-By default the source radiates equally in all directions. For a cardioid facing
-along the positive x axis, use the x component of each outgoing unit vector.
+Sources and microphones are omnidirectional by default. To compare two cardioid
+microphones at the array centre, aim the first at the last bend in the path
+shown above. Point the second in the opposite direction.
 
 ```python
-def cardioid(directions, freqs):
-    return (1 + directions[:, 0]) / 2
+from diffractroom import cardioid
 
-h = room.rir(source, array, fmax=2000, lmax=6, source_directivity=cardioid)
+pair = [array.centre_xyz, array.centre_xyz]
+axis = arrival["points"][-2] - arrival["points"][-1]
+patterns = [cardioid(axis), cardioid(-axis)]
+stereo = room.rir(source, pair, fmax=2000, lmax=6, receiver_directivity=patterns)
 ```
 
-The function returns pressure gains. For a frequency-dependent source, return one
-row per direction and one column per frequency passed to the function. Frequencies
-below 1 Hz have zero response and are omitted from the call. The same function works with
+The two channels share the edge integrals. Each path has its own arrival
+direction, so the ratio between channels can change over time. Pass a single
+pattern for the whole array, or a list in microphone order with `None` for
+any omnidirectional channel. For a dipole use `alpha=0`. To aim the source
+along the positive x axis, add `source_directivity=cardioid([1, 0, 0])`.
+
+For a custom pattern, return one pressure gain per direction, or one row
+per direction and one column per frequency. Frequencies below 1 Hz have
+zero response and are omitted from the call. Both patterns work with
 `transfer` and `path_transfers`, including [prepared paths](#reuse-the-paths).
-[Directivity](method.md#source-directivity) applies to early paths only.
+[Directivity](method.md#directivity) applies to early paths only. The model
+uses one direction per path and height image. Treat predictions near a
+directional null with care.
 
 ### Reuse the paths
 
@@ -210,7 +222,7 @@ quick start. Call `paths = room.prepare(source, array, lmax=6)` to find the path
 without computing an impulse response.
 
 For repeated sweeps, use `paths = room.prepare(source, array, lmax=6, reuse=True)`.
-Changing the source directivity reuses the same diffraction integrals. Different
+Changing source or microphone patterns reuses the same diffraction integrals. Different
 frequency bands can share them if the integration grid stays the same.
 `paths.transfer` retains up to 32 MiB of responses, surface factors and keys
 across all channels by default. Set `cache_bytes` on each call to change this
@@ -286,7 +298,7 @@ In Python, `room.render(source, array, signal, fs)` returns one row of samples p
 For multiple sources, pass a list of positions and a list of mono signals. Recordings start together
 and may differ in length. The output includes the decay after the longest recording ends.
 `duration` sets the impulse response length in seconds. By default, `render` mixes each source
-before computing the next response. With a source directivity function or a custom `rirs`
+before computing the next response. With a source or microphone pattern or a custom `rirs`
 method, it computes all responses before mixing.
 
 To save responses separately, iterate over `room.iter_rirs(sources, array)`.
@@ -450,7 +462,7 @@ exceeds twice the response length.
 `loop=False`. Update the positions with `move_source` or `set_array` before calling
 `step(n)` for the next `n` samples per microphone.
 
-For speakers facing different directions, pass a [directivity function](#source-directivity)
+For speakers facing different directions, pass a [directivity function](#directivity)
 to each `add_source` with `source_directivity`. Omitting it or passing `None` uses the
 default set on `Auralizer`. Use the same function object to share cached responses
 at the same position. Keep its gains fixed while the cache is in use.

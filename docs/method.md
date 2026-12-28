@@ -191,26 +191,35 @@ in the wedge coefficients. A specular path contributes
 
     G = w ∏ R_i e^{−jkL} / L.
 
-## Source directivity
+## Directivity
 
-`source_directivity(directions, freqs)` receives two NumPy arrays. Each row of
-`directions` is a unit vector from the source along the first leg in world coordinates.
+Both `source_directivity(directions, freqs)` and `receiver_directivity(directions, freqs)`
+receive two NumPy arrays. At the source, each row of `directions` points along the first
+leg. At the microphone it points back along the last leg, towards the incident sound.
+Both are unit vectors in world coordinates.
 `freqs` contains the frequencies in Hz for the current block. For $N$ directions and
 $F$ frequencies, return a scalar or finite real or complex pressure gains of shape
 `(N,)`, `(N, 1)`, `(1, F)` or `(N, F)`. A one-dimensional result always indexes directions.
 
-The model weights each path before adding its complex pressure to the total. A wall
-reflection changes the horizontal departure direction. Each floor or ceiling image
-sets its own elevation, with the vertical direction reversed for an odd number of
-reflections. For a finite edge integral the model uses the direction of the shortest
-path through the edges for that image. A narrow beam can vary over the integration
-points, which this approximation omits. The diffuse tail is unchanged.
+For a unit axis $u$ and direction $d$, `cardioid` returns the pressure gain
+$\alpha + (1-\alpha) u^\top d$. A dipole ($\alpha=0$) reverses polarity
+at the rear. Each path contributes its complex pressure multiplied by both gains.
+The diffuse tail is unchanged.
 
-`Auralizer` uses its directivity function as the default for simulated sources.
+The first and last path segments determine the horizontal directions. For
+each floor or ceiling image, unfold the path from the source image to the
+microphone. At the microphone, look back towards the image. At the source,
+reverse the vertical component for an odd number of horizontal reflections.
+For diffracted paths the model uses the shortest route through the edges for
+each image. A finite edge integral spans other directions. In particular,
+a null on the shortest route can suppress a contribution that would remain
+if the gains varied over the integration points.
+
+`Auralizer` uses `source_directivity` as the default for simulated sources.
 `add_source` can override it for one source. The cache and interpolation grids
 distinguish functions by object identity. A zero gain can silence a path without
 changing its geometric arrival time. Recorded responses already include the
-directivity of the measured source.
+directivity of the measured source and microphone.
 
 ## Single diffraction (UTD)
 
