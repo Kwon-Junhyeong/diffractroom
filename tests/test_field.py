@@ -614,6 +614,17 @@ def test_microphone_direction_at_each_height_image():
     np.testing.assert_allclose(row["transfer"], expected, atol=1e-13)
 
 
+def test_rotation_is_independent_of_microphone_order():
+    room = Room(door_grid(), yaw=.7, device="cpu", use_numba=False)
+    points = np.array([[6.775, 7.6, 1.4], [6.75, 7.5, 1.4], [6.775, 7.6, 1.4]])
+    for transform in (room.to_world, room.to_grid):
+        expected = np.stack([transform(p) for p in points])
+        np.testing.assert_array_equal(transform(points), expected)
+        np.testing.assert_array_equal(transform(points[[2, 0, 1]]), expected[[2, 0, 1]])
+        np.testing.assert_array_equal(transform(points[:, :2]), expected[:, :2])
+        points = expected
+
+
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
 def test_both_patterns_at_doorway(backend):
     if backend == "torch":

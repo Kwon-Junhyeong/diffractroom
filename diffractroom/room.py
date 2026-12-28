@@ -37,6 +37,13 @@ def _rotation(yaw):
     return np.array([[c, -s], [s, c]])
 
 
+def _rotate_xy(points, rotation):
+    # Coincident microphones must keep identical coordinates in every batch.
+    x, y = points[..., 0], points[..., 1]
+    points[..., 0], points[..., 1] = (x * rotation[0, 0] + y * rotation[1, 0],
+                                      x * rotation[0, 1] + y * rotation[1, 1])
+
+
 def _check_directivity(pattern):
     if pattern is not None and not callable(pattern):
         raise ValueError("source_directivity must be callable")
@@ -833,7 +840,7 @@ class Room:
             raise ValueError("positions must have two or three coordinates")
         p[..., :2] -= self.origin
         if self._rotation is not None:
-            p[..., :2] = p[..., :2] @ self._rotation
+            _rotate_xy(p, self._rotation)
         # Preserve grid lines after subtracting a distant world origin.
         xy = p[..., :2]
         aligned = np.rint(xy / self.cell) * self.cell
@@ -857,7 +864,7 @@ class Room:
         if not p.ndim or p.shape[-1] not in (2, 3):
             raise ValueError("positions must have two or three coordinates")
         if self._rotation is not None:
-            p[..., :2] = p[..., :2] @ self._rotation.T
+            _rotate_xy(p, self._rotation.T)
         p[..., :2] += self.origin
         return p
 
@@ -868,7 +875,7 @@ class Room:
 
         def rotated(directions, freqs):
             world = directions.copy()
-            world[:, :2] = directions[:, :2] @ self._rotation.T
+            _rotate_xy(world, self._rotation.T)
             return pattern(world, freqs)
 
         return rotated
