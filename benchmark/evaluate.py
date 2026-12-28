@@ -36,12 +36,32 @@ def srp_az(X, f, mic_xy, centre, band=(200, 1500)):
     th = np.radians(np.arange(360))
     rel = mic_xy - centre
     tau = -(rel[:, 0, None] * np.cos(th) + rel[:, 1, None] * np.sin(th)) / C
+    freq = f[sel]
+    left, right = np.triu_indices(4, 1)
+    delays = tau[left] - tau[right]
+    selected = X[:, sel]
+    cross = selected[left] * selected[right].conj()
+    cross = cross / np.maximum(np.abs(cross), 1e-30)
+    if len(freq) > 32:
+        centre_hz = (freq.min() + freq.max()) / 2
+        half = (freq.max() - freq.min()) / 2
+        phase = 2j * np.pi * delays
+        if half > 0 and np.max(np.abs(phase)) * half <= 3:
+            # Expand about the band centre. The remainder is at most 3**31 / 31!.
+            x = (freq - centre_hz) / half
+            powers = np.vander(x, 31, increasing=True)
+            moments = np.einsum("pf,fn->pn", cross, powers)
+            value = moments[:, -1, None]
+            for n in range(30, 0, -1):
+                value = moments[:, n - 1, None] + value * (phase * half / n)
+            scores = np.real(value * np.exp(phase * centre_hz)).sum(0)
+            second, first = np.partition(scores, -2)[-2:]
+            # Resolve near ties with the direct sum below.
+            if first - second > 1e-10 * cross.size:
+                return int(np.argmax(scores))
     out = np.zeros(360)
-    for i in range(4):
-        for j in range(i + 1, 4):
-            cross = X[i, sel] * np.conj(X[j, sel])
-            cross = cross / np.maximum(np.abs(cross), 1e-30)
-            out += np.real(cross[:, None] * np.exp(2j * np.pi * f[sel, None] * (tau[i] - tau[j])[None])).sum(0)
+    for pair, delay in zip(cross, delays):
+        out += np.real(pair[:, None] * np.exp(2j * np.pi * freq[:, None] * delay)).sum(0)
     return int(np.argmax(out))
 
 
