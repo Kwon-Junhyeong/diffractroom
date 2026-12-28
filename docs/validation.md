@@ -527,6 +527,49 @@ window the median level error is 3.40 dB. With the office ceiling (3.28 m) for t
 2.07 dB, and with the hallway 1.94 m wide as drawn 1.40 dB (663 pairs out of sight). With the windows at fixed anchors,
 at the 608 pairs out of sight whose measured onset is at most 1 ms before the alignment point, it is 1.51 dB.
 
+### Microphone orientation
+
+We estimated the azimuth of the early sound in the two [McKenzie et al. rooms](https://doi.org/10.5281/zenodo.7848561)
+with diffractroom 0.8.0. We used the `fast` preset, rigid walls and a path limit
+4.5 m beyond the shortest path. The reference was the measured azimuth in the
+onset-aligned window above. We fitted one orientation offset per scene and
+method using only positions in sight.
+
+The gradient estimate uses pressure samples 1 cm to either side of the
+microphone on each axis. The [dipole estimate](guide.md#directivity) uses
+three orthogonal dipoles at the centre. Both use the same centre pressure.
+The table gives the median and 90th percentile of absolute azimuth error
+at positions out of sight.
+
+| Source to receiver | Pairs | Gradient | Dipoles |
+|---|---:|---:|---:|
+| Hallway to meeting room | 57 | 3.10° / 7.40° | 2.73° / 7.00° |
+| Meeting room to hallway | 46 | 2.41° / 8.72° | 2.07° / 10.58° |
+| Kitchen to office | 46 | 17.84° / 49.19° | 18.91° / 50.18° |
+| Office to kitchen | 47 | 2.53° / 9.05° | 3.23° / 5.66° |
+
+The dipoles need only one receiver position. Both estimates had their largest
+errors with the source in the kitchen. Of the 46 positions out of sight in
+the office, 16 exceeded 30° with the gradient and 17 with the dipoles.
+These measurements test the estimated direction of the sound. They give
+no calibration for the polar pattern of a particular microphone.
+
+**Which way to point a cardioid.** We formed pairs of opposing cardioids from
+the measured and simulated first-order channels. We aligned the measured array
+with the floor plan using the median difference between measured and geometric
+azimuths at positions in sight. Along the line of travel, the simulation and
+measurements agreed on which cardioid received more early energy at all
+196 positions out of sight.
+
+Across the line of travel, the simulation picked the opposite direction at
+27 of 46 positions with the source in the kitchen and the receiver in the office.
+There were no reversals in the other three groups. The `accurate` preset
+gave the same 27 reversals. Moving the open door leaf sideways by 5 cm or
+changing its length by 5 cm gave 18 to 26 reversals across four variants.
+With the original geometry and the fixed time windows described above,
+17 reversals remained. Both the geometry and the time window affected the
+count. The cause of the discrepancy remains unresolved.
+
 ## A screen on a rigid floor
 
 The [BRAS measurements](https://doi.org/10.14279/depositonce-6726.3) include

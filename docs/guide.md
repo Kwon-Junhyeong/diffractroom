@@ -177,7 +177,30 @@ zero response and are omitted from the call. Both patterns work with
 `transfer` and `path_transfers`, including [prepared paths](#reuse-the-paths).
 [Directivity](method.md#directivity) applies to early paths only. The model
 uses one direction per path and height image. Treat predictions near a
-directional null with care.
+directional null with care. See the [comparison with measured directions](validation.md#microphone-orientation).
+
+To rotate a first-order microphone after the calculation, save the pressure
+and three dipole responses at the same point. For a cardioid facing the
+unit vector `u`, combine them as follows.
+
+```python
+patterns = [None] + [cardioid(direction, alpha=0) for direction in np.eye(3)]
+responses = room.rir(source, [array.centre_xyz] * 4, fmax=2000, lmax=6,
+                     receiver_directivity=patterns, tail=False)
+u = axis / np.linalg.norm(axis)
+rotated = 0.5 * (responses[0] + u @ responses[1:])
+```
+
+Keep the diffuse tail separate. The model adds it independently of the microphone pattern.
+When comparing placements, measure energy over the same interval relative to the
+first arrival at each microphone. Later arrivals can change which position
+gives the highest level. Repeat the comparison with a longer path limit (`lmax`) and
+check how the [reflection limits](#model-and-limits) affect the result.
+
+Check the orientation on site before placing a microphone. In the
+[kitchen measurements](validation.md#microphone-orientation), two cardioids
+at the same point faced left and right across the walking path. The model
+often predicted a higher early level for the quieter of the two.
 
 ### Reuse the paths
 
