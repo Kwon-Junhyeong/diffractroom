@@ -245,8 +245,9 @@ so this comparison cannot establish absolute travel times.
 
 The person walks through the rooms from the opening scene while the microphone stays in the
 first room. Blue lines show ISM paths. The orange line marks the earliest path in diffractroom.
-The graph shows the combined level of all modelled paths against distance walked. Beyond the
-first doorway, the ISM curve has gaps where no direct or reflected path reaches the microphone.
+The graph shows how the combined level from 250 Hz to 1.6 kHz varies with distance walked.
+Both curves use direct sound at 1 m as the 0 dB reference. Beyond the first doorway, the
+ISM curve has gaps where no direct or reflected path reaches the microphone.
 Diffracted sound reaches the microphone throughout this walk. On other routes,
 the level can jump or drop to silence when the shortest path changes corners.
 
