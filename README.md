@@ -145,6 +145,8 @@ show how the arrival time and amplitude vary by position.
 
 In `room.rir(source, mics)`, each row of `mics` gives the `(x, y, z)` coordinates of one microphone.
 The response for that microphone occupies the same row in the output.
+You can set the [surface impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
+of individual walls, the floor and the ceiling.
 
 - For a **PNG or PGM** wall mask, specify the width in metres or the size of a pixel in metres.
 - For a **Robot Operating System (ROS) map**, `Room.from_ros_map` reads the resolution and origin from the YAML file.

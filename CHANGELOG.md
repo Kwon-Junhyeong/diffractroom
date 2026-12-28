@@ -9,11 +9,18 @@ third digit does not.
 ### Added
 
 - Set `floor_xi` and `ceiling_xi` separately for reflected and diffracted paths and the diffuse tail.
+- Assign wall impedances by segment with `Room.with_wall_impedances`.
+- Interpolate diffuse energy between free cells with `tail_sampling="bilinear"`.
+- Retain diffraction integrals across sweeps with `Room.prepare(reuse=True)`.
 - Compare levels by diffraction order with `diffractroom.plot.OrderMaps`.
 - Load the example floor plan from `examples/plan.png` to reproduce the three microphone responses.
 
 ### Changed
 
+- Share receiver paths across sources in `Room.rirs` and `Room.iter_rirs`.
+- Skip out-of-range samples in third-order CPU integrals with Numba.
+- Reduce temporary GPU storage for double diffraction with Triton.
+- Reject masked and complex coordinates before computing a field map.
 - Batch fractional delays across moving microphones during playback of measured responses.
 - The README illustrates diffraction at doorways, moving sources and CPU and GPU timings.
 

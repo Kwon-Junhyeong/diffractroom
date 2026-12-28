@@ -185,7 +185,9 @@ reflection coefficients raised to their respective counts, also for diffracted p
     R(cos θ) = (ξ cos θ − 1) / (ξ cos θ + 1)
 
 with θ the angle of incidence in 3D (the in-plane cosine of a wall reflection times the horizontal fraction of the
-path). A specular path contributes
+path). For a wall with a specified impedance the solver uses that value
+at every reflection on the segment. Both faces of a diffracting edge share one impedance
+in the wedge coefficients. A specular path contributes
 
     G = w ∏ R_i e^{−jkL} / L.
 
@@ -635,11 +637,17 @@ diffusion equation of room acoustics (Valeau, Picaut and Hodgson 2006)
     ∂w/∂t = D ∇²w − ((h_floor + h_ceiling)/H) w,      D = λc/3,      λ = 4V/S,
 
 with the exchange coefficient of Jing and Xiang (2008), h = cα/(2(2 − α)), as the flux −D ∂w/∂n = h w through
-each wall edge. Compute h separately for each horizontal surface using its own impedance.
+each wall edge. Each wall segment, the floor and the ceiling have their own h.
 A rigid surface has h = 0. Equal impedances recover the sink 2h/H. Here α is the random-incidence
 (Paris) absorption of ξ, α = ∫₀^{π/2} (1 − R(cos θ)²) sin 2θ dθ. The scheme is explicit (time step 0.2 Δx²/D, or shorter
 if in one step the exchange and the losses of some cell would take more than its energy: strong absorption, a low
-ceiling or large cells) with a unit energy pulse in the source cell. The energy density of the impulse response is
+ceiling or large cells) with a unit energy pulse in the source cell.
+
+With `tail_sampling="bilinear"`, the pulse is shared between up to four neighbouring
+cell centres. The weights sum to one over the free cells of the source region.
+A diagonal cell contributes only when at least one of the two shared neighbours
+is open. Sampling uses the same weights at each receiver. The energy density of
+the impulse response is
 |h|² = 4πc w, scaled by −2.3 dB with the time axis stretched by 1.1, two constants fitted to FDTD (see
 validation.md).
 

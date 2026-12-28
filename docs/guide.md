@@ -186,6 +186,14 @@ To run a sweep in a new session, recreate the room, source and array from the
 quick start. Call `paths = room.prepare(source, array, lmax=6)` to find the paths
 without computing an impulse response.
 
+For repeated sweeps, use `paths = room.prepare(source, array, lmax=6, reuse=True)`.
+Changing the source directivity reuses the same diffraction integrals. Different
+frequency bands can share them if the integration grid stays the same.
+`paths.transfer` retains up to 32 MiB of responses, surface factors and keys
+across all channels by default. Set `cache_bytes` on each call to change this
+limit. Changing it clears the cache. Use `paths.clear_cache()` to free the
+entries and keep the paths. Saving the paths omits the cache.
+
 [PathView](../examples/path_view.py) saves geometry for plotting. Its NPZ file
 can reproduce a plan or cutaway but cannot be used for a frequency sweep.
 For memory limits and timing, see [frequency sweeps](../examples/README.md#timing).
@@ -482,10 +490,28 @@ Each finite value is a positive specific acoustic impedance divided by the chara
 impedance of air. A single value applies at all frequencies. Use `xi_from_absorption` to
 convert a random-incidence absorption coefficient.
 
+To change a wall, inspect `list(enumerate(room.walls))`. Each pair of endpoints
+gives one segment in world coordinates, in metres. In a rectangular room,
+`treated = room.with_wall_impedances({0: 6})` changes the first wall and keeps the
+original room intact. Check `treated.wall_impedances` in the same order and
+prepare paths on `treated`. Use `np.inf` for a rigid wall and `None` to restore
+the default. Check indices again after changing the plan.
+
+Wall overrides require plane reflection. Both faces of a diffracting edge must
+have the same impedance. If they meet another edge, include all adjoining faces
+in the same call. An edge that was rigid must stay rigid and a finite impedance
+must stay finite. Separate edges can use different finite impedances.
+
 The command line accepts `--floor-xi` and `--ceiling-xi` with either `--xi` or `--absorption`.
 Use `inf` for a rigid plane. The [diffuse tail](method.md#diffuse-tail) needs at least one
 absorbing surface. Its energy loss includes the floor and ceiling even if you omit their
 early reflections.
+
+By default the diffuse tail uses the cell containing each position. At a cell
+boundary, a small movement can change the sampled energy abruptly. Set
+`tail_sampling="bilinear"` on `Room` to distribute the source energy and sample
+the envelope at neighbouring free cells. This adds work at each diffusion
+step. It affects only the diffuse tail.
 
 ## Model and limits
 
@@ -576,15 +602,18 @@ impulse response without storing the full three-dimensional grid of amplitudes.
 
 Use `room` and `source` from the [quick start](../README.md#quick-start) to compare levels
 on both sides of the doorway. One call to `transfer_grid` supplies every panel.
+The first plot samples 40 positions at 0.6 m intervals. For the finer map, call
+`doorway_maps(room, source, step=0.2)`. Changing the spacing of the microphones
+leaves the walls and the diffraction grid unchanged.
 
 ```python
-def doorway_maps(room, source):
+def doorway_maps(room, source, step=0.6):
     import matplotlib.pyplot as plt
     import numpy as np
     from diffractroom.plot import OrderMaps
 
-    x = np.arange(2.9, 7.2, 0.2)
-    y = np.arange(5.5, 8.0, 0.2)
+    x = np.arange(2.9, 7.2, step)
+    y = np.arange(5.5, 8.0, step)
     freqs = np.arange(250, 1601, 25)
     parts = room.transfer_grid(source, x, y, 0.2, freqs, lmax=6, components=True)
     maps = OrderMaps(x, y, parts)
