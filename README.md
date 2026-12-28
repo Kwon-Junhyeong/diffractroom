@@ -161,6 +161,11 @@ space or on a rigid floor, use
 [`screen_transfer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.8.0/docs/guide.md#freestanding-screens)
 separately. It excludes reflections from room walls and the ceiling.
 
+On a detailed map, set
+[`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.8.0/docs/guide.md#shortest-paths)
+to simulate one route per microphone. Check `room.first_arrivals(source, array)`
+for missing paths. Use the default search to study interference between routes.
+
 ### Porto laboratory
 
 When slicing a building model, choose a height that cuts through the doorways. The
