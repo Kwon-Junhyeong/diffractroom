@@ -48,7 +48,9 @@ def test_silence_and_walls():
             maps.change(order)
 
 
-@pytest.mark.parametrize("axis", [[], [1., np.inf], [[1., 2.]], [1., 1.], [1., 4., 2.]])
+@pytest.mark.parametrize("axis", [
+    [], [1., np.inf], [[1., 2.]], [1., 1.], [1., 4., 2.], [True, False], [True, 2.], ["1", "2"],
+])
 def test_invalid_coordinates(axis):
     with pytest.raises(ValueError, match="x must"):
         OrderMaps(axis, [1.], {"spec": np.zeros((1, 2, 1))})

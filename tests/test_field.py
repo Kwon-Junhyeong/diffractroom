@@ -692,13 +692,26 @@ def test_transfer_grid_matches_individual_microphones():
 
 
 @pytest.mark.parametrize("axis", ["x", "y"])
-@pytest.mark.parametrize("values", [np.ma.array([3., 3.5], mask=[False, True]), [3., 3.5j]])
+@pytest.mark.parametrize("values", [
+    np.ma.array([3., 3.5], mask=[False, True]), [3., 3.5j], [True, False], [True, 3.5],
+    np.array([3., np.bool_(False)], object), ["3", "3.5"],
+])
 def test_invalid_grid_axis(axis, values):
     room = Room(door_grid(), device="cpu", backend="numpy", double_diffraction="utd")
     coords = dict(x=[3., 3.5], y=[7., 7.5])
     coords[axis] = values
     with pytest.raises(ValueError, match=axis):
         room.transfer_grid((4.5, 4.5, 1.4), **coords, z=.2, freqs=[250.])
+
+
+def test_repeated_grid_coordinates():
+    room = Room(door_grid(), device="cpu", backend="numpy", double_diffraction="utd")
+    source = (4.5, 4.5, 1.4)
+    for z in (True, np.bool_(True), np.array(True), "1.0"):
+        with pytest.raises(ValueError, match="z"):
+            room.transfer_grid(source, [3.], [7.], z, [250.])
+    grid = room.transfer_grid(source, [Decimal("3"), Fraction(7, 2), 3.], [7.], .2, [250.])
+    np.testing.assert_array_equal(grid[:, 0], grid[:, 2])
 
 
 def test_transfer_grid_masks_and_zero():

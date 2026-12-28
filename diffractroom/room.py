@@ -22,7 +22,7 @@ from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
 from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
                    _positions, _rasterize_outlines, _rasterize_segments, _region_changes, _routes, _wall_yaw,
                    coarsen, fit_grid, load_floorplan_image, load_ros_map)
-from .model import Model, _frequencies, _measurement, _plane_impedance, _ReceiverLegs
+from .model import Model, _frequencies, _grid_axis, _measurement, _plane_impedance, _real_numbers, _ReceiverLegs
 from .tail import _band_taper, tail_ir
 
 
@@ -1679,7 +1679,8 @@ class Room:
         source : array_like, shape (3,)
             Source position in world coordinates, m.
         x, y : array_like, shape (W,), (H,)
-            Column and row coordinates in the world frame, m. Both retain their input order.
+            Real column and row coordinates in the world frame, m. Both retain their input order.
+            Use strictly increasing or decreasing coordinates for OrderMaps.
         z : float
             Receiver height above the floor, m.
         freqs : array_like, shape (F,)
@@ -1713,10 +1714,8 @@ class Room:
         f, lm = self._transfer_params(freqs, lmax, dtype)
         channel_batch = _batch_size(channel_batch)
         _check_directivity(source_directivity)
-        x, y = (_measurement(v, name).astype(float, copy=False) for v, name in ((x, "x"), (y, "y")))
-        if any(a.ndim != 1 or not a.size or not np.all(np.isfinite(a)) for a in (x, y)):
-            raise ValueError("x and y must be nonempty 1D arrays of finite coordinates")
-        if np.ndim(z) or _positive("z", z) >= self.height:
+        x, y = _grid_axis(x, "x"), _grid_axis(y, "y")
+        if np.ndim(z) or not _real_numbers(z, np.asarray(z)) or _positive("z", z) >= self.height:
             raise ValueError("z must lie between the floor and the ceiling")
         shape = (len(y), len(x), len(f))
         keys = self.model.components if components else ("total",)

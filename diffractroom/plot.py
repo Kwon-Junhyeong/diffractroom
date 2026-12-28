@@ -7,7 +7,7 @@ from math import remainder
 
 import numpy as np
 
-from .model import _has_mask
+from .model import _grid_axis, _has_mask
 from .room import MicArray
 
 
@@ -136,12 +136,7 @@ def plot_floorplan(room, *, source=None, microphones=None, arrivals=(), focus=No
 
 
 def _map_axis(values, name):
-    if _has_mask(values):
-        raise ValueError(f"{name} contains masked coordinates")
-    axis = np.asarray(values)
-    if axis.ndim != 1 or not axis.size or axis.dtype.kind not in "iuf" or not np.isfinite(axis).all():
-        raise ValueError(f"{name} must be a nonempty 1D array of finite coordinates")
-    axis = axis.astype(float)
+    axis = _grid_axis(values, name)
     step = np.diff(axis)
     if not (np.all(step > 0) or np.all(step < 0)):
         raise ValueError(f"{name} must be strictly increasing or decreasing")

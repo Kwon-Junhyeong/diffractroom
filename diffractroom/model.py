@@ -96,17 +96,39 @@ def _measurement(values, name):
     return raw
 
 
+def _real_numbers(values, raw):
+    # A mixed Python sequence can lose its booleans during array conversion.
+    if isinstance(values, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in values):
+        return False
+    if raw.dtype.kind in "fiu":
+        return True
+    return raw.dtype.kind == "O" and all(isinstance(x, Number) and not isinstance(x, (bool, np.bool_))
+                                         and not np.iscomplexobj(x) for x in raw.flat)
+
+
+def _grid_axis(values, name):
+    if _has_mask(values):
+        raise ValueError(f"{name} contains masked coordinates")
+    raw = np.asarray(values)
+    message = f"{name} must be a nonempty 1D array of finite real coordinates"
+    if raw.ndim != 1 or not raw.size or not _real_numbers(values, raw):
+        raise ValueError(message)
+    try:
+        axis = raw.astype(float)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(axis).all():
+        raise ValueError(message)
+    return axis
+
+
 def _frequencies(freqs):
     """Keep a one-dimensional frequency array in the supplied order."""
     raw = _measurement(freqs, "freqs")
     if raw.ndim > 1:
         raise ValueError("freqs must be a 1D array of real frequencies in Hz")
-    if isinstance(freqs, (list, tuple)) and any(isinstance(x, (bool, np.bool_)) for x in freqs):
+    if not _real_numbers(freqs, raw):
         raise ValueError("freqs must contain real frequencies in Hz")
-    if raw.dtype.kind not in "fiu":
-        if raw.dtype.kind != "O" or any(not isinstance(x, Number) or isinstance(x, bool) or np.iscomplexobj(x)
-                                         for x in raw.flat):
-            raise ValueError("freqs must contain real frequencies in Hz")
     try:
         f = np.atleast_1d(np.asarray(raw, float))
     except (OverflowError, TypeError, ValueError) as exc:
