@@ -1,11 +1,13 @@
-"""Plan and cutaway views of room paths in world coordinates."""
+"""Sound fields and path geometry in world coordinates."""
 
 from bisect import bisect_left, bisect_right, insort
+from collections.abc import Mapping
 from graphlib import TopologicalSorter
 from math import remainder
 
 import numpy as np
 
+from .model import _has_mask
 from .room import MicArray
 
 
@@ -131,6 +133,154 @@ def plot_floorplan(room, *, source=None, microphones=None, arrivals=(), focus=No
         ax.set_xlim(lo[0] - margin, hi[0] + margin)
         ax.set_ylim(lo[1] - margin, hi[1] + margin)
     return ax
+
+
+def _map_axis(values, name):
+    if _has_mask(values):
+        raise ValueError(f"{name} contains masked coordinates")
+    axis = np.asarray(values)
+    if axis.ndim != 1 or not axis.size or axis.dtype.kind not in "iuf" or not np.isfinite(axis).all():
+        raise ValueError(f"{name} must be a nonempty 1D array of finite coordinates")
+    axis = axis.astype(float)
+    step = np.diff(axis)
+    if not (np.all(step > 0) or np.all(step < 0)):
+        raise ValueError(f"{name} must be strictly increasing or decreasing")
+    return axis
+
+
+class OrderMaps:
+    """Cumulative sound levels by diffraction order from one horizontal grid.
+
+    Parameters
+    ----------
+    x, y : array_like, shape (W,), (H,)
+        Column and row centres in world coordinates (m), each in strictly increasing or decreasing order.
+    components : dict
+        Complex pressures from Room.transfer_grid(..., components=True). Each grid has shape (H, W, F).
+        Include "spec" followed by consecutive orders "d1" up to at most "d5". Key order does not matter.
+
+    Attributes
+    ----------
+    levels : ndarray, shape (orders, H, W)
+        Level in dB relative to free field at 1 m. Order 0 is the image source method alone.
+        Order n includes all paths through n diffractions. Invalid positions are NaN and silence is -inf.
+
+    Raises
+    ------
+    ValueError
+        If either axis is invalid or components have missing orders, incompatible shapes or inconsistent masks.
+
+    Notes
+    -----
+    Sum the complex pressures at each frequency before averaging their squared magnitudes.
+    Each supplied frequency has equal weight. Only the levels and coordinates are retained.
+    """
+
+    def __init__(self, x, y, components):
+        self.x, self.y = _map_axis(x, "x"), _map_axis(y, "y")
+        keys = ("spec", "d1", "d2", "d3", "d4", "d5")
+        if not isinstance(components, Mapping) or not components or set(components) != set(keys[:len(components)]):
+            raise ValueError("Expected spec and consecutive orders from transfer_grid(..., components=True)")
+        shape = (len(self.y), len(self.x))
+        self.levels = np.empty((len(components), *shape))
+        for order, key in enumerate(keys[:len(components)]):
+            if _has_mask(components[key]):
+                raise ValueError(f"{key} contains masked pressures. Use NaN at invalid positions.")
+            p = np.asarray(components[key])
+            if p.ndim != 3 or p.shape[:2] != shape or not p.shape[2] or p.dtype.kind not in "iufc":
+                raise ValueError(f"{key} must contain pressures of shape (len(y), len(x), frequencies)")
+            if order == 0:
+                total = np.zeros(p.shape, complex)
+                mask = np.isnan(p[..., :1])
+            if p.shape != total.shape or np.isinf(p).any() or np.any(np.isnan(p) != mask):
+                raise ValueError(f"{key} must match the frequency count and NaN mask of spec and contain no infinities")
+            with np.errstate(over="raise"):
+                total += p
+            # Scale before squaring so small finite pressures stay distinct from silence.
+            peak = np.max(np.maximum(np.abs(total.real), np.abs(total.imag)), axis=-1)
+            scale = np.where(peak > 0, peak, 1.)
+            power = (total.real / scale[..., None]) ** 2 + (total.imag / scale[..., None]) ** 2
+            with np.errstate(divide="ignore"):
+                self.levels[order] = 20 * np.log10(scale) + 10 * np.log10(np.mean(power, axis=-1))
+
+    def _check_order(self, order, minimum):
+        if (isinstance(order, bool) or not isinstance(order, (int, np.integer))
+                or not minimum <= order < len(self.levels)):
+            raise ValueError(f"Expected an available integer order of at least {minimum}")
+
+    def change(self, order):
+        """Subtract the preceding cumulative level from the selected level.
+
+        Parameters
+        ----------
+        order : int
+            Diffraction order to add, starting at 1.
+
+        Returns
+        -------
+        ndarray, shape (H, W)
+            Signed change in dB. Leaving silence gives +inf, entering silence gives -inf and
+            remaining silent gives zero. Invalid positions stay NaN.
+
+        Raises
+        ------
+        ValueError
+            If the selected order or the preceding one is unavailable.
+        """
+        self._check_order(order, 1)
+        after, before = self.levels[order], self.levels[int(order) - 1]
+        return np.subtract(after, before, out=np.zeros_like(after), where=after != before)
+
+    def plot(self, order, *, change=False, ax=None):
+        """Draw a level or its change from the preceding order on a fixed colour scale.
+
+        Parameters
+        ----------
+        order : int
+            Cumulative diffraction order, starting at 0 for image sources alone.
+        change : bool, optional
+            Show the signed change (±4 dB) instead of the cumulative level (−60 to 0 dB).
+        ax : matplotlib.axes.Axes, optional
+            Destination axes. Omit to create a figure.
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+            Map in metres with a colour bar in dB.
+
+        Raises
+        ------
+        ValueError
+            If the order is unavailable, change is requested for order 0 or either axis has fewer than two points.
+        """
+        from matplotlib.colors import LinearSegmentedColormap
+
+        if min(len(self.x), len(self.y)) < 2:
+            raise ValueError("Plotting requires at least two coordinates on each axis")
+        if change:
+            values = self.change(order)
+            limits = (-4, 4)
+            colours = ["#153f8b", "#78a9df", "white", "#ffac64", "#bd3909"]
+            title, label = f"Adding order {order}", "Change (dB)"
+        else:
+            self._check_order(order, 0)
+            values = self.levels[order]
+            limits = (-60, 0)
+            colours = ["white", "#ffceb4", "#f45616", "#b93403"]
+            title = f"Through order {order}" if order else "ISM"
+            label = "Level relative to free field at 1 m (dB)"
+        if ax is None:
+            import matplotlib.pyplot as plt
+            _, ax = plt.subplots(layout="constrained")
+        cmap = LinearSegmentedColormap.from_list("orders", colours, N=257).with_extremes(bad="#465461")
+        # Matplotlib masks infinities by default. Keep silent samples distinct from walls.
+        mesh = ax.pcolormesh(self.x, self.y, np.clip(values, *limits), shading="nearest", cmap=cmap,
+                             vmin=limits[0], vmax=limits[1], rasterized=True)
+        ax.set(aspect="equal", xlabel="x (m)", ylabel="y (m)")
+        ax.set_title(title, loc="left")
+        ax.spines[:].set_visible(False)
+        ax.figure.colorbar(mesh, ax=ax, location="bottom", label=label)
+        return ax
 
 
 def _roundoff(walls):
