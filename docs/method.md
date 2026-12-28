@@ -139,13 +139,39 @@ between them. Moving the receiver can bring new corners within the limit.
 | specular | S → walls* → R | `max_reflections` |
 | single diffraction | S → walls* → C → walls* → R | `diffraction_reflections` per leg |
 | double diffraction | S → walls* → Ca → walls* → Cb → walls* → R | as above; Ca = Cb needs a wall in between |
-| third order | S → C0 → Ca → Cb → R or S → Ca → Cb → C2 → R | (Ca, Cb) share a face (with `third_order_pairs="close"` also: closer than `third_order_far`, free leg); leg to the far corner ≥ `third_order_far`; `third_order_reflections` per leg |
-| fourth order (`fourth_order`) | pairs P and far corners C in the orders P P, P C C, C P C, C C P | as third order; every leg between two units ≥ `third_order_far` |
+| third order | S → C0 → Ca → Cb → R or S → Ca → Cb → C2 → R | Ca and Cb share a face. The close and relative settings also admit direct links shorter than `third_order_far`. See [spacing](#relative-spacing). |
+| fourth order (`fourth_order`) | pairs P and far corners C in the orders P P, P C C, C P C, C C P | Same pair rule as third order. Both orders limit wall reflections per leg to `third_order_reflections`. |
 | shortest path with five bends (`shortest_fifth`) | two pairs and one single corner | one shortest path per receiver, without wall reflections in the plan |
 | three close corners (`close_triples`) | S → Ca → Cb → Cc → R; with `fourth_order` also a far corner before or after (C T, T C) | both links free and shorter than `third_order_far` |
 
 A wedge coefficient already includes reflections at its two faces. The path search
 excludes those reflections immediately before and after the edge.
+
+With `shortest_only=True`, the model tests the ordered corners of one shortest
+route against the same diffraction rules. Each leg in the plan is straight.
+The model applies the same height images and diffraction formulas as in
+the full search. The integration grid can differ because the narrowest
+peak among the paths at a microphone sets the refinement depth.
+
+### Relative spacing
+
+By default the gap between a pair and an adjacent corner, between two pairs,
+or between two isolated corners must be at least `third_order_far`. Lengths
+are measured in the floor plan. Set `third_order_pairs="relative"` to allow
+two exceptions for a gap without wall reflections.
+
+- For a pair and a single corner, the gap can be shorter than the threshold
+  if it exceeds the distance between the paired edges. At fourth order this
+  applies to a pair at either end of the path. The link between the two
+  remaining corners must still meet the threshold. With `third_order=True`
+  and `close_triples=True`, the three-edge integral takes precedence.
+- For two pairs at fourth order, the gap must exceed both within-pair distances
+  if it falls below the threshold.
+
+Wall reflections on other legs still follow the usual limits. The rule changes
+which paths enter the sum. It does not change the diffraction coefficients.
+
+### Reflections at a wedge
 
 With `match_reflection_order=True`, `max_reflections` limits the total number of wall
 reflections on a path with one or two edges. Each reflected term in a wedge coefficient
@@ -427,29 +453,31 @@ magnitude of the whole transfer function with the default `btm_ppw` = 8.5 is wit
 
 ## Third-order diffraction
 
-A far corner C followed (or preceded) by a close pair (Ca, Cb) along their shared face: UTD at C times the
-second-order BTM of the pair, in which the wave diffracted at C is replaced by a point source on the unfolded path.
+For a corner C before or after a pair (Ca, Cb), the model multiplies the UTD coefficient at C
+by the second-order BTM response of the pair. The wave diffracted at C becomes a point source on the unfolded path.
 The spreading is corrected by √((s_in + s_out)/(s_in s_out)) (s_in, s_out: the 3D legs at C), and the path has
 weight 1/2 when the pair's leg runs along the face both corners share, and another 1/2 when the leg to C also runs
-along a shared face. The close pair is a wall end or one jamb of a door (two corners sharing a face); with
-`third_order_pairs="close"` it may also be two corners without a shared face joined by a free leg shorter than
-`third_order_far`, such as the two jambs of one door. A reflection close to the end of a wall is completed by the
-diffraction at that end; when the path then bends at two more corners, that completion is such a pair followed by
-a far corner (or the reverse).
+along a shared face. The [pairing rule](#relative-spacing) determines which paths qualify.
 
 ## Fourth-order diffraction
 
-Chains of four corners made of close pairs P (as in third order) and far corners C: P P (two doors), P C C, C P C and
-C C P, every leg between two units at least `third_order_far` long. The first pair of the chain is integrated by
-second-order BTM on the unfolded legs; each far corner enters by its UTD coefficient with the spreading correction of
-third order, its legs being the unfolded path to the end of the chain on one side and the leg to the next unit on the
-other; a second pair enters by its own second-order BTM transfer function from the first pair's far corner to the
-receiver, divided by the free field over the same legs. In the ray limit this is the exact cascade. A chain that
-more than one pattern describes is kept once, in the reading whose pair legs are shortest. The search is bounded by
-the shortest free paths from the source and to the receiver to every corner (`Geometry.corner_distances`).
+Four corners can form two pairs (P P) or a pair and two isolated corners (P C C, C P C or C C P).
+The [relative spacing rule](#relative-spacing) admits shorter middle gaps in
+P P, P C C and C C P. When several patterns describe the same path, the model
+keeps the one with the shortest total length inside pairs. The search uses
+distances from the source and receiver to each corner as lower bounds
+(`Geometry.corner_distances`).
+
+The model integrates the first pair by second-order BTM on the unfolded legs.
+For each isolated corner it uses the UTD coefficient with the spreading
+correction of third order. One leg runs to the next group of edges and the
+other extends to the end of the chain. For a second pair the model multiplies
+by its second-order BTM response from the last corner of the first pair to the
+receiver, divided by the free-field response along those legs. Reversing the
+path can change the result of this approximation.
 
 The shortest geometric path can fall outside these patterns. Check `Room.first_arrival` for
-`modelled=False`. With `close_triples=True`, a fourth-order path can also combine three close
+`modelled=False`. With `third_order=True` and `close_triples=True`, a fourth-order path can also combine three close
 corners with a distant corner. Floor and ceiling images of that path can reinforce or cancel its
 first arrival, so recovering the arrival time alone does not guarantee an accurate early level.
 

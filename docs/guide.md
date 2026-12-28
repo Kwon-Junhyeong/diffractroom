@@ -9,6 +9,7 @@ room, see [floor plans](floor-plans.md).
 | Set different materials | [Surface impedances](#surface-impedances) |
 | Plot a sound field | [Maps by diffraction order](#maps-by-diffraction-order) |
 | Check when sound first reaches a microphone | [The doorway example](#the-doorway-example) |
+| Select receiver positions and simulate a single route | [Shortest paths](#shortest-paths) |
 | Inspect paths and pressure | [Analyse the response](#analyse-the-response) |
 | Set microphone and source patterns | [Directivity](#directivity) |
 | Calculate diffraction around a thin plate | [Freestanding screens](#freestanding-screens) |
@@ -336,7 +337,7 @@ The second command renders the recording at the centre of the array in the Pytho
 | A position lies in a wall | Run with `--preview` and the positions alone. Check the scale, origin and wall colour. |
 | No path connects the positions | Check that the doorway is open in the preview, especially after resizing a map. |
 | The path exceeds a limit | The display rounds lengths and delays. Set `--lmax` in metres and `--duration` in seconds slightly above the printed values. |
-| The shortest path is missing from the model | For five bends (`d5`), try `--shortest-fifth`. See [Model and limits](#model-and-limits) for the paths each preset includes. |
+| The shortest path is missing from the model | For three or four bends at nearby openings, try `--third-order-pairs relative` with the fast preset. For five bends, try `--shortest-fifth`. The model omits paths with six or more bends. |
 
 Repeat `--mic X Y Z` in channel order. The output is a 32-bit float WAV without peak normalization.
 Create the output directory first and choose unused filenames. The command refuses to overwrite files.
@@ -607,6 +608,43 @@ boundary, a small movement can change the sampled energy abruptly. Set
 the envelope at neighbouring free cells. This adds work at each diffusion
 step. It affects only the diffuse tail.
 
+## Shortest paths
+
+To find when sound reaches a robot at a given position, call
+`room.first_arrival(source, point, check_model=False)`. It gives the geometric
+delay and azimuth without searching for reflections. The azimuth
+points from the receiver towards the last corner, or towards the source in line of
+sight. Angles run counterclockwise from the world x axis. Subtract the robot's heading
+in degrees to express the direction in its own frame.
+
+Set `shortest_only=True` when creating a room, or pass `--shortest-only` on the
+command line, to calculate one shortest route per microphone. If two routes have
+the same length, the search picks one. Floor and ceiling reflections still contribute unless you set
+`floor_ceiling_order=None`. The search skips wall reflections and other routes around
+obstacles. It can miss the dominant arrival when sound reaches the array from both
+sides of a partition.
+
+Call `room.first_arrivals(source, array)` with the same duration and length
+limit as `room.rir`. A `None` entry means no route connects the source to
+that microphone. If the status is `no_model_path`, a route exists but
+the model has no path within the length limit. With the full search, a
+longer route may still contribute when the shortest one is missing.
+
+For a moving array, check each microphone on both sides of a doorway.
+The signal can change abruptly when the shortest route switches corners.
+The model can report six or more bends in the geometry but cannot
+synthesise those paths.
+Even if every microphone reports `included`, interference with other
+arrivals can change the direction estimated from the channel phases.
+Use the full search to assess that effect.
+
+To sample array centres by geometry, pass `min_corners`, `max_corners` or
+`max_path_length` to `room.random_points`. For example, `min_corners=3` with
+`max_path_length=14` selects positions whose shortest route in the floor plan
+turns at least three times and measures at most 14 m. The filters exclude
+disconnected regions. They do not depend on the room's diffraction model.
+Check the number of positions returned and the coverage at the actual microphones.
+
 ## Model and limits
 
 | Preset | Path search and integration |
@@ -643,6 +681,15 @@ The search covers selected chains of three or four corners. If `first_arrival` r
 the first model path arrives. Both delays are in seconds. A `model_delay` of `None` means
 no model path fits within the length limit. For three nearby corners, `close_triples=True`
 adds a third-order edge integral.
+
+At two closely spaced openings, the gap between the jambs can fall below
+`third_order_far` even when it is several times the wall thickness.
+Set [`third_order_pairs="relative"`](method.md#relative-spacing) to include
+additional three- and four-edge paths in this case. The command-line option
+is `--third-order-pairs relative`. This can recover a missing arrival at the
+cost of extra path searches and integrals. Compare the level and phase at
+neighbouring microphones. The extra paths also contribute where the
+shortest path was already present.
 
 At a step in a wall, `reflected_triples=True` includes a reflection back to the
 same edge before or after diffraction at the opposite end of the face. Both
