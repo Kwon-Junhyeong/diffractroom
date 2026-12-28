@@ -723,6 +723,22 @@ def five_bends():
     return occ, (.9, 1.3, 1.5), (6.5, 3.7, .3)
 
 
+def test_directional_fifth_order_batch():
+    pytest.importorskip("torch")
+    occ, s, m = five_bends()
+    room = Room(occ, device="cpu", max_reflections=0, diffraction_reflections=0, floor_ceiling_order=1,
+                btm_span=.5, btm_ppw=4., use_numba=False, shortest_fifth=True)
+    mics = [m, (.5, .5, .3), (6.6, 3.8, .3)]
+    pattern = diffractroom.cardioid([1., 1., .3])
+    f = [0., 200., 550., 1000.]
+    kw = dict(components=True, receiver_directivity=pattern)
+    ref = room.transfer(s, mics, f, lmax=10., **kw)["d5"]
+    assert ref[0].any() and not ref[1].any() and ref[2].any()
+    paths = room.prepare(s, mics, lmax=10.)
+    result = paths.transfer(f, channel_batch=3, block_size=2, **kw)
+    np.testing.assert_allclose(result["d5"], ref, rtol=1e-10, atol=1e-13)
+
+
 def test_repeated_fifth_order_channel_uses_the_same_bins():
     pytest.importorskip("torch")
     occ, s, m = five_bends()
