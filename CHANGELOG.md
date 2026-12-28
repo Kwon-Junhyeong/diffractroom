@@ -4,6 +4,12 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
+## 0.7.0 - unreleased
+
+### Changed
+
+- The README illustrates diffraction at doorways, moving sources and CPU and GPU timings.
+
 ## 0.6.0 - 2026-12-28
 
 ### Added
