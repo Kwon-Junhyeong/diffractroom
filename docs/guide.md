@@ -540,6 +540,13 @@ keeps the outgoing pose and path information for `response(name, previous=True)`
 The outgoing samples can be reused if they are still in the cache. Temporary buffers,
 input history and grids use additional memory.
 
+Before preloading a route, check [first arrivals](#the-doorway-example)
+at each pose with the same `duration` and `lmax` as the renderer. Preloading
+can succeed even when a microphone receives silence. If a path through two
+nearby doorways gives `later` or `no_model_path`, try
+[`third_order_pairs="relative"`](#model-and-limits) with the `fast` or
+`accurate` preset and check again. The `quick` preset omits fourth-order paths.
+
 | Motion | Prepare before playback with `interpolate=True` |
 | --- | --- |
 | Known array trajectory | `preload_route(positions)` |

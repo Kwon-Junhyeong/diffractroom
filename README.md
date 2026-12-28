@@ -247,7 +247,8 @@ The person walks through the rooms from the opening scene while the microphone s
 first room. Blue lines show ISM paths. The orange line marks the earliest path in diffractroom.
 The graph shows the combined level of all modelled paths against distance walked. Beyond the
 first doorway, the ISM curve has gaps where no direct or reflected path reaches the microphone.
-Diffracted sound reaches the microphone throughout the walk.
+Diffracted sound reaches the microphone throughout this walk. On other routes,
+the level can jump or drop to silence when the shortest path changes corners.
 
 Use `room.render(source, array, signal, fs)` to simulate how each microphone records
 a mono signal. The output includes the full response to the last sample.
@@ -257,8 +258,8 @@ can write the result directly to a multichannel WAV file.
 
 For moving sources or microphones,
 [`Auralizer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#moving-sources-and-microphones)
-renders one block at a time. Preload a known route or interpolate between
-responses on a grid.
+renders one block at a time. Computing a new response can take longer than
+playing a block. Preload a known route or interpolate between responses on a grid.
 
 If you have measured impulse responses for a fixed source,
 [`ResponseGrid`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#measured-impulse-responses)
