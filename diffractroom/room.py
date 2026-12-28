@@ -1643,7 +1643,12 @@ class Room:
         if check_model:
             out.update(modelled=False, model_length=None, model_delay=None)
             if L3 <= lm + self._coord_tol:
-                length = self.model.first_length(s, p, self._search(s, p, lm))
+                with self._lock:
+                    limit = lm if math.isfinite(lm) else self.model.pf.max_len
+                    direct = self.model.shortest_paths(s[:2], p[:2], limit, (L, chain))
+                    length = self.model.first_length(s, p, direct)
+                    if not self.model.shortest_only and not math.isfinite(length):
+                        length = self.model.first_length(s, p, self._search(s, p, lm))
                 if math.isfinite(length) and length <= lm:
                     out.update(modelled=bool(length <= L3 + 1e-6), model_length=float(length),
                                model_delay=float(length / self.sound_speed))
