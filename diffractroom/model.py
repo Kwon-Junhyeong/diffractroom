@@ -727,12 +727,20 @@ class Model:
             lengths += [sum(lg.length for lg in legs) for _, _, legs in paths.get(kind, [])]
         return float(np.hypot(min(lengths), rec[2] - src[2])) if lengths else math.inf
 
-    def _refl_np(self, c):
+    _wall_xi = None
+    _corner_xi = None
+
+    def _edge_impedance(self, ci):
+        return self.xi if self._corner_xi is None else self._corner_xi[np.asarray(ci, int)]
+
+    def _refl_np(self, c, xi=None):
         """Plane-wave reflection coefficient (xi c - 1) / (xi c + 1) at incidence cosines c."""
         c = np.asarray(c, float)
-        if self.xi is None:
+        if xi is None:
+            xi = self.xi
+        if xi is None:
             return np.ones_like(c)
-        return (self.xi * c - 1.0) / (self.xi * c + 1.0)
+        return (xi * c - 1.0) / (xi * c + 1.0)
 
     def _vertical_gain(self, cosine, images, count):
         if self.floor_xi == self.ceiling_xi == self.xi:
@@ -751,20 +759,23 @@ class Model:
     def _refl_prod(self, C, frac):
         """Product of the wall reflection coefficients: C [P, M] in-plane incidence cosines (nan = none), frac [P, Z]
         horizontal fraction of the 3D direction -> [P, Z]."""
-        if self.xi is None or C.shape[1] == 0:
+        if (self.xi is None and self._wall_xi is None) or C.shape[1] == 0:
             return np.ones(frac.shape)
         Cx = C[:, None, :] * frac[:, :, None]
-        return np.prod(np.where(np.isnan(Cx), 1.0, self._refl_np(np.nan_to_num(Cx))), axis=2)
+        xi = None if self._wall_xi is None else 1.
+        return np.prod(np.where(np.isnan(Cx), 1.0, self._refl_np(np.nan_to_num(Cx), xi)), axis=2)
 
-    @staticmethod
-    def _legs_arrays(groups):
-        """groups: list over paths of tuples of legs -> (C [P, M] cosines nan-padded, product of the leg weights [P],
-        no-reflection flags [P])."""
+    def _legs_arrays(self, groups):
+        """Pack incidence cosines, path weights and flags for unreflected paths."""
         cos = [sum((lg.cos_in for lg in legs), ()) for legs in groups]
         M = max((len(c) for c in cos), default=0)
         C = np.full((len(groups), M), np.nan)
         for i, c in enumerate(cos):
             C[i, :len(c)] = c
+            if self._wall_xi is not None and c:
+                walls = [k for leg in groups[i] for k in leg.walls]
+                # Fold impedance into each cosine. Rigid reflections contribute unity.
+                C[i, :len(c)] *= self._wall_xi[walls]
         w = np.array([math.prod(lg.weight for lg in legs) for legs in groups], float)
         noref = np.array([not any(lg.walls for lg in legs) for legs in groups], bool)
         return C, w, noref
@@ -775,10 +786,12 @@ class Model:
         gn = (np.abs(np.sin(1.5 * np.pi - ph)) * sb < 1e-6) | (np.abs(php - 1.5 * np.pi) < 1e-6)
         return g0, gn
 
-    def face_W(self, c, d):
+    def face_W(self, c, d, xi=None):
         """Return the face weight in [0, 1] at FC_WEIGHT for incidence cosine c and distance d (m)."""
         k = 2 * np.pi * FC_WEIGHT / self.sound_speed
-        w = np.sqrt(1j * k * np.asarray(d, float) / 2) * (np.asarray(c, float) + 1.0 / self.xi)
+        if xi is None:
+            xi = self.xi
+        w = np.sqrt(1j * k * np.asarray(d, float) / 2) * (np.asarray(c, float) + 1.0 / xi)
         F = 1 + 1j * np.sqrt(np.pi) * w * wofz(w)
         return np.clip(np.abs(1 - F), 0.0, 1.0)
 
@@ -788,17 +801,18 @@ class Model:
         Each face takes the smaller weight of its visible sides. The face length caps the distance.
         """
         ph, php, sb = (np.asarray(v, float) for v in (ph, php, sb))
+        xi = self._edge_impedance(ci)
         fl = self.g.face_len[np.asarray(ci, int)]
         s_in, s_out = np.asarray(s_in, float), np.asarray(s_out, float)
         g0, gn = self._graze(ph, php, sb)
         big = np.ones_like(ph)
         # Face 0 is visible below pi and face n above pi/2.
-        w0s = np.where(php < np.pi, self.face_W(np.abs(np.sin(php)) * sb, np.minimum(fl[:, 0], s_in)), big)
-        w0r = np.where(ph < np.pi, self.face_W(np.abs(np.sin(ph)) * sb, np.minimum(fl[:, 0], s_out)), big)
+        w0s = np.where(php < np.pi, self.face_W(np.abs(np.sin(php)) * sb, np.minimum(fl[:, 0], s_in), xi), big)
+        w0r = np.where(ph < np.pi, self.face_W(np.abs(np.sin(ph)) * sb, np.minimum(fl[:, 0], s_out), xi), big)
         wns = np.where(php > 0.5 * np.pi, self.face_W(np.abs(np.sin(1.5 * np.pi - php)) * sb,
-                                                      np.minimum(fl[:, 1], s_in)), big)
+                                                      np.minimum(fl[:, 1], s_in), xi), big)
         wnr = np.where(ph > 0.5 * np.pi, self.face_W(np.abs(np.sin(1.5 * np.pi - ph)) * sb,
-                                                     np.minimum(fl[:, 1], s_out)), big)
+                                                     np.minimum(fl[:, 1], s_out), xi), big)
         W0 = np.where(g0, 0.0, np.minimum(w0s, w0r))
         Wn = np.where(gn, 0.0, np.minimum(wns, wnr))
         return W0, Wn
@@ -810,10 +824,11 @@ class Model:
         if self.xi is None or _estimating():
             one = np.ones_like(ph)
             return one, one, np.zeros_like(ph)
+        xi = self._edge_impedance(ci)
         W0, Wn = self.edge_weights(ph, php, sb, ci, s_in, s_out)
-        eta = 1.0 / (self.xi * np.maximum(sb, 1e-3))
-        R0 = 1 + W0 * (self._refl_np(np.abs(np.sin(php)) * sb) - 1)
-        Rn = 1 + Wn * (self._refl_np(np.abs(np.sin(1.5 * np.pi - ph)) * sb) - 1)
+        eta = 1.0 / (xi * np.maximum(sb, 1e-3))
+        R0 = 1 + W0 * (self._refl_np(np.abs(np.sin(php)) * sb, xi) - 1)
+        Rn = 1 + Wn * (self._refl_np(np.abs(np.sin(1.5 * np.pi - ph)) * sb, xi) - 1)
         dl = impedance._mixed_delta(ph, php, eta, W0, Wn)
         return R0, Rn, dl
 
@@ -822,6 +837,7 @@ class Model:
         if self.xi is None or _estimating():
             one = np.ones_like(ph)
             return one, one, np.zeros_like(ph)
+        xi = self._edge_impedance(ci)
         faces = self.g.face_len[ci]
         spherical = self.wall_reflection == "spherical"
 
@@ -829,7 +845,8 @@ class Model:
             a = np.abs(np.sin(incident)) * sb
             b = np.abs(np.sin(outgoing)) * sb
             length = faces[:, side]
-            w = np.minimum(self.face_W(a, np.minimum(length, s_in)), self.face_W(b, np.minimum(length, s_out)))
+            w = np.minimum(self.face_W(a, np.minimum(length, s_in), xi),
+                           self.face_W(b, np.minimum(length, s_out), xi))
             cosine = (s_in * a + s_out * b) / (s_in + s_out)
             if spherical:
                 return cosine, w
@@ -855,14 +872,14 @@ class Model:
             # Reserve the tolerance at each end of the projected face.
             t = (gap - margin) / np.maximum(width - 2 * margin, margin)
             # The regular term uses the mean of the two plane-wave reflection factors.
-            specular = self._refl_np(cosine)
-            mean = .5 * (self._refl_np(a) + self._refl_np(b))
+            specular = self._refl_np(cosine, xi)
+            mean = .5 * (self._refl_np(a, xi) + self._refl_np(b, xi))
             far = 1 + w * (mean - 1)
             return specular + _smoothstep(t) * (far - specular), w
 
         r0, w0 = face(php, ph, 0)
         rn, wn = face(1.5 * np.pi - php, 1.5 * np.pi - ph, 1)
-        eta = 1. / (self.xi * np.maximum(sb, 1e-3))
+        eta = 1. / (xi * np.maximum(sb, 1e-3))
         regular = _single_delta(ph, php, eta, w0, wn)
         gap = np.pi - np.abs(ph - php)
         return r0, rn, regular * (1 - np.exp(-(gap / SB_FADE) ** 2))
@@ -887,15 +904,16 @@ class Model:
         if _estimating():
             return (np.ones_like(s),) * 12
         end = 1.5 * np.pi
-        eta = 1. / (self.xi * np.maximum(sb, 1e-3))
 
         def edge(u, v, ci, si, so):
+            xi = self._edge_impedance(ci)
+            eta = 1. / (xi * np.maximum(sb, 1e-3))
             lengths = self.g.face_len[ci]
             fade = 1 - np.exp(-((np.abs(u - v) - np.pi) / SB_FADE) ** 2)
 
             def face(incident, outgoing, side):
                 def weight(angle, cosine, distance):
-                    w = self.face_W(cosine, np.minimum(lengths[:, side], distance))
+                    w = self.face_W(cosine, np.minimum(lengths[:, side], distance), xi)
                     # The weight tends to one beyond the face extension.
                     return w + (1 - w) * _smoothstep((angle - np.pi) / SB_FADE)
 
@@ -904,7 +922,7 @@ class Model:
                 w = np.minimum(weight(incident, p, si), weight(outgoing, q, so))
                 near = sb * np.sin(np.minimum(np.minimum(incident, outgoing), .5 * np.pi))
                 w *= _smoothstep(near / UTD_GRAZING)
-                rr = self._refl_np((si * p + so * q) / (si + so))
+                rr = self._refl_np((si * p + so * q) / (si + so), xi)
                 return w, 1 + fade * w * (rr - 1)
 
             w0, r0 = face(u, v, 0)
@@ -920,10 +938,10 @@ class Model:
         if self.xi is None or _estimating():
             one = np.ones_like(tS)
             return (one,) * 4
-        eta = 1.0 / (self.xi * np.maximum(sinb, 1e-3))
         out = []
         for php, ph, ci, si, so in ((tS, tA, ca, sS, s0), (tB, tR, cb, s0, sR)):
             W0, Wn = self.edge_weights(ph, php, sinb, ci, si, so)
+            eta = 1.0 / (self._edge_impedance(ci) * np.maximum(sinb, 1e-3))
             factors = impedance._tpm(ph, php, eta)
             # The face correction vanishes at the incident shadow boundary, where T1 tends to 1.
             dsb = np.abs(np.abs(ph - php) - np.pi)

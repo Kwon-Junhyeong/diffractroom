@@ -37,7 +37,24 @@ def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end, *, sound_speed=
     return _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, _sound_speed(sound_speed))
 
 
-def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed, planes=None):
+def _cell_weights(xy, cell, free, offset):
+    """Bilinear weights on free neighbours reachable inside a two-by-two block."""
+    row, col = _cell(xy, cell)
+    i, j = (row, col) - offset
+    if not (0 <= i < free.shape[0] and 0 <= j < free.shape[1] and free[i, j]):
+        return np.zeros(4, int), np.zeros(4, int), np.zeros(4)
+    y, x = xy[1] / cell - (row + .5), xy[0] / cell - (col + .5)
+    a, b = i + (1 if y >= 0 else -1), j + (1 if x >= 0 else -1)
+    ii, jj = np.array([i, a, i, a]), np.array([j, j, b, b])
+    y, x = abs(y), abs(x)
+    weights = np.array([(1 - y) * (1 - x), y * (1 - x), (1 - y) * x, y * x]) * free[ii, jj]
+    if not (free[a, j] or free[i, b]):
+        weights[3] = 0.
+    return ii, jj, weights / weights.sum()
+
+
+def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed,
+                      planes=None, walls=None, bilinear=False):
     # Keep a solid rim for the wall flux, including at the edge of the input grid.
     rows, cols = ndimage.find_objects(region, max_label=1)[0]
     free = np.pad(region[rows, cols], 1)
@@ -59,21 +76,47 @@ def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed
         cnt[1:, :] += ey
         cnt[:-1, :] += ey
     nwall *= free
+    loss = h * nwall
+    if walls is not None:
+        segments, values = walls
+        rates = np.zeros(len(values))
+        finite = np.isfinite(values)
+        if finite.any():
+            a = random_incidence_absorption(values[finite])
+            rates[finite] = sound_speed * a / (2 * (2 - a))
+        # Each face removes energy from the free cells on its inward side.
+        boundary = np.zeros(region.shape)
+        for wall, rate in zip(segments, rates, strict=True):
+            start = np.rint(wall.p0 / cell).astype(int)
+            stop = np.rint(wall.p1 / cell).astype(int)
+            start[wall.n < 0] -= 1
+            stop[wall.n > 0] += 1
+            boundary[start[1]:stop[1], start[0]:stop[0]] += rate
+        loss = np.pad(boundary[rows, cols], 1) * free
     sink = 2 * h / H
     if planes is not None:
         sink = sum(sound_speed * a / (2 * (2 - a)) for a in planes) / H
+    if walls is not None and not sink and not loss.any():
+        raise ValueError("the source region needs an absorbing surface for a diffuse tail")
     # The explicit step must satisfy both the diffusion limit and the local energy loss bound.
-    top = float(np.max(D * nopen / cell ** 2 + h * nwall / cell + sink, where=free, initial=0.0))
+    top = float(np.max(D * nopen / cell ** 2 + loss / cell + sink, where=free, initial=0.0))
     dt = 0.2 * cell ** 2 / D if top == 0 else min(0.2 * cell ** 2 / D, 1.0 / top)
     n = int(math.ceil(t_end / dt)) + 1
     w = np.zeros(free.shape)
-    w[tuple(_cell(src_xy, cell) - offset)] = 1.0 / (cell ** 2 * H)
-    receivers = np.array([_cell(p, cell) for p in rec_xy], int).reshape(-1, 2)
-    # Receivers outside the bounding box sample the silent rim.
-    ri, rj = np.clip(receivers - offset, 0, np.array(free.shape) - 1).T
+    if bilinear:
+        si, sj, sw = _cell_weights(src_xy, cell, free, offset)
+        w[si, sj] = sw / (cell ** 2 * H)
+        samples = [_cell_weights(p, cell, free, offset) for p in rec_xy]
+        ri, rj, weights = (np.array([p[j] for p in samples], dtype).reshape(-1, 4)
+                           for j, dtype in enumerate((int, int, float)))
+    else:
+        w[tuple(_cell(src_xy, cell) - offset)] = 1.0 / (cell ** 2 * H)
+        receivers = np.array([_cell(p, cell) for p in rec_xy], int).reshape(-1, 2)
+        # Receivers outside the bounding box sample the silent rim.
+        ri, rj = np.clip(receivers - offset, 0, np.array(free.shape) - 1).T
     out = np.zeros((n, len(ri)))
     for k in range(n):
-        out[k] = w[ri, rj]
+        out[k] = np.sum(w[ri, rj] * weights, axis=1) if bilinear else w[ri, rj]
         flux = np.zeros(free.shape)
         gx = (w[:, 1:] - w[:, :-1]) * fx
         gy = (w[1:, :] - w[:-1, :]) * fy
@@ -81,7 +124,7 @@ def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed
         flux[:, 1:] -= gx
         flux[:-1, :] += gy
         flux[1:, :] -= gy
-        w = w + dt * (D * flux / cell ** 2 - h * nwall * w / cell - sink * w)
+        w = w + dt * (D * flux / cell ** 2 - loss * w / cell - sink * w)
         w *= free
         np.maximum(w, 0.0, out=w)                      # Roundoff at the stability limit
     return out, dt, dict(V=V, S=S, lam=lam, D=D, h=h)
@@ -93,8 +136,9 @@ def envelope(occ, cell, H, src_xy, centres_xy, alpha, t_end, *, sound_speed=C_SO
     return _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, _sound_speed(sound_speed))
 
 
-def _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, sound_speed, planes=None):
-    w, dt, _ = _diffusion_energy(region, cell, H, src_xy, centres_xy, alpha, t_end / STRETCH, sound_speed, planes)
+def _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, sound_speed, planes=None, walls=None, bilinear=False):
+    w, dt, _ = _diffusion_energy(region, cell, H, src_xy, centres_xy, alpha, t_end / STRETCH,
+                                  sound_speed, planes, walls, bilinear)
     return 4 * math.pi * sound_speed * w * 10 ** (LEVEL_DB / 10) / STRETCH, dt * STRETCH
 
 
@@ -120,7 +164,7 @@ def diffuse_noise(mics_xyz, fs, n, rng, K=256, band=None, *, sound_speed=C_SOUND
 
 
 def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed=None, at_mics=False, band=None,
-            *, sound_speed=C_SOUND, arrival_times=None, planes=None):
+            *, sound_speed=C_SOUND, arrival_times=None, planes=None, walls=None, bilinear=False):
     """Return a diffuse tail [M_a, n] for each array of microphone positions [M_a, 3] in grid coordinates.
 
     Arrays share the same noise field. Use the centre envelope only when the centre and all microphones
@@ -128,7 +172,7 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     and starts at t_join or the microphone's arrival time, whichever is later.
     When supplied, arrival_times gives seconds per microphone in each array.
     """
-    if xi is None and (planes is None or all(v is None for v in planes)):
+    if walls is None and xi is None and (planes is None or all(v is None for v in planes)):
         raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
     if not (math.isfinite(t_join) and math.isfinite(fade) and fade >= 0):
         raise ValueError("t_join must be a finite time and fade a finite length of at least 0, s")
@@ -152,7 +196,7 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
                   and region[_cell(c, cell)] and all(region[_cell(p, cell)] for p in xy))
         where.append(c[None, :] if shared else xy)
     e, dt = _envelope(region, cell, H, src_xy, np.concatenate(where), alpha, n / fs,
-                      _sound_speed(sound_speed), planes)
+                      _sound_speed(sound_speed), planes, walls, bilinear)
     t = np.arange(n) / fs
     te = np.arange(e.shape[0]) * dt
 

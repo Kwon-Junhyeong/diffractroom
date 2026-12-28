@@ -3,9 +3,11 @@
 World coordinates are in metres. The grid starts at origin, with z measured upwards from the floor.
 For time dependence exp(j omega t), a direct path of length L gives exp(-j k L) / L relative to the field at 1 m.
 """
+import copy
 import math
 import threading
 import warnings
+from collections.abc import Mapping
 from functools import cached_property
 from time import perf_counter
 from typing import NamedTuple
@@ -20,7 +22,7 @@ from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
 from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
                    _positions, _rasterize_outlines, _rasterize_segments, _region_changes, _routes, _wall_yaw,
                    coarsen, fit_grid, load_floorplan_image, load_ros_map)
-from .model import Model, _frequencies, _measurement, _ReceiverLegs
+from .model import Model, _frequencies, _measurement, _plane_impedance, _ReceiverLegs
 from .tail import _band_taper, tail_ir
 
 
@@ -303,6 +305,9 @@ class Room:
     floor_xi, ceiling_xi : float or None, optional
         Override xi for the floor or ceiling. Use a positive normalized impedance or
         np.inf for a rigid surface. None inherits xi.
+    tail_sampling : {"cell", "bilinear"}, optional
+        Place the diffuse source and sample its energy in the containing cell
+        or interpolate between neighbouring free cell centres. Defaults to "cell".
     wall_reflection : {"plane", "spherical"}, optional
         For vertical walls, use plane or spherical reflection coefficients on specular paths
         and paths with one or two UTD edges. The default is "plane". BTM integrals,
@@ -370,10 +375,16 @@ class Room:
     Room.from_image, Room.from_ros_map, Room.from_segments, Room.from_wall_outlines, Room.random
     """
 
+    tail_sampling = "cell"
+
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
                  backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
                  wall_reflection="plane", match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
-                 blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None, **params):
+                 blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None, tail_sampling="cell",
+                 **params):
+        if not isinstance(tail_sampling, str) or tail_sampling not in ("cell", "bilinear"):
+            raise ValueError("tail_sampling must be 'cell' or 'bilinear'")
+        self.tail_sampling = tail_sampling
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -813,6 +824,63 @@ class Room:
     def walls(self):
         """Wall segments, ndarray of shape (W, 2, 2): the two end points (x, y) of each wall, world frame, m."""
         return self.to_world(np.array([[w.p0, w.p1] for w in self.geometry.walls]).reshape(-1, 2, 2))
+
+    @property
+    def wall_impedances(self):
+        """Normalized impedance in Room.walls order. Infinity denotes a rigid wall."""
+        values = self.model._wall_xi
+        if values is None:
+            return np.full(len(self.geometry.walls), np.inf if self.xi is None else self.xi)
+        return np.where(np.isnan(values), np.inf, values)
+
+    def with_wall_impedances(self, values):
+        """Return a separate room with new impedances on selected wall segments.
+
+        Parameters
+        ----------
+        values : mapping
+            Map zero-based indices in Room.walls to positive normalized impedances.
+            Infinity makes a wall rigid. None restores the room default.
+
+        Returns
+        -------
+        Room
+            The geometry, floor and ceiling are unchanged. Prepare paths on this
+            room to use the new materials.
+
+        Raises
+        ------
+        ValueError
+            For invalid indices or impedances, spherical reflection with different
+            materials, or different materials on the two faces of a diffracting edge.
+            Diffracting edges must retain the default rigid or finite boundary type.
+        """
+        if not isinstance(values, Mapping):
+            raise ValueError("wall impedances must map wall indices to impedances")
+        walls = self.wall_impedances
+        for i, value in values.items():
+            if (isinstance(i, bool) or not isinstance(i, (int, np.integer))
+                    or not 0 <= i < len(walls)):
+                raise ValueError(f"invalid wall index {i!r}")
+            xi = _plane_impedance(value, self.xi, f"wall {i} impedance")
+            walls[i] = np.inf if xi is None else xi
+        default = np.inf if self.xi is None else self.xi
+        changed = np.any(walls != default)
+        if changed and self.model.wall_reflection != "plane":
+            raise ValueError("wall overrides require plane reflection")
+        corners = []
+        for c in self.geometry.corners:
+            i, j = sorted(c.faces)
+            if walls[i] != walls[j]:
+                raise ValueError(f"walls {i} and {j} meet at a diffracting edge and need the same impedance")
+            if np.isinf(walls[i]) != (self.xi is None):
+                raise ValueError(f"walls {i} and {j} must keep the default boundary type at a diffracting edge")
+            corners.append(walls[i])
+        with self._lock:
+            room = copy.deepcopy(self)
+        room.model._wall_xi = np.where(np.isinf(walls), np.nan, walls) if changed else None
+        room.model._corner_xi = np.asarray(corners) if changed and self.xi is not None else None
+        return room
 
     @property
     def corners(self):
@@ -1797,7 +1865,8 @@ class Room:
         n = int(round(samples))
         if n < 2:
             raise ValueError("duration * fs must be at least 2 samples")
-        if tail and self.xi is None and self.model.floor_xi is None and self.model.ceiling_xi is None:
+        if (tail and self.model.floor_xi is None and self.model.ceiling_xi is None
+                and not np.isfinite(self.wall_impedances).any()):
             raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
         if fmax is None and fs / 2 > 4000.0 and self.model.btm and str(self.model.device).startswith("cpu"):
             advice = "A lower fmax can reduce the cost of BTM integrals on the CPU."
@@ -1866,7 +1935,9 @@ class Room:
         return tail_ir(self.geometry.occ, self.cell, self.height, s[:2], arrays, self.xi, plan.fs, plan.n,
                        t_join=tj, fade=fade, seed=seed, at_mics=at_mics, band=(plan.fmin, plan.fmax),
                        sound_speed=self.sound_speed, arrival_times=times,
-                       planes=(self.model.floor_xi, self.model.ceiling_xi))
+                       planes=(self.model.floor_xi, self.model.ceiling_xi),
+                       bilinear=self.tail_sampling == "bilinear",
+                       walls=None if self.model._wall_xi is None else (self.geometry.walls, self.wall_impedances))
 
     def rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
         """Impulse responses from each of several sources to each of several receivers, in the layout of gpuRIR.

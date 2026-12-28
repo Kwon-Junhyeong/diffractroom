@@ -1685,6 +1685,25 @@ def test_low_frequency_through_slit():
     np.testing.assert_allclose(low["d3"][:, 0], wide["d3"][:, 0], rtol=.005, atol=0.)
 
 
+@pytest.mark.parametrize("scene,s,r,name", [
+    (slit_room, (5., 4.2, 1.4), (8., 1.6, .2), "d3"),
+    (two_doors, (2., 5., 1.4), (8., 1., .2), "d4"),
+])
+def test_wall_impedance_at_close_edges(scene, s, r, name):
+    pytest.importorskip("torch")
+    opts = dict(device="cpu", floor_xi=4., ceiling_xi=9., btm_span=1., btm_ppw=4.,
+                close_triples=True, fourth_order=True, third_order_far=3., third_order_pairs="face")
+    base = Room(scene(), xi=18., **opts)
+    changed = base.with_wall_impedances(dict.fromkeys(range(len(base.walls)), 6.))
+    ref = Room(scene(), xi=6., **opts)
+    limit = ref.first_arrival(s, r)["length"] + 2.
+    f = [300., 510., 700.]
+    expected = ref.transfer(s, [r], f, components=True, lmax=limit)
+    actual = changed.prepare(s, [r], lmax=limit, reuse=True).transfer(f, components=True)
+    assert np.any(expected[name])
+    np.testing.assert_allclose(actual[name], expected[name], atol=1e-13, rtol=1e-10)
+
+
 def test_close_triples_slit():
     pytest.importorskip("torch")
     src, rec = (5.0, 4.2, 1.4), (8.0, 1.6, 0.2)
