@@ -657,6 +657,10 @@ On Intel Macs, use Python 3.10 to 3.12 with NumPy 1 and PyTorch 2.2.
 The second- and third-order edge integrals use PyTorch by default. The optional
 Numba and Triton kernels compile on first use.
 
+For repeated CPU calculations, time a second call after compilation. Check both
+the PyTorch and Numba thread counts. Using more threads can slow down small
+batches, especially on CPUs with different types of cores.
+
 | Device | Setting | Precision |
 | --- | --- | --- |
 | CPU with Numba | `btm_kernel="numba"` | float64 |
