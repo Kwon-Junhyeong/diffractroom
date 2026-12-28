@@ -251,9 +251,11 @@ class Model:
         with order4, with a far corner (`_paths_triples`); needs btm and order3.
     reflected_triples : bool, optional
         Include a single reflection back to one edge before or after diffraction at its neighbour.
-    pairs : {"face", "close"}, optional
-        Close pairs of third and fourth order: two corners sharing a face, or also two corners joined by a free leg
-        shorter than d3_far, e.g. the two jambs of a door (`_pairs`).
+    pairs : {"face", "close", "relative"}, optional
+        Pair corners on a shared face. Both "close" and "relative" also pair edges
+        with a direct link shorter than d3_far. The relative rule can admit a
+        shorter gap to an adjacent corner or pair if the gap is longer than
+        each adjacent pair is wide.
     device : str or torch.device, optional
         Torch device; default cuda when available.
     backend : {"torch", "numpy"}, optional
@@ -320,8 +322,8 @@ class Model:
             raise ValueError("shortest_fifth requires BTM")
         self.shortest_fifth = shortest_fifth
         self.components = _COMPONENTS + ("d5",) if shortest_fifth else _COMPONENTS
-        if pairs not in ("face", "close"):
-            raise ValueError("pairs (third_order_pairs) must be 'face' or 'close'")
+        if pairs not in ("face", "close", "relative"):
+            raise ValueError("third_order_pairs must be 'face', 'close' or 'relative'")
         self.pairs = pairs
         self._to_c, self._mids = {}, {}       # Source and corner leg caches
         if backend is None:
@@ -383,19 +385,28 @@ class Model:
         """Test whether the leg meets the distance threshold for a UTD corner."""
         return lg.length >= self.d3_far - self._length_tol
 
+    def _separates(self, gap, first, second=None):
+        """Allow a shorter direct gap if it exceeds each adjacent pair's width."""
+        if self._far(gap):
+            return True
+        if self.pairs != "relative" or gap.walls or (second is None and self.triples and self.order3):
+            return False
+        width = first.length if second is None else max(first.length, second.length)
+        return gap.length > width + self._length_tol
+
     def _along(self, ca, cb, lg):
         A, B = self.g.corners[ca], self.g.corners[cb]
         return bool(not lg.walls and A.faces & B.faces)
 
     def _pairs(self, Lp, active):
-        """Return (ca, cb, leg) for pairs on a shared face and, in close mode, other direct links below d3_far."""
+        """Collect pairs on a shared face and, when enabled, other direct links below d3_far."""
         faces = {}
         for c in active:
             for face in self.g.corners[c].faces:
                 faces.setdefault(face, []).append(c)
         shared = {(a, b) for ends in faces.values() for a in ends for b in ends if a != b}
         out = [(ca, cb, lm) for ca, cb in sorted(shared) for lm in self._mid_legs(ca, cb, Lp) if not lm.walls]
-        if self.pairs == "close":
+        if self.pairs != "face":
             have = {(ca, cb, id(lm)) for ca, cb, lm in out}
             out += [(ca, cb, lm) for ca, links in enumerate(self._close_links(Lp, active)) for cb, lm in links
                     if (ca, cb, id(lm)) not in have]
@@ -416,7 +427,7 @@ class Model:
                 if c0 in (ca, cb) or not to_c[c0] or not from_c[cb]:
                     continue
                 for l1 in short(self._mid_legs(c0, ca, Lp)):
-                    if not self._far(l1):
+                    if not self._separates(l1, lm):
                         continue
                     for l0 in short(to_c[c0]):
                         h = l0.length + l1.length + lm.length
@@ -428,7 +439,7 @@ class Model:
                 if c2 in (ca, cb) or not from_c[c2] or not to_c[ca]:
                     continue
                 for l2 in short(self._mid_legs(cb, c2, Lp)):
-                    if not self._far(l2):
+                    if not self._separates(l2, lm):
                         continue
                     for l0 in short(to_c[ca]):
                         h = l0.length + lm.length + l2.length
@@ -469,16 +480,17 @@ class Model:
         def tails(c, h):
             return [lg for lg in short(from_c[c]) if h + lg.length <= L4]
 
-        def after(c, h, used, need_from):
-            """Corners c2 that a far leg from corner c can reach within the bound, then the legs."""
+        def after(c, h, used, need_from, pair=None):
+            """Find the next isolated corner within the path length bound."""
             ok = h + dist[c] + DR <= L4
             if need_from:
                 ok &= has_from
             for c2 in np.flatnonzero(ok):
                 if c2 in used:
                     continue
-                for lg in far(mid(c, c2)):
-                    if h + lg.length + DR[c2] <= L4:
+                for lg in short(mid(c, c2)):
+                    separated = self._far(lg) if pair is None else self._separates(lg, pair)
+                    if separated and h + lg.length + DR[c2] <= L4:
                         yield int(c2), lg
 
         for ca, cb, lm in pairs:
@@ -493,11 +505,13 @@ class Model:
                         continue
                     if h1 + dist[cb, cc] + lm2.length + DR[cd] > L4:
                         continue
-                    for lg in far(mid(cb, cc)):
+                    for lg in short(mid(cb, cc)):
+                        if not self._separates(lg, lm, lm2):
+                            continue
                         h2 = h1 + lg.length + lm2.length
                         if h2 + DR[cd] <= L4:
                             out += [("PP", (ca, cb, cc, cd), (l0, lm, lg, lm2, l4)) for l4 in tails(cd, h2)]
-                for c2, l2 in after(cb, h1, (ca, cb), False):
+                for c2, l2 in after(cb, h1, (ca, cb), False, lm):
                     for c3, l3 in after(c2, h1 + l2.length, (ca, cb, c2), True):
                         h3 = h1 + l2.length + l3.length
                         out += [("PCC", (ca, cb, c2, c3), (l0, lm, l2, l3, l4)) for l4 in tails(c3, h3)]
@@ -521,7 +535,9 @@ class Model:
                         if c1 in (c0, ca, cb):
                             continue
                         for l1 in far(mid(c0, c1)):
-                            for l2 in far(mid(c1, ca)):
+                            for l2 in short(mid(c1, ca)):
+                                if not self._separates(l2, lm):
+                                    continue
                                 h = h0 + l1.length + l2.length + lm.length
                                 if h + DR[cb] <= L4:
                                     out += [("CCP", (c0, c1, ca, cb), (l0, l1, l2, lm, l4)) for l4 in tails(cb, h)]

@@ -21,7 +21,8 @@ PARAMETERS = {
     "shortest_fifth": "include the shortest path if it bends at five corners (two BTM pairs and one UTD corner)",
     "third_order_pairs": "close pairs of third and fourth order: 'face' (two corners sharing a face, a wall end or "
                          "door jamb) or 'close' (also two corners closer than third_order_far with a free leg between "
-                         "them, e.g. the two jambs of a door)",
+                         "them), or 'relative' (also accept a shorter gap to the next corner or pair if the gap "
+                         "exceeds each pair's width)",
     "close_triples": "three corners in a row closer than third_order_far (both legs between them free) by "
                      "third-order BTM: alone (third order) and, with fourth_order, after or before a far corner",
     "btm_span": "half length (m) of the BTM edge integration around the stationary points",
@@ -57,8 +58,8 @@ def resolve(preset="fast", **overrides):
     p = dict(PRESETS[preset], **overrides)
     if p["double_diffraction"] not in ("btm", "hybrid", "utd"):
         raise ValueError("double_diffraction must be 'btm', 'hybrid' or 'utd'")
-    if p["third_order_pairs"] not in ("face", "close"):
-        raise ValueError("third_order_pairs must be 'face' or 'close'")
+    if p["third_order_pairs"] not in ("face", "close", "relative"):
+        raise ValueError("third_order_pairs must be 'face', 'close' or 'relative'")
     if not isinstance(p["shortest_fifth"], bool):
         raise ValueError("shortest_fifth must be a boolean")
     if p["shortest_fifth"] and p["double_diffraction"] == "utd":
