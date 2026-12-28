@@ -5,6 +5,9 @@ room, see [floor plans](floor-plans.md).
 
 | Task | Section |
 | --- | --- |
+| Load the example plan | [Floor plan image](#floor-plan-image) |
+| Set different materials | [Surface impedances](#surface-impedances) |
+| Plot a sound field | [Maps by diffraction order](#maps-by-diffraction-order) |
 | Check when sound first reaches a microphone | [The doorway example](#the-doorway-example) |
 | Inspect paths, pressure or source directivity | [Analyse the response](#analyse-the-response) |
 | Calculate diffraction around a thin plate | [Freestanding screens](#freestanding-screens) |
@@ -43,6 +46,28 @@ ax = plot_floorplan(room, source=source, microphones=array, arrivals=[arrival])
 plt.show()
 ```
 
+## Floor plan image
+
+Save [plan.png](../examples/plan.png) in the working directory. The image is 460 pixels wide
+and spans 9.2 m. The lower-left corner is (0, 0), x increases to the right and y increases
+upward. Heights are measured from the floor. Black pixels mark walls.
+
+```python
+def plan_responses(filename):
+    from diffractroom import Room
+
+    room = Room.from_image(filename, width=9.2, xi=18)
+    source = (1.7, 6.6, 1.4)
+    mics = [(6.4, 4.7, 1.2), (3.5, 3.2, 1.2), (6.4, 1.7, 1.2)]
+    return room.rir(source, mics, fs=16000, duration=0.05, fmax=2000, lmax=13.7)
+
+responses = plan_responses("plan.png")
+```
+
+The result has shape `(3, 800)`. Rows follow the microphone numbers in the
+[figure](../README.md#use-your-own-floor-plan). To use another plan, change the physical
+width and all four positions together.
+
 ## Analyse the response
 
 | Method | Result |
@@ -66,7 +91,7 @@ The default speed of sound is 343 m/s. For measurements, pass the speed used for
 as `sound_speed` when creating the room or use `--sound-speed` on the command line. This changes
 arrival times and phase without moving the walls or microphones.
 
-`xi` sets the real specific impedance of all surfaces. The default is rigid. For absorbing surfaces,
+`xi` sets the default normalized impedance for all surfaces. The default is rigid. For absorbing surfaces,
 `xi_from_absorption` converts a random-incidence absorption coefficient and `tail=True` adds a diffuse tail.
 The tail uses the volume and surface area of the space connected to the source. Microphones in
 disconnected rooms remain silent.
@@ -240,9 +265,9 @@ length limit divided by the speed of sound. If the shortest path exceeds
 `lmax`, the early response omits it. Increase `lmax` and `duration` to include
 that arrival.
 
-Keep the original impulse responses if you need the exact samples from 0.5.0.
-Loading a saved room and recalculating its responses in 0.6.0 uses the revised
-reflection and diffraction coefficients, even when the paths are unchanged.
+A saved `Room` or `PreparedPaths` uses the installed version's coefficients when you recalculate
+the response. To reproduce the original samples exactly, keep the impulse responses, microphone
+positions in row order, sampling rate, time origin and software version together.
 
 ## Measured impulse responses
 
@@ -442,6 +467,20 @@ The orange lines show directions estimated from the microphone signals by steere
 with phase transform (SRP-PHAT).
 Dashed lines point to the source. Shading marks positions without a direct path.
 
+## Surface impedances
+
+Set `xi` for the walls. The floor and ceiling inherit it unless you specify `floor_xi` or
+`ceiling_xi`. For example, `Room(grid, xi=18, floor_xi=6, ceiling_xi=np.inf)` uses a less
+reflective floor at normal incidence and a rigid ceiling. An omitted `xi` gives rigid walls.
+Each finite value is a positive specific acoustic impedance divided by the characteristic
+impedance of air. A single value applies at all frequencies. Use `xi_from_absorption` to
+convert a random-incidence absorption coefficient.
+
+The command line accepts `--floor-xi` and `--ceiling-xi` with either `--xi` or `--absorption`.
+Use `inf` for a rigid plane. The [diffuse tail](method.md#diffuse-tail) needs at least one
+absorbing surface. Its energy loss includes the floor and ceiling even if you omit their
+early reflections.
+
 ## Model and limits
 
 | Preset | Path search and integration |
@@ -492,7 +531,7 @@ omits other five-bend paths and wall reflections along the five-bend path. For a
 moving source or microphone, the response can jump when the bend count changes.
 
 The [floor-plan benchmark](../benchmark/README.md) covers 200 to 1500 Hz on axis-aligned grids.
-The model assumes flat floors and ceilings, full-height openings and one frequency-independent impedance.
+The model assumes flat floors and ceilings, full-height openings and frequency-independent surface impedances.
 It omits finite-height furniture and duct resonances in narrow gaps. See [validation](validation.md)
 for comparisons with simulations and measurements.
 
@@ -526,3 +565,40 @@ With `profile=True`, `stats["btm_blocks"]` and `stats["btm3_blocks"]` count the 
 evaluated by each kernel for the second- and third-order integrals, respectively. A third-order
 block covers a slice of the middle edge. The compiled kernels add each contribution to the
 impulse response without storing the full three-dimensional grid of amplitudes.
+
+## Maps by diffraction order
+
+Use `room` and `source` from the [quick start](../README.md#quick-start) to compare levels
+on both sides of the doorway. One call to `transfer_grid` supplies every panel.
+
+```python
+def doorway_maps(room, source):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from diffractroom.plot import OrderMaps
+
+    x = np.arange(2.9, 7.2, 0.2)
+    y = np.arange(5.5, 8.0, 0.2)
+    freqs = np.arange(250, 1601, 25)
+    parts = room.transfer_grid(source, x, y, 0.2, freqs, lmax=6, components=True)
+    maps = OrderMaps(x, y, parts)
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4), layout="constrained")
+    maps.plot(0, ax=axes[0])
+    maps.plot(2, ax=axes[1])
+    maps.plot(2, change=True, ax=axes[2])
+    plt.show()
+    return maps
+
+maps = doorway_maps(room, source)
+```
+
+`maps.levels[n][j, i]` gives the level at `(x[i], y[j])` in dB relative to free field at 1 m.
+Order 0 includes image sources alone. Order 2 also includes paths with one or two diffractions.
+As in the [README maps](validation.md#doorway-maps), each level uses the mean squared magnitude
+over the supplied frequencies after summing the complex pressures at each frequency.
+
+`maps.change(2)` subtracts the order 1 level from the order 2 level. Blue indicates a decrease
+and orange an increase. The colours saturate at ±4 dB. The arrays keep the full range and work
+without Matplotlib. Walls, the source and points outside the room stay NaN. Silence has a level
+of −∞ dB. A transition out of silence gives +∞ dB, a transition into silence gives −∞ dB and
+two silent orders give zero change.

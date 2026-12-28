@@ -36,7 +36,7 @@ With Python 3.10 or later, install diffractroom from [PyPI](https://pypi.org/pro
 with support for floor plan images and plotting.
 
 ```bash
-pip install "diffractroom[maps,plot]"
+python -m pip install "diffractroom[maps,plot]"
 ```
 
 `Room` uses CUDA when available. Pass `device="cpu"` to run on the CPU.
@@ -51,6 +51,9 @@ form a 1 m doorway. Source and microphone positions are `(x, y, z)` in metres.
 
 To isolate early arrivals, the example limits path lengths to 6 m (`lmax`). It sets the upper
 frequency limit (`fmax`) to 2 kHz and uses the same normalized impedance (`xi`) for all surfaces.
+You can set
+[floor and ceiling impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
+separately.
 
 ```python
 import numpy as np
@@ -74,9 +77,14 @@ arrival = room.first_arrival(
     source, array.centre_xyz,
     lmax=6, return_path=True,
 )
-ms = 1000 * arrival["delay"]
-kind = arrival["kind"]
-print(h.shape, kind, round(ms, 2))
+if arrival is None:
+    print("No path through the room")
+elif not arrival["modelled"]:
+    print("First path outside the model")
+else:
+    ms = 1000 * arrival["delay"]
+    kind = arrival["kind"]
+    print(h.shape, kind, round(ms, 2))
 ```
 
 The output is `(4, 1600) d2 15.03`. Each row of `h` contains one microphone's impulse
@@ -92,8 +100,11 @@ after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door 
   </picture>
 </p>
 
-The close-up shows the two edges. To check which paths reach the four
-microphones, reuse `paths` and evaluate the response at four frequencies in Hz.
+The shortest path here is 5.155 m. With `lmax=5`, the geometry still gives a delay of 15.03 ms,
+but the four responses are silent. When changing rooms, check `arrival["modelled"]` and allow
+enough time for the signal to arrive. A sealed partition gives `arrival=None`.
+
+To check which paths reach the four microphones, reuse `paths` at four frequencies in Hz.
 `spec` includes direct sound and specular reflections. The components `d1` through `d4`
 group paths by the number of diffraction events.
 
@@ -115,7 +126,11 @@ shows how to inspect individual paths and their frequency responses.
 
 ## Use your own floor plan
 
-For the 9.2 m wide plan below, use `room = Room.from_image("plan.png", width=9.2)`.
+Download [plan.png](https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/examples/plan.png)
+or use your own wall mask. Black pixels mark walls. The example spans 9.2 m from left to right.
+[Reproduce the three responses](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#floor-plan-image)
+with the source and microphone coordinates in metres from the lower-left corner.
+
 In this plan, walls block the direct path to all three microphones. The numbered traces
 show how the arrival time and amplitude vary by position.
 
@@ -191,6 +206,8 @@ first-order diffraction included and 100% with both first- and second-order diff
 The two close-ups show the change in the upper-right room relative to the previous order.
 The new paths can reinforce other arrivals (orange) or partly cancel them (blue). The
 median absolute change is 1.4 dB for third order and 0.4 dB for fourth order.
+Use [OrderMaps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#maps-by-diffraction-order)
+to plot the same quantities on your own floor plan.
 
 ## Recordings and moving sources
 
