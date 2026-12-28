@@ -29,13 +29,30 @@ add `--plans 1081 --walls rigid`. Plan seeds must belong to the selected [splits
 Without `--splits`, the script runs `val,test`.
 
 To include a shortest path with five bends, add `--set shortest_fifth=true`.
-To omit floor and ceiling reflections, add `--set floor_ceiling_order=None`. The reference fields include both planes.
 Use `--kinds d5` to isolate its contribution. Arrays without such a path will be silent.
+To omit floor and ceiling reflections, add `--set floor_ceiling_order=None`. The reference fields include both planes.
 
 The summary separates arrays with a direct path to the array centre (LOS) from those
 without one (NLOS). It excludes silent arrays from level statistics and reports their count.
 Use `--out` with a JSON file path to save one row per array and wall condition, including
 the phase error and signed level errors by band.
+
+To vary the length of the response used for scoring, add `--windows-ms 2 3 5 7 10`
+or pass `windows_ms=(2, 3, 5, 7, 10)` to `evaluate`. Each window starts 1.5 ms
+before `t_first_s` and ends the specified number of milliseconds after it.
+The evaluator computes each transfer once. Each output row gives the window
+end in `after_ms`, the level errors
+in `db`, the phase error in `ipd_deg` and the two directions in `az_fdtd_win` and
+`az_model_win`. The summary groups arrays by the first path at the array centre.
+`active_channels` counts microphones with a signal. If only some microphones
+receive a signal, the level includes their contributions and the missing
+channels contribute zero. A silent array has no level score. Only complete
+arrays have a phase score and a predicted direction. All arrays count in
+the denominator of the direction success rate.
+
+For closely spaced openings, compare the fast preset with
+`--set third_order_pairs=relative` on the same plans. Use
+`--set shortest_only=true` to isolate a single route per microphone.
 
 ### Python
 
