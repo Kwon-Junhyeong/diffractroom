@@ -253,6 +253,35 @@ def test_moving_arrival_and_fixed_reflection(first, last, freq):
     np.testing.assert_allclose(steady, np.convolve(tone(t), h[1])[2*n:3*n], atol=1e-12)
 
 
+@pytest.mark.parametrize("radius", [.2, 16.25, 96., 130.])
+def test_variable_delay_array_matches_individual_playback(radius):
+    fs = 48000
+    rng = np.random.default_rng(749)
+    delays = np.array([150., 153.125, 175.75, 202.5, 255., 348.25, 360.])
+    p = np.column_stack((delays * 343 / fs, np.ones((len(delays), 2))))
+    h = rng.normal(size=(len(p), 512))
+    h[[2, 6]] = 0.
+    grid = ResponseGrid(p, h)
+    x = rng.normal(size=4096)
+    # Opposite directions, one silent channel, one stationary microphone.
+    first, last = p[[0, 5, 2, 4]], p[[1, 3, 6, 4]]
+
+    def play(start, end):
+        with Auralizer(fs=fs, duration=512 / fs) as player:
+            player.add_measured_source("x", (0., 1., 1.), x, grid, align=True,
+                                       variable_delay=True, half_width=radius / fs)
+            player.set_array(start)
+            player.step(512)
+            blocks = []
+            for pose, size in [(end, 128), (start, 1), (end, 519), (start, 1025)]:
+                player.set_array(pose)
+                blocks.append(player.step(size))
+            return np.concatenate(blocks, axis=1)
+
+    expected = np.vstack([play(a, b) for a, b in zip(first, last)])
+    np.testing.assert_allclose(play(first, last), expected, rtol=1e-12, atol=1e-12)
+
+
 def test_variable_delay_requires_alignment_and_preserves_causality():
     fs = 48000
     p = np.array([[.3, 1., 1.], [.4, 1., 1.], [.5, 1., 1.]])
