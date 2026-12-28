@@ -24,6 +24,7 @@ third digit does not.
 - Show a single logo in the PyPI description.
 - Keep the earliest contribution in the first time bin when a path length rounds down.
 - Centre the three-edge integration grid so that reversed paths sample the same heights.
+- Keep coincident microphones at the same position when rotating a floor plan.
 
 ## 0.7.0 - 2026-12-28
 
