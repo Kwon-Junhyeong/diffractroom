@@ -199,8 +199,6 @@ def _delay_filters():
 
 def _move_arrival(out, signal, h, centre, radius, shift, gain):
     pad = _TAPS[-1]
-    a = int(np.floor(min(0., shift.min()))) - pad
-    b = int(np.ceil(max(0., shift.max()))) + pad
     start = max(0, int(np.ceil(centre - radius)))
     stop = min(len(h), int(np.floor(centre + radius)) + 1)
     if start >= stop:
@@ -211,6 +209,8 @@ def _move_arrival(out, signal, h, centre, radius, shift, gain):
         return
     bank = _delay_filters()
     whole = np.rint(shift).astype(np.intp)
+    a = min(0, whole.min()) - pad
+    b = max(0, whole.max()) + pad
     phase = np.rint((shift - whole + .5) * (len(bank) - 1)).astype(np.intp)
     x = signal[len(h) - stop + a:len(signal) - start + b]
     y = convolve(x, early, mode="valid")
@@ -1856,7 +1856,10 @@ class Auralizer:
                 travel, offset, radius = s["variable_delay"]()
                 centre = travel(self._mics) + offset
                 margin = radius + _TAPS[-1]
-                if not np.all((centre >= margin) & (centre <= self.n_rir - 1 - margin)):
+                # Converting distances to samples can round an exact endpoint outwards.
+                lo = margin - 8 * np.spacing(margin)
+                hi = self.n_rir - 1 - margin + 8 * np.spacing(float(self.n_rir))
+                if not np.all((centre >= lo) & (centre <= hi)):
                     raise ValueError("variable_delay needs 16 samples on each side of the arrival window. "
                                      "Reduce half_width or pad the recordings and adjust time_offset")
             plan = [] if "tracks" in s else None
