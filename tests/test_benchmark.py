@@ -43,6 +43,20 @@ def test_srp_five_degree_boundary():
     assert np.all(np.abs(ev.wrap(np.roll(angles, -5) - angles)) <= 5)
 
 
+@pytest.mark.parametrize("size", [.04, .4])
+def test_srp_matches_direct_sum(size):
+    rng = np.random.default_rng(123)
+    xy = np.array([[-1, 1], [1, 1], [-1, -1], [1, -1]]) * size
+    f = rng.uniform(200., 1500., 183)
+    theta = np.deg2rad(np.arange(360))
+    tau = -xy @ np.array([np.cos(theta), np.sin(theta)]) / ev.C
+    for _ in range(8):
+        X = np.exp(1j * rng.uniform(-np.pi, np.pi, (4, len(f))))
+        field = (X[:, :, None] * np.exp(2j * np.pi * f[:, None] * tau[:, None, :])).sum(0)
+        assert ev.srp_az(X, f, xy, np.zeros(2)) == np.argmax(np.linalg.norm(field, axis=0))
+    assert ev.srp_az(np.zeros_like(X), f, xy, np.zeros(2)) == 0
+
+
 def test_summary_at_five_degrees():
     row = dict(split="test", walls="rigid", los=False, silent=False, db=[0.], az_model_early=205.)
     rows = [dict(row, az_fdtd_early=angle) for angle in (210.00000000000003, 210.001)]
