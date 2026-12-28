@@ -4,6 +4,22 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
+## 0.8.0 - unreleased
+
+### Added
+
+- Check the first arrival, path limit and response window at each microphone with `Room.first_arrivals`.
+- Set `receiver_directivity` for an array or for each microphone. Use `cardioid` for first-order source and microphone patterns.
+- Include the reflection from a rigid floor under a vertical rectangular screen with `screen_transfer(..., rigid_floor=True)`.
+
+### Changed
+
+- Reuse distances and angular factors in the Numba kernel for two-edge diffraction.
+
+### Fixed
+
+- Show a single logo in the PyPI description.
+
 ## 0.7.0 - 2026-12-28
 
 ### Added
