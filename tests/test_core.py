@@ -1882,6 +1882,45 @@ def test_random_placement():
     assert room.random_points(src, 0).shape == (0, 3)
 
 
+def test_sample_positions_by_shortest_path():
+    opts = dict(backend="numpy", double_diffraction="utd", use_numba=False)
+    room = Room(two_doors(), origin=(5., -4.), yaw=.7, **opts)
+    source = room.to_world([2., 5., 1.4])
+    filters = dict(min_corners=4, max_corners=4, max_path_length=10., spacing=.2)
+    points = room.random_points(source, 3, 42, **filters)
+    assert len(points) == 3
+    np.testing.assert_array_equal(points, room.random_points(source[:2], 3, 42, **filters))
+    for p in points:
+        a = room.first_arrival(source, p, check_model=False, return_path=True)
+        assert a["corners"] == 4
+        assert np.linalg.norm(np.diff(a["points"][:, :2], axis=0), axis=1).sum() <= 10.
+    divided = box(12, 10)
+    divided[:, 6] = 1
+    other = Room(divided, **opts)
+    assert not len(other.random_points((.5, 1.), 10, 4, min_dist=0, min_corners=1))
+    for invalid in (dict(min_corners=True), dict(max_corners=-1), dict(max_corners=1.5),
+                    dict(max_path_length=0), dict(max_path_length=np.inf), dict(min_corners=3, max_corners=2)):
+        with pytest.raises(ValueError):
+            room.random_points(source, 1, **invalid)
+
+
+def test_path_filters_match_individual_queries_around_a_partition():
+    occ = box(30, 28)
+    occ[10:21, 14:16] = 1
+    room = Room(occ, backend="numpy", double_diffraction="utd", use_numba=False)
+    source = (2.1, 3.1, 1.2)
+    options = dict(n=1000, rng=42, clearance=.2, min_dist=.2, spacing=0., line_of_sight=False)
+    candidates = room.random_points(source, **options)
+    assert len(candidates) > 100
+    expected = []
+    for point in candidates:
+        length, chain = room.geometry.shortest_path(source, point, use_numba=False)
+        if len(chain) == 2 and length <= 5.:
+            expected.append(point)
+    selected = room.random_points(source, min_corners=2, max_corners=2, max_path_length=5., **options)
+    np.testing.assert_array_equal(selected, expected)
+
+
 def test_room_keeps_origin_after_input_changes():
     origin = np.array([10., -5.])
     room = Room(l_room(), origin=origin, double_diffraction="utd", backend="numpy")
