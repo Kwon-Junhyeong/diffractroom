@@ -653,8 +653,9 @@ Check the number of positions returned and the coverage at the actual microphone
 | `accurate` | Up to six reflections on specular paths. Integrates all corner pairs over ±4 m per edge. |
 | `quick` | Omits fourth order. Third order requires a pair on a shared face and a corner at least 3 m away. |
 
-Pass `preset` and any overrides to `Room`. See `diffractroom.PARAMETERS` for the
-preset settings and `help(diffractroom.Room)` for all constructor arguments.
+Pass `preset` and any overrides to `Room`. Inspect `diffractroom.PRESETS["fast"]`
+for the default values and `diffractroom.PARAMETERS` for their meanings.
+See `help(diffractroom.Room)` for all constructor arguments.
 For diffracted paths, `diffraction_reflections` limits wall reflections per leg.
 Third- and fourth-order paths also obey `third_order_reflections`. All presets
 set these limits to three and one, respectively. If a path with two wall
