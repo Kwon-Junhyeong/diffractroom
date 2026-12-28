@@ -812,6 +812,39 @@ def test_shortest_fifth_reciprocity_and_components(xi):
         np.testing.assert_allclose(scaled, d5[:1], rtol=1e-8, atol=1e-12)
 
 
+def test_shortest_only_keeps_the_selected_path_and_its_height_images():
+    pytest.importorskip("torch")
+    src, rec = (2., 5., 1.4), (8., 1., .2)
+    f = np.array([200., 500., 1000.])
+    kwargs = dict(device="cpu", max_reflections=0, diffraction_reflections=0, use_numba=False)
+    full = Room(two_doors(), **kwargs)
+    room = Room(two_doors(), shortest_only=True, **kwargs)
+    first = full.first_arrival(src, rec, return_path=True)
+    expected = next(p for p in full.path_transfers(src, [rec], f) if p["events"] == first["events"])
+    plan = room.prepare(src, [rec, rec], reuse=True)
+    assert len(plan.array_paths()) == 1
+    actual = plan.transfer(f, channel_batch=2)
+    np.testing.assert_allclose(actual, np.repeat(expected["transfer"], 2, axis=0), rtol=1e-8, atol=1e-10)
+    disabled = Room(two_doors(), shortest_only=True, fourth_order=False, **kwargs)
+    assert disabled.first_arrivals(src, rec)[0]["status"] == "no_model_path"
+    assert not disabled.rir(src, rec, fs=4000, fmax=1000).any()
+
+
+def test_first_arrival_skips_unrelated_paths(monkeypatch):
+    opts = dict(backend="numpy", double_diffraction="utd", use_numba=False)
+    room = Room(l_room(), **opts)
+    src = (1., 3., 1.2)
+    mics = [(1., 2., .3), (3., 1.8, .3)]
+    monkeypatch.setattr(room, "_search", lambda *args: pytest.fail("unexpected reflection search"))
+    assert [r["status"] for r in room.first_arrivals(src, mics)] == ["included", "included"]
+    short = Room(l_room(), shortest_only=True, **opts)
+    assert [p["kind"] for p in short.array_paths(src, mics)] == ["spec", "d1"]
+    h = short.rir(src, mics, fs=4000, duration=.04, fmax=1000)
+    assert np.all(np.any(h, axis=1))
+    with pytest.raises(ValueError, match="shortest_only"):
+        Room(l_room(), shortest_only="false", **opts)
+
+
 @pytest.mark.parametrize("x, count", [(1.15, 3), (3.15, 4)])
 def test_relative_spacing(x, count):
     pytest.importorskip("torch")
@@ -2078,7 +2111,7 @@ def test_restore_prepared_paths_with_missing_options():
     f = [300., 500.]
     ref = paths.transfer(f)
     for key in ("match_reflection_order", "reflected_triples", "wall_reflection", "btm_grid_hz",
-                "blend_shadow_boundaries", "_length_tol", "_accumulate_triple"):
+                "blend_shadow_boundaries", "shortest_only", "_length_tol", "_accumulate_triple"):
         delattr(paths._room.model, key)
     loaded = pickle.loads(pickle.dumps(paths))
     assert loaded.estimate(f)["integration"]["btm2"]["points"] > 0
