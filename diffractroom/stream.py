@@ -213,7 +213,7 @@ def _move_arrival(out, signal, h, centre, radius, shift, gain):
     b = max(0, whole.max()) + pad
     phase = np.rint((shift - whole + .5) * (len(bank) - 1)).astype(np.intp)
     x = signal[len(h) - stop + a:len(signal) - start + b]
-    y = convolve(x, early, mode="valid")
+    y = np.convolve(x, early, mode="valid") if len(early) <= 256 else convolve(x, early, mode="valid")
     frames = sliding_window_view(y, len(_TAPS))
     for first in range(0, len(out), 1024):
         sl = slice(first, first + 1024)
@@ -222,12 +222,58 @@ def _move_arrival(out, signal, h, centre, radius, shift, gain):
         out[sl] += gain[sl] * (moved - y[first - a:first - a + len(rows)])
 
 
+def _move_batch(out, signal, old, new, before, after, radius, w, ids):
+    """Apply both sides of a short fade in one batch of fractional delay filters."""
+    n = len(w)
+    pad = _TAPS[-1]
+    centres = np.concatenate((before[ids], after[ids]))
+    start = np.ceil(centres - radius).astype(np.intp)
+    stop = np.floor(centres + radius).astype(np.intp) + 1
+    cols = start[:, None] + np.arange((stop - start).max())
+    window = _arrival_window(cols - centres[:, None], radius)
+    left, right = np.split(cols, 2)
+    early = np.concatenate((old[ids[:, None], left], new[ids[:, None], right])) * window
+    if not early.any():
+        return
+
+    delta = after[ids] - before[ids]
+    shift = np.concatenate((-w * delta[:, None], (1 - w) * delta[:, None]))
+    whole = np.rint(shift).astype(np.intp)
+    bank = _delay_filters()
+    phase = np.rint((shift - whole + .5) * (len(bank) - 1)).astype(np.intp)
+    a = np.minimum(0, whole.min(axis=1)) - pad
+    b = np.maximum(0, whole.max(axis=1)) + pad
+    # Each row needs a different amount of history. Pack its valid samples
+    # together with the others so one sliding view serves all the filters.
+    size = n + b - a
+    ends = size.cumsum()
+    y = np.zeros(ends[-1])
+    for i, (first, last) in enumerate(zip(ends - size, ends)):
+        if stop[i] <= start[i]:
+            continue
+        x = signal[old.shape[1] - stop[i] + a[i]:len(signal) - start[i] + b[i]]
+        y[first:last] = np.convolve(x, early[i, :stop[i] - start[i]], mode="valid")
+    rows = (ends - size - a)[:, None] + np.arange(n)
+    frames = sliding_window_view(y, len(_TAPS))
+    moved = np.einsum("ijk,ijk->ij", frames[rows + whole - pad], bank[phase])
+    left, right = np.split(moved - y[rows], 2)
+    out[ids] += (1 - w) * left
+    out[ids] += w * right
+
+
 def _move_recordings(out, signal, old, new, alignment):
     travel, offset, radius = alignment
     before = travel(old.microphones) + offset
     after = travel(new.microphones) + offset
     n = out.shape[1]
     w = (np.arange(n) + .5) / n
+    ids = np.flatnonzero(before != after)
+    # Bound both the filter lookup and the history packed for large moves.
+    if len(ids) > 1 and n <= 1024 and radius < 128 and np.max(abs(after - before)) <= 2048:
+        batch = min(32, 1024 // n)
+        for i in range(0, len(ids), batch):
+            _move_batch(out, signal, old.h, new.h, before, after, radius, w, ids[i:i + batch])
+        return
     for i, (left, right) in enumerate(zip(before, after)):
         if left == right:
             continue
