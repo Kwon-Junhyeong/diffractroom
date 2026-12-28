@@ -6,8 +6,15 @@ third digit does not.
 
 ## 0.7.0 - unreleased
 
+### Added
+
+- Set `floor_xi` and `ceiling_xi` separately for reflected and diffracted paths and the diffuse tail.
+- Compare levels by diffraction order with `diffractroom.plot.OrderMaps`.
+- Load the example floor plan from `examples/plan.png` to reproduce the three microphone responses.
+
 ### Changed
 
+- Batch fractional delays across moving microphones during playback of measured responses.
 - The README illustrates diffraction at doorways, moving sources and CPU and GPU timings.
 
 ## 0.6.0 - 2026-12-28
