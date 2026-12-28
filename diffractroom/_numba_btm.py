@@ -29,8 +29,18 @@ def _beta_offset(e):
 
 
 @nb.njit(inline="always")
-def _beta(p, e):
-    sh = _beta_offset(e)
+def _pair_offset(num, den, x, y, same_sign):
+    # For slopes sinh(A), sinh(B), num/den = cosh(A-B) - 1. With x = exp(A/3)
+    # and y = exp(B/3), the ratio of cosh(2(A-B)/3) - 1 to this is
+    # xy(x+y)^2 / (x^2+xy+y^2)^2. Use absolute slopes and handle opposite signs here.
+    xy = x * y
+    s = x + y if same_sign else 1. + xy
+    ss = s * s
+    return num * (xy * ss) / (den * (ss - xy) ** 2)
+
+
+@nb.njit(inline="always")
+def _beta(p, sh):
     a = p[4] + sh
     b = p[5] + sh
     c = p[6] + sh
@@ -41,8 +51,7 @@ def _beta(p, e):
 
 
 @nb.njit(inline="always")
-def _beta_parts(p, e, r0, r3):
-    sh = _beta_offset(e)
+def _beta_parts(p, sh, r0, r3):
     a = p[4] + sh
     b = p[5] + sh
     c = p[6] + sh
@@ -108,6 +117,58 @@ def _merge_line(u, base, a, b, off_a, off_b, on_a, on_b, dz, span, v, da, db, w)
     return size
 
 
+@nb.njit(cache=True, error_model="numpy")
+def _pair_row(p, u, tap, dz, j, m, a, count, v, w, cut, lengths, amplitudes, excluded, grid, factors):
+    rs, mid, rr, zs, zr, gain = p[:6]
+    pa, pb = p[6:14], p[14:22]
+    h = rs + mid + rr
+    z = zr - zs
+    if grid is None:
+        centre_a = u[j] * (rs + mid) / rs
+        centre_b = u[j] * rr / (rr + mid)
+    else:
+        da, db = grid
+    if factors is not None:
+        x = _cbrt_positive((m + abs(a)) / rs)
+        inv_mid, inv_rr = factors
+    for k in range(count):
+        if grid is None:
+            z2 = u[k]
+            diff_a = z2 - centre_a
+            diff_b = z2 - centre_b
+            weight = dz * tap[k]
+        else:
+            z2 = v[k]
+            diff_a = da[k]
+            diff_b = db[k]
+            weight = w[k]
+        weight *= dz * tap[j]
+        b = z * mid / h + z2 - u[j]
+        c = z * rr / h - z2
+        leg = math.sqrt(mid * mid + b * b)
+        r = v[k] if grid is None else math.sqrt(rr * rr + c * c)
+        length = m + leg + r
+        num_a = (rs * diff_a) ** 2
+        num_b = ((rr + mid) * diff_b) ** 2
+        den_a = (m * leg + a * b + rs * mid) * rs * mid
+        den_b = (leg * r + b * c + mid * rr) * mid * rr
+        if factors is None:
+            sa, sb = _beta_offset(num_a / den_a), _beta_offset(num_b / den_b)
+        else:
+            y = _cbrt_positive((leg + abs(b)) * inv_mid)
+            t = w[k] if grid is None else _cbrt_positive((r + abs(c)) * inv_rr)
+            sa = _pair_offset(num_a, den_a, x, y, (a < 0.) == (b < 0.))
+            sb = _pair_offset(num_b, den_b, y, t, (b < 0.) == (c < 0.))
+        if excluded is None:
+            amp = gain * _beta(pa, sa) * _beta(pb, sb) / (m * leg * r) * weight
+        else:
+            va, ra = _beta_parts(pa, sa, p[excluded], p[excluded + 1])
+            vb, rb = _beta_parts(pb, sb, p[excluded + 2], p[excluded + 3])
+            amp = gain * (va * vb - ra * rb) / (m * leg * r) * weight
+        lengths[k] = length
+        amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
+
+
 @nb.njit(parallel=True, cache=True, error_model="numpy")
 def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, excluded):
     nodes, first, rows, ca, cb, off_a, off_b, on_a, on_b, span = grid
@@ -122,7 +183,19 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, e
         lengths = np.empty(width, np.float64)
         amplitudes = np.empty(width, np.float64)
         size = 0 if uniform else width
-        v, da, db, w = np.empty(size), np.empty(size), np.empty(size), np.empty(size)
+        v, da, db, w = np.empty(width), np.empty(size), np.empty(size), np.empty(width)
+        if uniform:
+            # The last leg depends only on the second offset. Use the two
+            # unused grid buffers for its range and cube root.
+            rs, mid, rr, zs, zr = p[start, :5]
+            u = offsets[0 if len(offsets) == 1 else start]
+            rise = (zr - zs) * rr / (rs + mid + rr)
+            inv_rr = 1. / rr
+            for k in range(nr):
+                c = rise - u[k]
+                r = math.sqrt(rr * rr + c * c)
+                v[k] = r
+                w[k] = _cbrt_positive((r + abs(c)) * inv_rr)
         for j in range(part * nr // parts, (part + 1) * nr // parts):
             # All height images of a path use the same row on the second edge.
             count = nr if uniform else _merge_line(nodes, rows[row, j], ca[row, j], cb[row, j],
@@ -131,44 +204,32 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, e
             for i in range(start, stop):
                 u = offsets[0 if len(offsets) == 1 else i]
                 tap = weights[0 if len(weights) == 1 else i]
-                rs, mid, rr, zs, zr, gain = p[i, :6]
-                pa, pb = p[i, 6:14], p[i, 14:22]
+                rs, mid, rr, zs, zr = p[i, :5]
                 h = rs + mid + rr
                 z = zr - zs
                 a = z * rs / h + u[j]
                 m = math.sqrt(rs * rs + a * a)
                 if tap[j] == 0.0 or m + mid + rr > cut:
                     continue
-                if uniform:
-                    centre_a = u[j] * (rs + mid) / rs
-                    centre_b = u[j] * rr / (rr + mid)
-                for k in range(count):
+                # Opposite steep slopes amplify rounding in the rationalized
+                # denominators. Use the original offset when both legs can be steep.
+                extent = max(abs(u[0]), abs(u[-1])) if uniform else span
+                rise = abs(z) / h
+                steep = ((extent + abs(u[j])) > (16 - rise) * mid and
+                         (abs(a) > 16 * rs or extent > (16 - rise) * rr))
+                # Specialize the inner loop for each grid and offset formula.
+                args = p[i], u, tap, dz, j, m, a, count, v, w, cut, lengths, amplitudes, excluded
+                if steep:
                     if uniform:
-                        z2 = u[k]
-                        diff_a = z2 - centre_a
-                        diff_b = z2 - centre_b
-                        weight = dz * tap[k]
+                        _pair_row(*args, None, None)
                     else:
-                        z2 = v[k]
-                        diff_a = da[k]
-                        diff_b = db[k]
-                        weight = w[k]
-                    weight *= dz * tap[j]
-                    b = z * mid / h + z2 - u[j]
-                    c = z * rr / h - z2
-                    leg = math.sqrt(mid * mid + b * b)
-                    r = math.sqrt(rr * rr + c * c)
-                    length = m + leg + r
-                    ea = (rs * diff_a) ** 2 / ((m * leg + a * b + rs * mid) * rs * mid)
-                    eb = ((rr + mid) * diff_b) ** 2 / ((leg * r + b * c + mid * rr) * mid * rr)
-                    if excluded is None:
-                        amp = gain * _beta(pa, ea) * _beta(pb, eb) / (m * leg * r) * weight
+                        _pair_row(*args, (da, db), None)
+                else:
+                    factors = 1. / mid, 1. / rr
+                    if uniform:
+                        _pair_row(*args, None, factors)
                     else:
-                        va, ra = _beta_parts(pa, ea, excluded[i, 0], excluded[i, 1])
-                        vb, rb = _beta_parts(pb, eb, excluded[i, 2], excluded[i, 3])
-                        amp = gain * (va * vb - ra * rb) / (m * leg * r) * weight
-                    lengths[k] = length
-                    amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
+                        _pair_row(*args, (da, db), factors)
                 # Bin updates can overlap. Keep them outside the vector loop.
                 for k in range(count):
                     amp = amplitudes[k]
@@ -198,8 +259,9 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
     if 0 < groups < 2 * workers:
         parts = max(1, min(workers // math.gcd(workers, groups), u.shape[1] // 16, (8 << 20) // out.nbytes))
     bins = out if parts == 1 else np.zeros((len(p) * parts, out.shape[1]), dtype=out.dtype)
-    _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), grid, speed, parts,
-                p[:, 22:].numpy() if p.shape[1] == 26 else None)
+    # Pass the first reflected column. A slice has a different stride signature for a single path.
+    excluded = 22 if p.shape[1] == 26 else None
+    _accumulate(p.numpy(), u.numpy(), tap.numpy(), dz, dtb, cut, bins, t0.numpy(), grid, speed, parts, excluded)
     if parts > 1:
         bins.reshape(len(p), parts, -1).sum(axis=1, out=out)
 
@@ -277,7 +339,7 @@ def _triple_rows(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop
         # Still test interior samples. Refinement and rounding can leave gaps.
         for k in range(left, right):
             eb = (d0 * g[i, k] - d1 * dz) ** 2 / ((leg * e[i, k] + dz * g[i, k] + d0 * d1) * d0 * d1)
-            amp = scale * _beta(p, eb) * gC[i, k]
+            amp = scale * _beta(p, _beta_offset(eb)) * gC[i, k]
             length = md + e[i, k] + l[i, k]
             positions[k] = (length / speed - t0) / dtb
             amplitudes[k] = amp if length <= cut else 0.0

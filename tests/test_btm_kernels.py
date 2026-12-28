@@ -240,6 +240,25 @@ def test_numba_includes_path_at_exact_cut():
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-14)
 
 
+@pytest.mark.parametrize("radius", [.25, 1.e-6])
+def test_numba_opposite_edge_slopes(radius):
+    pytest.importorskip("numba")
+    kernel = diffraction._btm_kernel("numba", "cpu")
+    p = torch.ones((1, 26), dtype=torch.float64)
+    p[0, :3] = radius
+    u = p.new_tensor([[-1., 1.]])
+    ir = p.new_zeros((1, 6))
+    kernel(p, u, torch.ones_like(u), 1., 1., math.inf, ir, p.new_zeros(1), None, 1.)
+    # Only the two paths with opposite offsets reach bins 4 and 5. Each
+    # edge has four unit terms, two of which contribute to the excluded product.
+    m = math.sqrt(radius ** 2 + 1.)
+    leg = math.sqrt(radius ** 2 + 4.)
+    e = (3 * radius) ** 2 / ((m * leg - 2 + radius ** 2) * radius ** 2)
+    den = math.cosh(2 * math.acosh(1 + e) / 3)
+    expected = 2 * (4 ** 2 - 2 ** 2) / (m * leg * m * den ** 2)
+    assert ir[0, 4:].sum().item() == pytest.approx(expected, rel=1e-12, abs=0.)
+
+
 @pytest.mark.parametrize("span", [.5, 2.])
 def test_short_pair_integral(integral, span):
     device, name, dt, _ = integral
