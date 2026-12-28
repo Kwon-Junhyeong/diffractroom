@@ -363,3 +363,16 @@ def test_first_arrival_with_later_model_path(tmp_path, capsys):
     assert "no model path within the length limit" in capsys.readouterr().out
     main([*args, "--lmax", "16", "--duration", ".031"])
     assert "ms later (outside the response window)" in capsys.readouterr().out
+
+
+def test_floor_with_rigid_walls(tmp_path):
+    plan = tmp_path / "plan.pgm"
+    plan.write_bytes(b"P5\n12 10\n255\n" + bytes([255]) * 120)
+    output = tmp_path / "floor.wav"
+    main([str(plan), "--cell", "0.5", "--source", "1", "2", "1", "--mic", "3", "2", "1",
+          "--floor-xi", "3", "--ceiling-xi", "inf", "--device", "cpu", "--tail", "--seed", "3",
+          "--fs", "8000", "--duration", ".04", "--lmax", "4", "-o", str(output)])
+    fs, samples = wavfile.read(output)
+    room = Room.from_image(plan, .5, floor_xi=3, device="cpu")
+    expected = room.rirs([(1, 2, 1)], [(3, 2, 1)], fs=fs, duration=.04, tail=True, seed=3, lmax=4)[0]
+    np.testing.assert_allclose(samples.ravel(), expected[0], atol=1e-7)
