@@ -812,6 +812,57 @@ def test_shortest_fifth_reciprocity_and_components(xi):
         np.testing.assert_allclose(scaled, d5[:1], rtol=1e-8, atol=1e-12)
 
 
+@pytest.mark.parametrize("x, count", [(1.15, 3), (3.15, 4)])
+def test_relative_spacing(x, count):
+    pytest.importorskip("torch")
+    occ = box(25, 25)
+    occ[[10, 16]] = 1
+    occ[10, 14:19] = occ[16, 5:10] = 0
+    kw = dict(height=2.4, origin=(-.2, -.2), device="cpu", use_numba=False,
+              max_reflections=0, diffraction_reflections=0, floor_ceiling_order=None)
+    s, m = (1.05, .75, 1.35), (x, 4.15, .45)
+    full = Room(occ, third_order_pairs="relative", **kw)
+    arrival = full.first_arrival(s, m, return_path=True)
+    assert arrival["corners"] == count and arrival["modelled"]
+    limit = arrival["length"] + .01
+    short = Room(occ, shortest_only=True, third_order_pairs="relative", **kw)
+    assert short.first_arrival(m, s, lmax=limit)["modelled"]
+    assert not Room(occ, **kw).first_arrival(s, m, lmax=limit)["modelled"]
+    f = [200., 750., 1500.]
+    h = short.transfer(s, m, f, lmax=limit)
+    paths = full.path_transfers(s, m, f, lmax=limit)
+    match, = [p for p in paths if p["events"] == arrival["events"]]
+    assert np.isfinite(h).all() and np.all(abs(h) > 0)
+    np.testing.assert_allclose(h, match["transfer"], rtol=1e-8, atol=1e-10)
+    if count == 3:
+        triples = Room(occ, third_order_pairs="relative", close_triples=True, **kw)
+        rows = triples.paths(s, m)["d3"]
+        ids = tuple(index for _, index in arrival["events"])
+        assert [tag for tag, chain, _ in rows if chain == ids] == [3]
+
+
+def test_relative_spacing_next_to_a_distant_corner():
+    pytest.importorskip("torch")
+    occ = box(40, 20)
+    occ[:16, 11] = occ[15, 11:35] = occ[9:16, 34] = 1
+    s, m = (1.3, 1.3, 1.4), (6.3, 1.9, .2)
+    options = dict(device="cpu", use_numba=False, max_reflections=0, diffraction_reflections=0,
+                   floor_ceiling_order=None, third_order_pairs="relative")
+    full = Room(occ, **options)
+    short = Room(occ, shortest_only=True, **options)
+    triple = Room(occ, close_triples=True, **options)
+    pair = Room(occ, close_triples=True, third_order=False, **options)
+    disabled = Room(occ, close_triples=True, third_order=False, **dict(options, third_order_pairs="close"))
+    for a, b, tag, grouped in [(s, m, "CCP", "CT"), (m, s, "PCC", "TC")]:
+        arrival = full.first_arrival(a, b, return_path=True)
+        assert arrival["corners"] == 4 and arrival["modelled"]
+        ids = tuple(index for _, index in arrival["events"])
+        assert not disabled.first_arrival(a, b)["modelled"]
+        for room, pattern in [(full, tag), (short, tag), (triple, grouped), (pair, tag)]:
+            rows = room.paths(a, b)["d4"]
+            assert [kind for kind, chain, _ in rows if chain == ids] == [pattern]
+
+
 def test_fourth_order_two_doors():
     pytest.importorskip("torch")
     src, rec = (2.0, 5.0, 1.4), (8.0, 1.0, 0.2)
