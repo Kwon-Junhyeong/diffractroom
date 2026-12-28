@@ -175,7 +175,12 @@ reflections. Walls are vertical, so each plan path combines with every image; th
 every leg keeps the slope of the unfolded path. Order 0 keeps the source and its first
 image in each plane. With `floor_ceiling_order=None` only the source height enters the calculation.
 
-**Reflection coefficients.** Walls, floor and ceiling are locally reacting with a real specific impedance ξ = Z/(ρc):
+Vertical reflections alternate between the floor and ceiling. An even number gives equal counts.
+For an odd number, an image below the floor has one extra floor reflection. An image above
+the ceiling has one extra ceiling reflection. Each image includes the product of the two
+reflection coefficients raised to their respective counts, also for diffracted paths.
+
+**Reflection coefficients.** Each surface has a real normalized impedance ξ = Z/(ρc). For a locally reacting plane,
 
     R(cos θ) = (ξ cos θ − 1) / (ξ cos θ + 1)
 
@@ -627,11 +632,12 @@ samples its own envelope.
 **Envelope.** The late energy density w(x, y, t) on the free cells, extruded over the height H, follows the
 diffusion equation of room acoustics (Valeau, Picaut and Hodgson 2006)
 
-    ∂w/∂t = D ∇²w − (2h/H) w,      D = λc/3,      λ = 4V/S,
+    ∂w/∂t = D ∇²w − ((h_floor + h_ceiling)/H) w,      D = λc/3,      λ = 4V/S,
 
 with the exchange coefficient of Jing and Xiang (2008), h = cα/(2(2 − α)), as the flux −D ∂w/∂n = h w through
-every free/solid cell edge and as a volume sink 2h/H for the floor and ceiling. α is the random-incidence (Paris)
-absorption of ξ, α = ∫₀^{π/2} (1 − R(cos θ)²) sin 2θ dθ. The scheme is explicit (time step 0.2 Δx²/D, or shorter
+each wall edge. Compute h separately for each horizontal surface using its own impedance.
+A rigid surface has h = 0. Equal impedances recover the sink 2h/H. Here α is the random-incidence
+(Paris) absorption of ξ, α = ∫₀^{π/2} (1 − R(cos θ)²) sin 2θ dθ. The scheme is explicit (time step 0.2 Δx²/D, or shorter
 if in one step the exchange and the losses of some cell would take more than its energy: strong absorption, a low
 ceiling or large cells) with a unit energy pulse in the source cell. The energy density of the impulse response is
 |h|² = 4πc w, scaled by −2.3 dB with the time axis stretched by 1.1, two constants fitted to FDTD (see
