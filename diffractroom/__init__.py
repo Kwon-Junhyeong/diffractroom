@@ -11,7 +11,7 @@ from .room import MicArray, PreparedPaths, Room, cardioid
 from .screen import screen_transfer
 from .stream import Auralizer
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = ["Room", "MicArray", "PreparedPaths", "Auralizer", "ResponseGrid", "PRESETS", "PARAMETERS", "Geometry", "Model",
            "C_SOUND", "load_floorplan_image", "load_ros_map", "coarsen", "fit_grid", "rasterize_segments",

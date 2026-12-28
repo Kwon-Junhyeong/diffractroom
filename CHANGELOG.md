@@ -4,6 +4,20 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
+## 0.9.0 - unreleased
+
+### Added
+
+- Set `shortest_only=True` to simulate one shortest route per microphone. The command-line option is `--shortest-only`.
+- Include more third- and fourth-order paths at nearby corners with `third_order_pairs="relative"` or `--third-order-pairs relative`.
+- Select array centres with `min_corners`, `max_corners` and `max_path_length` in `Room.random_points`.
+- Compare several time windows in one benchmark run with `--windows-ms`. The summary lists silent and partial arrays separately.
+
+### Changed
+
+- Skip the search for longer paths when `Room.first_arrival` confirms that the model includes the shortest route.
+- Reuse the transfer function across benchmark windows and reduce the cost of estimating arrival directions.
+
 ## 0.8.0 - 2026-12-29
 
 ### Added
