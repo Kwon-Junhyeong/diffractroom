@@ -1951,9 +1951,9 @@ def test_iter_rirs_source_order_and_storage(monkeypatch, as_array):
     early = room._early
     calls = []
 
-    def count(s, *args):
+    def count(s, *args, **kwargs):
         calls.append(s)
-        return early(s, *args)
+        return early(s, *args, **kwargs)
 
     monkeypatch.setattr(room, "_early", count)
     responses = room.iter_rirs(sources, MicArray(receivers) if as_array else receivers, **kw)
@@ -2005,15 +2005,16 @@ def test_render_releases_source_responses(monkeypatch):
     early = room._early
     refs = []
 
-    def observe(*args):
+    def observe(*args, **kwargs):
         assert not refs or refs[-1]() is None
-        response = early(*args)
+        response = early(*args, **kwargs)
         refs.append(weakref.ref(response))
         return response
 
     monkeypatch.setattr(room, "_early", observe)
     np.testing.assert_array_equal(room.render(sources, mics, x, **kw), expected)
     assert len(refs) == len(sources)
+    assert all(ref() is None for ref in refs)
 
 
 def test_multisource_missing_data():

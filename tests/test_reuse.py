@@ -76,3 +76,30 @@ def test_receiver_legs_shared_only_within_call(monkeypatch):
     result = room.rirs(src, MICS, **opts)
     assert 0 < len(visits) < n
     np.testing.assert_array_equal(result, ref)
+
+
+def test_receiver_legs_released_after_iteration(monkeypatch):
+    import weakref
+
+    from diffractroom.model import _ReceiverLegs
+
+    room = doorway(backend="numpy", double_diffraction="utd")
+    find = _ReceiverLegs.find
+    seen = []
+
+    def observe(legs, *args, **kwargs):
+        seen.append(weakref.ref(legs))
+        return find(legs, *args, **kwargs)
+
+    monkeypatch.setattr(_ReceiverLegs, "find", observe)
+    for exhaust in (True, False):
+        responses = room.iter_rirs([SOURCE, (4.6, 4.5, .8)], MICS, fs=8000, duration=.04,
+                                   lmax=6., fmax=1000.)
+        first = next(responses)
+        assert seen and seen[-1]() is not None
+        if exhaust:
+            list(responses)
+        else:
+            responses.close()
+        assert first.any() and all(ref() is None for ref in seen)
+        seen.clear()
