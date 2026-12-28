@@ -58,6 +58,10 @@ def _position_groups(mics):
     return list(groups.values())
 
 
+def _shared_pattern(patterns):
+    return all(pattern is patterns[0] for pattern in patterns)
+
+
 def _array_scalar(value, name):
     a = _measurement(value, name)
     if a.ndim or a.dtype.kind not in "fiu" or not np.isfinite(a):
@@ -1701,10 +1705,11 @@ class Room:
         mics, centre, slack = self._array_frame(s, arr)
         cut = lmax if math.isfinite(lmax) else None
         out = {k: np.empty((len(arr), len(freqs)), complex) for k in self.model.components}
+        patterns = _receiver_patterns(receiver_directivity, len(mics)) if receiver_directivity is not None else None
+        groups = _position_groups(mics) if patterns is not None else None
         with self._lock:
-            if receiver_directivity is not None:
-                patterns = _receiver_patterns(receiver_directivity, len(mics))
-                for rows in _position_groups(mics):
+            if patterns is not None and (len(groups) < len(mics) or not _shared_pattern(patterns)):
+                for rows in groups:
                     mic = mics[rows[0]]
                     paths = self.model.paths(s[:2], mic[:2], near=centre, slack=slack, lmax=cut, max_len=cut,
                                              receiver_legs=receiver_legs)
@@ -1714,12 +1719,15 @@ class Room:
                     for k in out:
                         out[k][rows] = parts[k]
                 return out
+            pattern = self._grid_pattern(patterns[0]) if patterns is not None else None
             for sl in _channel_groups(mics, channel_batch):
                 paths = tuple(self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut,
                                                receiver_legs=receiver_legs)
                               for m in mics[sl])
+                points = mics[sl] if len(paths) > 1 else mics[sl.start]
+                receiver = None if pattern is None else (points, (pattern,))
                 parts = self.model._transfer_channels(freqs, s, mics[sl.start][2], paths, lmax, dtype,
-                                                      source_directivity=source_directivity)
+                                                      source_directivity=source_directivity, receiver=receiver)
                 for k in out:
                     out[k][sl] = parts[k]
         return out
@@ -1760,8 +1768,8 @@ class Room:
             Same gain convention, with directions pointing from the microphone
             toward the last interaction or source. Pass one pattern for the array
             or one callable or None per channel. The same order applies to each
-            array. Positions are processed separately, with coincident channels
-            sharing the edge integrals.
+            array. A shared pattern allows batching at distinct positions.
+            Coincident channels share the edge integrals even with different patterns.
 
         Returns
         -------
@@ -2461,8 +2469,8 @@ class PreparedPaths:
         _check_directivity(source_directivity)
         patterns = None
         if receiver_directivity is not None:
-            patterns = tuple(self._room._grid_pattern(p)
-                             for p in _receiver_patterns(receiver_directivity, len(self._mics)))
+            raw = _receiver_patterns(receiver_directivity, len(self._mics))
+            patterns = tuple(self._room._grid_pattern(p) for p in (raw[:1] if _shared_pattern(raw) else raw))
         channel_batch = _batch_size(channel_batch)
         if block_size is None:
             block_size = len(f)
@@ -2555,7 +2563,8 @@ class PreparedPaths:
         peak = f.max()
         stats = _integration_stats.get()
         unique, channels = self._distinct or (self, None)
-        if patterns is not None:
+        separate = patterns is not None and len(patterns) > 1
+        if separate:
             channel_batch = 1
         for i in unique._sweep_groups(peak, dtype, cache, channel_batch):
             if stats is not None:
@@ -2565,9 +2574,12 @@ class PreparedPaths:
             if channels is not None:
                 targets = channels[i]
             receiver = None
-            if patterns is not None:
+            if separate:
                 indices = targets[0] if channels is not None else [i.start]
                 receiver = mic, tuple(patterns[j] for j in indices)
+            elif patterns is not None:
+                points = unique._mics[i] if len(paths) > 1 else mic
+                receiver = points, patterns
             if cache is not None and not self._reuse:
                 cache.clear()
             for start in range(0, len(f), block_size):
@@ -2582,7 +2594,7 @@ class PreparedPaths:
                 else:
                     outputs = ((result, sum(parts.values())),)
                 for out, values in outputs:
-                    if receiver is not None:
+                    if separate:
                         out[indices, sl] = values
                     elif channels is None:
                         out[i, sl] = values

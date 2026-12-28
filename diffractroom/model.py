@@ -65,9 +65,11 @@ def z_images(zs, H, mz):
     return out
 
 
-def _endpoint_vectors(group, point, *, receiving=False):
+def _endpoint_vectors(group, point, *, receiving=False, ends=None):
     """Unfold the path at the source or microphone, looking into the room."""
     vectors = np.zeros((len(group), 2))
+    if ends is not None:
+        point = np.repeat(point, np.diff(ends, prepend=0), axis=0)
     for i, path in enumerate(group):
         if isinstance(path, Leg):
             legs = (path,)
@@ -78,7 +80,8 @@ def _endpoint_vectors(group, point, *, receiving=False):
         end = legs[-1] if receiving else legs[0]
         image = end.virt_a if receiving else end.virt_b
         if end.length:
-            vectors[i] = (image - point[:2]) * (sum(leg.length for leg in legs) / end.length)
+            origin = point if ends is None else point[i]
+            vectors[i] = (image - origin[:2]) * (sum(leg.length for leg in legs) / end.length)
     return vectors
 
 
@@ -1140,9 +1143,9 @@ class Model:
             to_np = lambda v: np.asarray(v, complex)
         fa = np.asarray(f, float)
         nf = len(fa)
-        # A directional batch shares one position and one set of path integrals.
+        # A batch shares either a pattern across positions or the integrals at one position.
         patterns = receiver[1] if receiver is not None else ()
-        count = len(patterns) if patterns else len(channels)
+        count = max(len(patterns), len(channels))
         shape = (len(channels), nf) if len(channels) > 1 else nf
         peak = fa.max() if nf else 0.
         if peak < 1.0:
@@ -1177,7 +1180,7 @@ class Model:
                 return groups[0], None
             return [p for group in groups for p in group], np.cumsum([len(group) for group in groups])
 
-        def reduction(kind, group, ends, mask, keep=None):
+        def reduction(kind, group, ends, mask, keep=None, channel=None):
             if collect is None and ends is None and not directional:
                 return {}
             # Rows index (path, height image) in mask order.
@@ -1188,7 +1191,10 @@ class Model:
             if source_directivity is not None:
                 xy = _endpoint_vectors(group, source)
             if receiver is not None:
-                incoming = _endpoint_vectors(group, receiver[0], receiving=True)
+                point = receiver[0]
+                if channel is not None and len(channels) > 1:
+                    point = point[channel]
+                incoming = _endpoint_vectors(group, point, receiving=True, ends=ends)
 
             def gains(pattern, vectors, heights, sl, name):
                 gain = _pattern_gains(pattern, vectors[ids[sl]], heights[images[sl]], pattern_freqs, name)
@@ -1590,7 +1596,7 @@ class Model:
                         continue
                     values, keep = result
                     if collect is not None or directional:
-                        reduction("d5", [row], None, keep[None, :])["record"](slice(None), values)
+                        reduction("d5", [row], None, keep[None, :], channel=i)["record"](slice(None), values)
                     if len(channels) > 1:
                         parts["d5"][i] += values.sum(0)
                     else:

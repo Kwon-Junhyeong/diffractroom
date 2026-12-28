@@ -566,6 +566,31 @@ def test_coincident_microphones_with_different_axes(backend):
     np.testing.assert_allclose(paths.transfer(f, receiver_directivity=patterns[::-1]), ref[::-1], atol=1e-13)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_shared_pattern_batches_distinct_receivers(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    opts = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(door_grid(), device="cpu", backend=backend, use_numba=False, xi=18., **opts)
+    source = (4.5, 4.5, 1.4)
+    mics = [(3., 7.6, .2), (4.3, 4.55, .2), (10., 9., .2), (6.4, 7.6, .2)]
+    f = [0., 300., 470., 580.]
+
+    def receive(d, hz):
+        return (.3 + d[:, :1] + .2 * d[:, 2:3]) * (1 + 1j * hz / 800)
+
+    kw = dict(receiver_directivity=receive, source_directivity=cardioid([.3, 1., 0.]), components=True)
+    ref = room.transfer(source, mics, f, lmax=6., **kw)
+    batch = room.transfer(source, mics, f, channel_batch=4, lmax=6., **kw)
+    p = room.prepare(source, mics + [mics[0]], lmax=6.)
+    actual, stats = p.transfer(f, channel_batch=4, block_size=2, profile=True, **kw)
+    assert stats["channel_batches"] == 1
+    assert np.any(ref["d2"]) and np.any(ref["spec"])
+    for k, expected in ref.items():
+        np.testing.assert_allclose(batch[k], expected, rtol=1.e-10, atol=1.e-13)
+        np.testing.assert_allclose(actual[k], expected[[0, 1, 2, 3, 0]], rtol=1.e-10, atol=1.e-13)
+
+
 def test_microphone_direction_at_each_height_image():
     room = Room(np.zeros((10, 10)), cell=1., height=3., max_reflections=0, floor_ceiling_order=1,
                 backend="numpy", double_diffraction="utd", use_numba=False)
