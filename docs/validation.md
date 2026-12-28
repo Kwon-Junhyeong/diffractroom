@@ -580,6 +580,21 @@ more paths. They do not measure agreement with a recording.
 
 ## Speed
 
+### Moving microphones in 0.7.0
+
+We moved four microphones by different distances during playback of four sources on response grids using
+`variable_delay=True`. The test used synthetic responses with a direct arrival and a delayed reflection.
+A 128-sample block at 48 kHz lasts 2.67 ms. We timed `set_array` and `step` together on one Core i5-13500
+core over 240 blocks per version, with two runs per version in opposite order.
+
+| Block length | 0.6.0 median | 0.7.0 median | 0.7.0 maximum |
+| --- | ---: | ---: | ---: |
+| 128 samples | 2.85 ms | 1.70 ms | 1.85 ms |
+| 512 samples | 3.72 ms | 2.83 ms | 3.10 ms |
+
+The sampled waveforms matched. With another job on the same physical core, 89 of the 240 short blocks
+in 0.7.0 exceeded 2.67 ms. Block duration, channel count and CPU load all affect playback.
+
 ### Four impulse responses in 0.6.0
 
 The [CPU and GPU comparison](../README.md#cpu-and-gpu) times a fresh `Room.from_image` call followed
