@@ -1635,7 +1635,7 @@ class Room:
         f, lm = self._transfer_params(freqs, lmax, dtype)
         channel_batch = _batch_size(channel_batch)
         _check_directivity(source_directivity)
-        x, y = np.asarray(x, float), np.asarray(y, float)
+        x, y = (_measurement(v, name).astype(float, copy=False) for v, name in ((x, "x"), (y, "y")))
         if any(a.ndim != 1 or not a.size or not np.all(np.isfinite(a)) for a in (x, y)):
             raise ValueError("x and y must be nonempty 1D arrays of finite coordinates")
         if np.ndim(z) or _positive("z", z) >= self.height:

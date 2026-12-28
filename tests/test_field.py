@@ -691,6 +691,16 @@ def test_transfer_grid_matches_individual_microphones():
                 assert all(np.isnan(g[j, i]).all() for g in parts.values())
 
 
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("values", [np.ma.array([3., 3.5], mask=[False, True]), [3., 3.5j]])
+def test_invalid_grid_axis(axis, values):
+    room = Room(door_grid(), device="cpu", backend="numpy", double_diffraction="utd")
+    coords = dict(x=[3., 3.5], y=[7., 7.5])
+    coords[axis] = values
+    with pytest.raises(ValueError, match=axis):
+        room.transfer_grid((4.5, 4.5, 1.4), **coords, z=.2, freqs=[250.])
+
+
 def test_transfer_grid_masks_and_zero():
     room = Room(np.zeros((4, 4)), cell=1., origin=(-3., 5.), use_numba=False)
     src = (-2., 6., 1.)
