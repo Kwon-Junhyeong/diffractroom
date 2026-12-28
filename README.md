@@ -99,8 +99,9 @@ after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door 
 </p>
 
 The shortest path here is 5.155 m. With `lmax=5`, the geometry still gives a delay of 15.03 ms,
-but the four responses are silent. When changing rooms, check `arrival["modelled"]` and allow
-enough time for the signal to arrive. A sealed partition gives `arrival=None`.
+but the four responses are silent. To check the length limit and response window
+at each microphone, use `room.first_arrivals(source, array, duration=0.1, lmax=6)`.
+A sealed partition gives `None` for each unreachable microphone.
 
 To check which paths reach the four microphones, reuse `paths` at four frequencies in Hz.
 `spec` includes direct sound and specular reflections. The components `d1` through `d4`
@@ -120,7 +121,9 @@ for kind, pressure in parts.items():
 The output is `d2 4`. Within the 6 m limit, all four microphones receive a second-order
 diffracted signal. No other component contributes at these frequencies.
 The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#analyse-the-response)
-shows how to inspect individual paths and their frequency responses.
+shows how to inspect individual paths. You can also give each microphone a
+[directional response](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#directivity)
+and compare several orientations at the same position.
 
 ## Use your own floor plan
 
@@ -151,10 +154,14 @@ of individual walls, the floor and the ceiling.
 - For **wall centre lines**, pass endpoints and wall thickness in metres to `Room.from_segments`.
 - For a **3D mesh**, pass the outlines from `slice_mesh` to `Room.from_wall_outlines`.
 
+Room walls extend from floor to ceiling. To study a single thin barrier in free
+space or on a rigid floor, use
+[`screen_transfer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#freestanding-screens)
+separately. It excludes reflections from room walls and the ceiling.
+
 ### Porto laboratory
 
-diffractroom extends the walls from floor to ceiling. When slicing a building model,
-choose a height that cuts through the doorways. The
+When slicing a building model, choose a height that cuts through the doorways. The
 [Porto laboratory example](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/floor-plans.md#wall-segments-and-meshes)
 shows how the same building produces different plans at two heights.
 
