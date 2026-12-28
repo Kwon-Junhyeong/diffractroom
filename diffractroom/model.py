@@ -65,8 +65,8 @@ def z_images(zs, H, mz):
     return out
 
 
-def _departure_vectors(group, source):
-    """Unfold the horizontal path along its first outgoing leg."""
+def _endpoint_vectors(group, point, *, receiving=False):
+    """Unfold the path at the source or microphone, looking into the room."""
     vectors = np.zeros((len(group), 2))
     for i, path in enumerate(group):
         if isinstance(path, Leg):
@@ -75,9 +75,10 @@ def _departure_vectors(group, source):
             legs = path[len(path) // 2:]
         else:
             legs = path[2]
-        first = legs[0]
-        if first.length:
-            vectors[i] = (first.virt_b - source[:2]) * (sum(leg.length for leg in legs) / first.length)
+        end = legs[-1] if receiving else legs[0]
+        image = end.virt_a if receiving else end.virt_b
+        if end.length:
+            vectors[i] = (image - point[:2]) * (sum(leg.length for leg in legs) / end.length)
     return vectors
 
 
@@ -139,22 +140,22 @@ def _frequencies(freqs):
     return f if f.strides[0] == f.itemsize else f.copy()
 
 
-def _source_gains(pattern, xy, rise, freqs):
-    """Pressure gain for each path image at its stationary departure direction."""
+def _pattern_gains(pattern, xy, rise, freqs, name):
+    """Pressure gain for each height image at the stationary path direction."""
     directions = np.column_stack((xy, rise))
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
     values = pattern(directions, freqs.copy())
     if _has_mask(values):
-        raise ValueError("source_directivity returned masked pressure gains")
+        raise ValueError(f"{name} returned masked pressure gains")
     gain = np.asarray(values)
     if gain.ndim == 1:
         gain = gain[:, None]
     n, nf = len(directions), len(freqs)
     if gain.ndim > 2 or (gain.ndim and (gain.shape[0] not in (1, n) or gain.shape[1] not in (1, nf))):
-        raise ValueError("source_directivity must return a scalar or pressure gains of shape "
+        raise ValueError(f"{name} must return a scalar or pressure gains of shape "
                          "(N,), (N, 1), (1, F) or (N, F)")
     if not np.issubdtype(gain.dtype, np.number) or not np.isfinite(gain).all():
-        raise ValueError("source_directivity must return finite pressure gains")
+        raise ValueError(f"{name} must return finite pressure gains")
     gain = np.ascontiguousarray(gain, dtype=complex)
     # NumPy ignores strides on length-one axes when checking contiguity.
     return gain.copy() if any(s < 0 or s % gain.itemsize for s in gain.strides) else gain
@@ -1093,11 +1094,12 @@ class Model:
             raise ValueError("dtype must be torch.float32 or torch.float64")
 
     def transfer(self, f, src, rec, paths, lmax=np.inf, dtype=None, chunk_elems=1.5e6, collect=None,
-                 cache=None, source_directivity=None):
+                 cache=None, source_directivity=None, receiver_directivity=None):
         """Return complex transfer functions [F] by path kind for two 3D grid positions (m).
 
         lmax limits path length. The BTM integration extends to lmax + btm_margin.
         collect(path, values) receives each height image before summation and frequency masking.
+        Both directivity functions receive unit vectors pointing into the room in grid coordinates.
 
         Raises
         ------
@@ -1105,11 +1107,14 @@ class Model:
             If the torch backend receives a dtype other than torch.float32 or torch.float64.
         """
         f = _frequencies(f)
+        if receiver_directivity is not None and not callable(receiver_directivity):
+            raise ValueError("receiver_directivity must be callable")
+        receiver = None if receiver_directivity is None else (rec, (receiver_directivity,))
         return self._transfer_channels(f, src, rec[2], (paths,), lmax, dtype, chunk_elems, collect, cache,
-                                       source_directivity)
+                                       source_directivity, receiver=receiver)
 
     def _transfer_channels(self, f, source, zr, channels, lmax, dtype, chunk_elems=1.5e6, collect=None, cache=None,
-                           source_directivity=None, grid_hz=None):
+                           source_directivity=None, grid_hz=None, receiver=None):
         """Sum paths for receivers at one height, keeping each channel separate."""
         self._check_dtype(dtype)
         preview = _estimating()
@@ -1130,10 +1135,13 @@ class Model:
             to_np = lambda v: np.asarray(v, complex)
         fa = np.asarray(f, float)
         nf = len(fa)
+        # A directional batch shares one position and one set of path integrals.
+        patterns = receiver[1] if receiver is not None else ()
+        count = len(patterns) if patterns else len(channels)
         shape = (len(channels), nf) if len(channels) > 1 else nf
         peak = fa.max() if nf else 0.
         if peak < 1.0:
-            return {key: np.zeros(shape, complex) for key in self.components}
+            return {key: np.zeros((count, nf) if count > 1 else nf, complex) for key in self.components}
         grid_hz = self._grid_frequency(grid_hz if grid_hz is not None else peak)
         utd_faces, btm_faces, single_faces = self._face_functions(cache)
         k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
@@ -1141,12 +1149,15 @@ class Model:
         Z = np.array(z_images(source[2], self.H, self.mz), float)
         zi, nzr = Z[:, 0], Z[:, 1]
         dzv = zr - zi
-        if source_directivity is not None:
+        directional = source_directivity is not None or receiver is not None
+        if directional:
             active = fa >= 1.
             pattern_freqs = fa if active.all() else fa[active]
             # Odd reflection counts reverse the vertical direction at the source.
             rise = np.where(nzr % 2, -dzv, dzv)
         parts = {key: zeros(shape) for key in self.components}
+        if len(patterns) > 1:
+            extra = {key: zeros((len(patterns) - 1, nf)) for key in self.components}
         g = self.g
         lc = lmax + self.btm_margin if np.isfinite(lmax) else None
 
@@ -1161,8 +1172,8 @@ class Model:
                 return groups[0], None
             return [p for group in groups for p in group], np.cumsum([len(group) for group in groups])
 
-        def reduction(group, ends, mask, keep=None):
-            if collect is None and ends is None and source_directivity is None:
+        def reduction(kind, group, ends, mask, keep=None):
+            if collect is None and ends is None and not directional:
                 return {}
             # Rows index (path, height image) in mask order.
             ids, images = np.nonzero(mask)
@@ -1170,21 +1181,34 @@ class Model:
                 ids, images = ids[keep], images[keep]
             options = {} if ends is None else dict(channel_ends=np.searchsorted(ids, ends))
             if source_directivity is not None:
-                xy = _departure_vectors(group, source)
+                xy = _endpoint_vectors(group, source)
+            if receiver is not None:
+                incoming = _endpoint_vectors(group, receiver[0], receiving=True)
+
+            def gains(pattern, vectors, heights, sl, name):
+                gain = _pattern_gains(pattern, vectors[ids[sl]], heights[images[sl]], pattern_freqs, name)
+                if len(pattern_freqs) != nf and gain.shape[-1] > 1:
+                    full = np.zeros((len(gain), nf), complex)
+                    full[:, active] = gain
+                    gain = full
+                return TC(gain)
 
             def add(sl, matrix):
                 if source_directivity is not None:
-                    gain = _source_gains(source_directivity, xy[ids[sl]], rise[images[sl]], pattern_freqs)
-                    if len(pattern_freqs) != nf and gain.shape[-1] > 1:
-                        full = np.zeros((len(gain), nf), complex)
-                        full[:, active] = gain
-                        gain = full
-                    matrix *= TC(gain)
+                    matrix *= gains(source_directivity, xy, rise, sl, "source_directivity")
+                if receiver is not None:
+                    for j, pattern in enumerate(patterns[1:]):
+                        values = matrix
+                        if pattern is not None:
+                            values = matrix * gains(pattern, incoming, -dzv, sl, "receiver_directivity")
+                        extra[kind][j] += values.sum(0)
+                    if patterns[0] is not None:
+                        matrix *= gains(patterns[0], incoming, -dzv, sl, "receiver_directivity")
                 if collect is not None:
                     for i, values in zip(ids[sl], to_np(matrix), strict=True):
                         collect(group[i], values)
 
-            if collect is not None or source_directivity is not None:
+            if collect is not None or directional:
                 options["record"] = add
             return options
 
@@ -1235,7 +1259,7 @@ class Model:
             m = L <= lmax
             gain, factors = wall_factors(C, frac, L, m)
             amp = w[:, None] * gain * zfac(frac) / L
-            parts["spec"] += phase_sum(amp[m], L[m], factors, **reduction(sp, ends, m))
+            parts["spec"] += phase_sum(amp[m], L[m], factors, **reduction("spec", sp, ends, m))
         d1, ends = select("d1")
         if d1 and not preview:
             ds = np.array([l1.length for _, l1, _ in d1])
@@ -1278,7 +1302,7 @@ class Model:
 
             gain, factors = wall_factors(C, sinb0, length, m, single)
             amp = w[:, None] * gain * zfac(sinb0) / np.sqrt(sv * spv * length)
-            parts["d1"] += phase_sum(amp[m], length[m], factors, **reduction(d1, ends, m))
+            parts["d1"] += phase_sum(amp[m], length[m], factors, **reduction("d1", d1, ends, m))
         d2, ends = select("d2")
         btm_rows = []
         if d2:
@@ -1338,7 +1362,7 @@ class Model:
                 spread = 1 / np.sqrt(x * y * z * (x + y + z))
                 if mix is not None:
                     spread *= 1 - mix[mu]
-                parts["d2"] += phase_sum(amp[mu] * spread, x + y + z, factors, **reduction(d2, ends, mu))
+                parts["d2"] += phase_sum(amp[mu] * spread, x + y + z, factors, **reduction("d2", d2, ends, mu))
             if mb.any():
                 r = w[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
                 cols = [Pz(x, m.shape)[mb] for x in (h1, h2, h3)]
@@ -1375,7 +1399,7 @@ class Model:
                 if len(sub):
                     options = dict(dtype=dt, lcut=lc, ppw=self.btm_ppw, kernel=self._accumulate,
                                    cache=cache, sound_speed=self.sound_speed, grid_hz=grid_hz,
-                                   **reduction(d2, ends, mb, keep))
+                                   **reduction("d2", d2, ends, mb, keep))
                     if remaining is not None:
                         options["face_order"] = remaining[mb][keep]
                     if ends is None and remaining is None:
@@ -1434,7 +1458,7 @@ class Model:
             parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                         ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
                                         sound_speed=self.sound_speed, grid_hz=grid_hz,
-                                        **reduction(d3, ends, m)).to(ct)
+                                        **reduction("d3", d3, ends, m)).to(ct)
         for group in (("PP",), ("PCC", "CPC", "CCP")):
             if not (self.order4 and self.btm):
                 break
@@ -1518,7 +1542,7 @@ class Model:
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                                       ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,
-                                                      **reduction(sel, ends, m)).to(ct)
+                                                      **reduction("d4", sel, ends, m)).to(ct)
         for kind, labels, anchor in (("d3", (3,), 0), ("d4", ("CT", "TC"), None)):
             sel, ends = select(kind, labels)
             if not (sel and (self.triples or self.reflected_triples) and self.btm):
@@ -1552,7 +1576,7 @@ class Model:
             parts[kind] = parts[kind] + btm3_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
                                                       ppw=self.btm_ppw, kernel=self._accumulate_triple, cache=cache,
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,
-                                                      **reduction(sel, ends, m)).to(ct)
+                                                      **reduction(kind, sel, ends, m)).to(ct)
         if self.shortest_fifth:
             for i, paths in enumerate(channels):
                 for row in paths.get("d5", ()):
@@ -1560,13 +1584,15 @@ class Model:
                     if result is None:
                         continue
                     values, keep = result
-                    if collect is not None or source_directivity is not None:
-                        reduction([row], None, keep[None, :])["record"](slice(None), values)
+                    if collect is not None or directional:
+                        reduction("d5", [row], None, keep[None, :])["record"](slice(None), values)
                     if len(channels) > 1:
                         parts["d5"][i] += values.sum(0)
                     else:
                         parts["d5"] += values.sum(0)
-        if len(channels) > 1:
+        if len(patterns) > 1:
+            parts = {key: xp.concatenate((v[None, :], extra[key])) for key, v in parts.items()}
+        if count > 1:
             values = to_np(xp.stack(list(parts.values())))
             values[..., fa < 1.0] = 0
             return dict(zip(parts, values, strict=True))

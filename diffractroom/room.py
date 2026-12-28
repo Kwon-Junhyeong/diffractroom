@@ -42,11 +42,64 @@ def _check_directivity(pattern):
         raise ValueError("source_directivity must be callable")
 
 
+def _receiver_patterns(pattern, count):
+    if pattern is None or callable(pattern):
+        return (pattern,) * count
+    if (not isinstance(pattern, (tuple, list)) or len(pattern) != count
+            or any(p is not None and not callable(p) for p in pattern)):
+        raise ValueError("receiver_directivity must be callable or give one callable or None per microphone")
+    return tuple(pattern)
+
+
+def _position_groups(mics):
+    groups = {}
+    for i, mic in enumerate(mics):
+        groups.setdefault(tuple(mic), []).append(i)
+    return list(groups.values())
+
+
 def _array_scalar(value, name):
     a = _measurement(value, name)
     if a.ndim or a.dtype.kind not in "fiu" or not np.isfinite(a):
         raise ValueError(f"{name} must be a finite number")
     return float(a)
+
+
+def cardioid(axis, *, alpha=0.5):
+    """Make a first-order pressure pattern for a microphone or source.
+
+    Parameters
+    ----------
+    axis : array_like, shape (3,)
+        Forward direction in world coordinates. The vector need not be normalized.
+    alpha : float, optional
+        Omnidirectional fraction, from 0 (figure eight) through 0.5 (cardioid)
+        to 1 (omnidirectional).
+
+    Returns
+    -------
+    callable
+        Signed pressure gain as a function of unit directions and frequencies.
+    """
+    raw = _measurement(axis, "axis")
+    if not _real_numbers(axis, raw):
+        raise ValueError("axis must contain real coordinates")
+    try:
+        v = np.asarray(raw, float)
+    except OverflowError:
+        raise ValueError("axis coordinates exceed the floating-point range") from None
+    if v.shape != (3,) or not np.isfinite(v).all() or not np.any(v):
+        raise ValueError("axis must be a nonzero finite vector with three coordinates")
+    v = v / np.max(np.abs(v))
+    v /= np.linalg.norm(v)
+    a = _array_scalar(alpha, "alpha")
+    if not 0 <= a <= 1:
+        raise ValueError("alpha must be between 0 and 1")
+
+    def pattern(directions, freqs):
+        return a + (1. - a) * np.clip(directions @ v, -1., 1.)
+
+    return pattern
 
 
 def _half_step(value):
@@ -268,6 +321,7 @@ class _RIRPlan(NamedTuple):
     dtype: object
     channel_batch: int
     source_directivity: object
+    receiver_directivity: object = None
 
     @staticmethod
     def band(nfft, fs, fmin, fmax):
@@ -804,7 +858,7 @@ class Room:
         return p
 
     def _grid_pattern(self, pattern):
-        """Pass world directions to the source pattern when tracing in the grid frame."""
+        """Evaluate the pattern in world coordinates while tracing in the grid frame."""
         if pattern is None or self._rotation is None:
             return pattern
 
@@ -1288,7 +1342,8 @@ class Room:
         self._check_limit(limit)
         return self.prepare(source, array, lmax=lmax)._group(limit)
 
-    def path_transfers(self, source, array, freqs, *, lmax=None, limit=None, dtype=None, source_directivity=None):
+    def path_transfers(self, source, array, freqs, *, lmax=None, limit=None, dtype=None, source_directivity=None,
+                       receiver_directivity=None):
         """Resolve the complex transfer function of one array into individual paths.
 
         Parameters
@@ -1307,6 +1362,8 @@ class Room:
             Computation precision as in `transfer`.
         source_directivity : callable, optional
             Directional pressure gain as in `transfer`.
+        receiver_directivity : callable or sequence, optional
+            Microphone gains as in `transfer`.
 
         Returns
         -------
@@ -1330,7 +1387,7 @@ class Room:
         f, lm = self._transfer_params(freqs, lmax, dtype)
         self._check_limit(limit)
         _check_directivity(source_directivity)
-        return self.prepare(source, array, lmax=lm)._group(limit, f, dtype, source_directivity)
+        return self.prepare(source, array, lmax=lm)._group(limit, f, dtype, source_directivity, receiver_directivity)
 
     def prepare(self, source, array, *, lmax=None, reuse=False):
         """Find paths once for repeated frequency sweeps.
@@ -1352,7 +1409,7 @@ class Room:
         -------
         PreparedPaths
             Paths for a fixed room, source, array and length limit. Positions are copied.
-            Coincident microphones share the path search and frequency response.
+            Coincident microphones share the path search and edge integrals.
             Prepare again after changing the scene.
 
         Raises
@@ -1379,8 +1436,9 @@ class Room:
         prepared._reuse = bool(reuse)
         return prepared
 
-    def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype, source_directivity):
+    def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype, source_directivity, receiver_directivity):
         source_directivity = self._grid_pattern(source_directivity)
+        patterns = _receiver_patterns(receiver_directivity, len(mics))
         groups = {}
         plans = []
         for i, (m, paths) in enumerate(zip(mics, paths_by_mic, strict=True)):
@@ -1411,7 +1469,7 @@ class Room:
                                delay=length / self.sound_speed, points=points))
             if f is not None:
                 result[-1]["transfer"] = response
-        for m, paths, targets in plans:
+        for i, (m, paths, targets) in enumerate(plans):
             if not targets:
                 continue
 
@@ -1422,7 +1480,8 @@ class Room:
 
             with self._lock:
                 self.model.transfer(f, s, m, paths, lmax=lm, dtype=dtype, collect=collect,
-                                    source_directivity=source_directivity)
+                                    source_directivity=source_directivity,
+                                    receiver_directivity=self._grid_pattern(patterns[i]))
             for dest in targets.values():
                 dest[f < 1] = 0
         return result
@@ -1636,13 +1695,25 @@ class Room:
         return mics, centre, max(0.1, radius + 1e-9)
 
     def _array_transfer(self, s, arr, freqs, lmax, dtype, channel_batch=1, source_directivity=None,
-                        receiver_legs=None):
+                        receiver_legs=None, receiver_directivity=None):
         lmax = self._inclusive_limit(lmax)
         source_directivity = self._grid_pattern(source_directivity)
         mics, centre, slack = self._array_frame(s, arr)
         cut = lmax if math.isfinite(lmax) else None
         out = {k: np.empty((len(arr), len(freqs)), complex) for k in self.model.components}
         with self._lock:
+            if receiver_directivity is not None:
+                patterns = _receiver_patterns(receiver_directivity, len(mics))
+                for rows in _position_groups(mics):
+                    mic = mics[rows[0]]
+                    paths = self.model.paths(s[:2], mic[:2], near=centre, slack=slack, lmax=cut, max_len=cut,
+                                             receiver_legs=receiver_legs)
+                    receiver = mic, tuple(self._grid_pattern(patterns[j]) for j in rows)
+                    parts = self.model._transfer_channels(freqs, s, mic[2], (paths,), lmax, dtype,
+                                                          source_directivity=source_directivity, receiver=receiver)
+                    for k in out:
+                        out[k][rows] = parts[k]
+                return out
             for sl in _channel_groups(mics, channel_batch):
                 paths = tuple(self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut,
                                                receiver_legs=receiver_legs)
@@ -1654,7 +1725,7 @@ class Room:
         return out
 
     def transfer(self, source, arrays, freqs, lmax=None, components=False, dtype=None, *, channel_batch=1,
-                 source_directivity=None):
+                 source_directivity=None, receiver_directivity=None):
         """Transfer functions from the source to the microphones of one or more arrays.
 
         Parameters
@@ -1685,6 +1756,12 @@ class Room:
             a scalar, one value per direction (N,) or an array of shape (N, 1), (1, F)
             or (N, F). The default is omnidirectional. Each floor and ceiling image has
             its own direction. Edge integrals use the stationary path direction.
+        receiver_directivity : callable or sequence, optional
+            Same gain convention, with directions pointing from the microphone
+            toward the last interaction or source. Pass one pattern for the array
+            or one callable or None per channel. The same order applies to each
+            array. Positions are processed separately, with coincident channels
+            sharing the edge integrals.
 
         Returns
         -------
@@ -1708,7 +1785,8 @@ class Room:
         _check_directivity(source_directivity)
         res = []
         for arr in arrs:
-            parts = self._array_transfer(s, arr, f, lm, dtype, channel_batch, source_directivity)
+            parts = self._array_transfer(s, arr, f, lm, dtype, channel_batch, source_directivity,
+                                         receiver_directivity=receiver_directivity)
             res.append(parts if components else sum(parts.values()))
         return res[0] if single else res
 
@@ -1721,7 +1799,7 @@ class Room:
         return f, lm
 
     def transfer_grid(self, source, x, y, z, freqs, *, lmax=None, components=False, dtype=None, channel_batch=1,
-                      source_directivity=None):
+                      source_directivity=None, receiver_directivity=None):
         """Sample the complex transfer function on a horizontal grid.
 
         Parameters
@@ -1745,6 +1823,8 @@ class Room:
             Maximum valid points from one grid row to evaluate together.
         source_directivity : callable, optional
             Directional pressure gain as in `transfer`.
+        receiver_directivity : callable, optional
+            A single microphone pattern shared by all points.
 
         Returns
         -------
@@ -1764,6 +1844,8 @@ class Room:
         f, lm = self._transfer_params(freqs, lmax, dtype)
         channel_batch = _batch_size(channel_batch)
         _check_directivity(source_directivity)
+        if receiver_directivity is not None and not callable(receiver_directivity):
+            raise ValueError("receiver_directivity must be callable for a grid")
         x, y = _grid_axis(x, "x"), _grid_axis(y, "y")
         if np.ndim(z) or not _real_numbers(z, np.asarray(z)) or _positive("z", z) >= self.height:
             raise ValueError("z must lie between the floor and the ceiling")
@@ -1776,7 +1858,8 @@ class Room:
             valid = self._free_mask(grid) & ~self._coincident(grid, s)
             if not valid.any():
                 continue
-            parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype, channel_batch, source_directivity)
+            parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype, channel_batch, source_directivity,
+                                         receiver_directivity=receiver_directivity)
             if components:
                 for k in keys:
                     grids[k][j, valid] = parts[k]
@@ -1801,7 +1884,7 @@ class Room:
 
     def rir(self, source, arrays, fs=16000, duration=0.1, fmax=None, fmin=100.0, tail=False, t_join=None,
             fade=0.01, seed=None, lmax=None, components=False, dtype=None, *, return_paths=False, channel_batch=1,
-            source_directivity=None):
+            source_directivity=None, receiver_directivity=None):
         """Impulse responses from the source to the microphones of one or more arrays.
 
         The deterministic early part holds the paths up to lmax, computed up to fmax with a raised-cosine roll-off
@@ -1851,6 +1934,8 @@ class Room:
             Maximum consecutive microphones at the same height per batch, as in Room.transfer.
         source_directivity : callable, optional
             Directional pressure gain as in Room.transfer. Applies to early paths only.
+        receiver_directivity : callable or sequence, optional
+            Microphone gains as in Room.transfer. The diffuse tail is omnidirectional.
             The diffuse tail is unchanged.
 
         Returns
@@ -1878,7 +1963,8 @@ class Room:
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
         plan = self._rir_plan(fs, duration, tail, fmin=fmin, fmax=fmax, lmax=lmax, dtype=dtype,
-                              channel_batch=channel_batch, source_directivity=source_directivity)
+                              channel_batch=channel_batch, source_directivity=source_directivity,
+                              receiver_directivity=receiver_directivity)
         out, prepared = [], []
         for arr in arrs:
             paths = self.prepare(source, arr, lmax=plan.lmax) if return_paths else None
@@ -1902,7 +1988,7 @@ class Room:
         return _positive("lmax", lmax, inf=True)
 
     def _rir_plan(self, fs, duration, tail, *, fmax=None, fmin=100., lmax=None, dtype=None, channel_batch=1,
-                  source_directivity=None):
+                  source_directivity=None, receiver_directivity=None):
         _check_directivity(source_directivity)
         self.model._check_dtype(dtype)
         _positive("fs", fs)
@@ -1931,9 +2017,12 @@ class Room:
         channel_batch = _batch_size(channel_batch)
         nfft = self._rir_nfft(n, fs, lm)
         fb, roll = _RIRPlan.band(nfft, fs, fmin, fmax)
-        return _RIRPlan(fs, n, lm, fmin, fmax, nfft, fb, roll, dtype, channel_batch, source_directivity)
+        return _RIRPlan(fs, n, lm, fmin, fmax, nfft, fb, roll, dtype, channel_batch, source_directivity,
+                        receiver_directivity)
 
     def _early(self, s, arr, plan, components=False, paths=None, receiver_legs=None):
+        if plan.receiver_directivity is not None:
+            plan = plan._replace(receiver_directivity=_receiver_patterns(plan.receiver_directivity, len(arr)))
         if self.model.mz is not None or self._rir_nfft(plan.n, plan.fs, plan.lmax, self.height) == plan.nfft:
             return self._early_block(s, arr, plan, components, paths, receiver_legs)
 
@@ -1949,6 +2038,8 @@ class Room:
             if paths is not None:
                 subset = PreparedPaths(self, s, paths._mics[sl], paths._paths[sl], paths._lmax, paths._seconds)
             group = plan.with_padding(sizes[start])
+            if group.receiver_directivity is not None:
+                group = group._replace(receiver_directivity=group.receiver_directivity[sl])
             blocks.append(self._early_block(s, MicArray(arr.positions[sl]), group, components, subset, receiver_legs))
         if components:
             return {k: np.concatenate([b[k] for b in blocks]) for k in self.model.components}
@@ -1960,10 +2051,11 @@ class Room:
                           f"Increase duration or set fmax above {plan.fs / plan.nfft:.8g} Hz.", stacklevel=4)
         if paths is None:
             parts = self._array_transfer(s, arr, plan.freqs, plan.lmax, plan.dtype, plan.channel_batch,
-                                         plan.source_directivity, receiver_legs)
+                                         plan.source_directivity, receiver_legs, plan.receiver_directivity)
         elif len(plan.freqs):
             parts = paths.transfer(plan.freqs, components=True, dtype=plan.dtype, channel_batch=plan.channel_batch,
-                                   source_directivity=plan.source_directivity)
+                                   source_directivity=plan.source_directivity,
+                                   receiver_directivity=plan.receiver_directivity)
         else:
             parts = {key: np.empty((len(arr), 0), complex) for key in self.model.components}
         if components:
@@ -2068,6 +2160,8 @@ class Room:
         arr = MicArray(receivers.positions if isinstance(receivers, MicArray) else receivers)
         arr.positions = arr.positions.copy()
         plan = self._rir_plan(fs, duration, tail, **kwargs)
+        if plan.receiver_directivity is not None:
+            plan = plan._replace(receiver_directivity=_receiver_patterns(plan.receiver_directivity, len(arr)))
         seeds = [seed] * len(src)
         if tail and not (seed is None or isinstance(seed, np.random.Generator)):
             ss = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
@@ -2129,7 +2223,7 @@ class Room:
             raise ValueError("signals must contain finite real samples")
         positions = receivers.positions if isinstance(receivers, MicArray) else receivers
         custom_rirs = getattr(self.rirs, "__func__", None) is not Room._default_rirs
-        if custom_rirs or kwargs.get("source_directivity") is not None:
+        if custom_rirs or any(kwargs.get(k) is not None for k in ("source_directivity", "receiver_directivity")):
             # Keep callback evaluation and custom rirs implementations ahead of mixing.
             h = self.rirs(src, positions, fs=fs, duration=duration, **kwargs)
             if len(h) != len(tracks):
@@ -2184,9 +2278,9 @@ class PreparedPaths:
         self._lmax = lmax
         self._seconds = seconds
 
-    def _group(self, limit, f=None, dtype=None, source_directivity=None):
+    def _group(self, limit, f=None, dtype=None, source_directivity=None, receiver_directivity=None):
         return self._room._group_paths(self._source, self._mics, self._paths, self._lmax, limit, f, dtype,
-                                       source_directivity)
+                                       source_directivity, receiver_directivity)
 
     def array_paths(self, *, limit=None):
         """Recover array geometry without repeating the path search.
@@ -2209,7 +2303,7 @@ class PreparedPaths:
         self._room._check_limit(limit)
         return self._group(limit)
 
-    def path_transfers(self, freqs, *, limit=None, dtype=None, source_directivity=None):
+    def path_transfers(self, freqs, *, limit=None, dtype=None, source_directivity=None, receiver_directivity=None):
         """Resolve a frequency sweep into paths as in Room.path_transfers.
 
         Parameters
@@ -2222,6 +2316,8 @@ class PreparedPaths:
             Computation precision as in Room.transfer.
         source_directivity : callable, optional
             Directional pressure gain as in Room.transfer.
+        receiver_directivity : callable or sequence, optional
+            Microphone gains as in Room.transfer.
 
         Returns
         -------
@@ -2237,22 +2333,20 @@ class PreparedPaths:
         f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
         self._room._check_limit(limit)
         _check_directivity(source_directivity)
-        return self._group(limit, f, dtype, source_directivity)
+        return self._group(limit, f, dtype, source_directivity, receiver_directivity)
 
     @cached_property
     def _distinct(self):
         """Group channels at identical positions without changing the array centre used for path search."""
         if len(self._mics) == 1:
             return None
-        groups = {}
-        for i, mic in enumerate(self._mics):
-            groups.setdefault(tuple(mic), []).append(i)
+        groups = _position_groups(self._mics)
         if len(groups) == len(self._mics):
             return None
-        first = [rows[0] for rows in groups.values()]
+        first = [rows[0] for rows in groups]
         unique = PreparedPaths(self._room, self._source, self._mics[first], [self._paths[i] for i in first],
                                self._lmax, self._seconds)
-        return unique, list(groups.values())
+        return unique, groups
 
     def _preview(self, group, peak, dtype, stats):
         stats.bin_bytes = 0
@@ -2317,7 +2411,7 @@ class PreparedPaths:
                     output_bytes=size, integration=stats.grids, bin_cache_bytes=bin_bytes)
 
     def transfer(self, freqs, *, components=False, dtype=None, block_size=None, profile=False, cache_bytes=32 << 20,
-                 channel_batch=1, source_directivity=None):
+                 channel_batch=1, source_directivity=None, receiver_directivity=None):
         """Evaluate the stored paths at new frequencies.
 
         Parameters
@@ -2344,6 +2438,8 @@ class PreparedPaths:
             Maximum consecutive microphones at the same height per batch, as in Room.transfer.
         source_directivity : callable, optional
             Directional pressure gain as in Room.transfer. The pattern may change between sweeps.
+        receiver_directivity : callable or sequence, optional
+            Microphone gains as in Room.transfer. Changing the patterns preserves cached integrals.
 
         Returns
         -------
@@ -2363,6 +2459,10 @@ class PreparedPaths:
         """
         f, _ = self._room._transfer_params(freqs, self._lmax, dtype)
         _check_directivity(source_directivity)
+        patterns = None
+        if receiver_directivity is not None:
+            patterns = tuple(self._room._grid_pattern(p)
+                             for p in _receiver_patterns(receiver_directivity, len(self._mics)))
         channel_batch = _batch_size(channel_batch)
         if block_size is None:
             block_size = len(f)
@@ -2380,7 +2480,8 @@ class PreparedPaths:
                 if cache is not None:
                     cache.hits = cache.face_hits = 0
                     cache.peak = cache.size
-                return self._sweep(f, components, dtype, block_size, profile, cache, channel_batch, source_directivity)
+                return self._sweep(f, components, dtype, block_size, profile, cache, channel_batch,
+                                   source_directivity, patterns)
         cache = None
         if block_size < len(f) and cache_bytes and (self._room.model.btm or self._room.model.xi is not None):
             active = f >= 1.
@@ -2388,15 +2489,16 @@ class PreparedPaths:
             last = len(f) - 1 - int(active[::-1].argmax())
             if active[first] and first // block_size != last // block_size:
                 cache = _BinCache(int(cache_bytes))
-        return self._sweep(f, components, dtype, block_size, profile, cache, channel_batch, source_directivity)
+        return self._sweep(f, components, dtype, block_size, profile, cache, channel_batch, source_directivity, patterns)
 
-    def _sweep(self, f, components, dtype, block_size, profile, cache, channel_batch, source_directivity):
+    def _sweep(self, f, components, dtype, block_size, profile, cache, channel_batch, source_directivity, patterns):
         if profile:
             stats = _IntegrationStats()
             token = _integration_stats.set(stats)
             start = perf_counter()
         try:
-            result = self._evaluate(f, components, dtype, int(block_size), cache, channel_batch, source_directivity)
+            result = self._evaluate(f, components, dtype, int(block_size), cache, channel_batch,
+                                    source_directivity, patterns)
         finally:
             if profile:
                 _integration_stats.reset(token)
@@ -2445,7 +2547,7 @@ class PreparedPaths:
                         continue
                 yield batch
 
-    def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity):
+    def _evaluate(self, f, components, dtype, block_size, cache, channel_batch, source_directivity, patterns):
         source_directivity = self._room._grid_pattern(source_directivity)
         shape = (len(self._mics), len(f))
         keys = self._room.model.components
@@ -2453,6 +2555,8 @@ class PreparedPaths:
         peak = f.max()
         stats = _integration_stats.get()
         unique, channels = self._distinct or (self, None)
+        if patterns is not None:
+            channel_batch = 1
         for i in unique._sweep_groups(peak, dtype, cache, channel_batch):
             if stats is not None:
                 stats.batches += 1
@@ -2460,6 +2564,10 @@ class PreparedPaths:
             paths = tuple(unique._paths[i])
             if channels is not None:
                 targets = channels[i]
+            receiver = None
+            if patterns is not None:
+                indices = targets[0] if channels is not None else [i.start]
+                receiver = mic, tuple(patterns[j] for j in indices)
             if cache is not None and not self._reuse:
                 cache.clear()
             for start in range(0, len(f), block_size):
@@ -2468,13 +2576,15 @@ class PreparedPaths:
                 with self._room._lock:
                     parts = self._room.model._transfer_channels(block, self._source, mic[2], paths, self._lmax, dtype,
                                                                 cache=cache, source_directivity=source_directivity,
-                                                                grid_hz=peak)
+                                                                grid_hz=peak, receiver=receiver)
                 if components:
                     outputs = ((result[k], parts[k]) for k in keys)
                 else:
                     outputs = ((result, sum(parts.values())),)
                 for out, values in outputs:
-                    if channels is None:
+                    if receiver is not None:
+                        out[indices, sl] = values
+                    elif channels is None:
                         out[i, sl] = values
                     else:
                         for rows, value in zip(targets, values.reshape(-1, len(block)), strict=True):

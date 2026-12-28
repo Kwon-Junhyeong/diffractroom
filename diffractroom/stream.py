@@ -15,7 +15,7 @@ from ._stream_grid import (ResponseGrid, _Grid, _GridProgress, _GridWindow, _rec
                            _copy_overlap, _covers, _grid_axis, _grid_sample, _grid_weights, _in_grid, _near_first,
                            _shared_indices, _arrival_window, _delay_kernel, _mix_rows, _TAPS)
 from .floorplan import _whole
-from .room import MicArray, _batch_size, _check_directivity, _measurement, _mic_input, _positive
+from .room import MicArray, _batch_size, _check_directivity, _measurement, _mic_input, _positive, _receiver_patterns
 
 _Response = namedtuple("_Response", "h source microphones paths delays interpolated grid token recording_indices weights",
                        defaults=(None, False, None, None, None, None))
@@ -526,7 +526,8 @@ class Auralizer:
         Without a matching segment the usual update policy applies.
     **rir_kw
         Arguments of `Room.rir` except components and return_paths. A source_directivity
-        function sets the default for simulated sources. Keep each function fixed while responses are cached.
+        function sets the default for simulated sources. Receiver patterns have fixed
+        world directions. Keep each function fixed while responses are cached.
 
     Attributes
     ----------
@@ -590,6 +591,8 @@ class Auralizer:
         self._mix_shape = None
         self.room, self.fs, self.duration, self.tol = room, int(fs), float(duration), float(tol)
         self.n_rir = round(samples)
+        if isinstance(rir_kw.get("receiver_directivity"), list):
+            rir_kw["receiver_directivity"] = tuple(rir_kw["receiver_directivity"])
         self.rir_kw = rir_kw
         self.cache_size = int(cache)
         self.computed = 0
@@ -628,6 +631,7 @@ class Auralizer:
         if self._mics is not None and p.shape != self._mics.shape:
             raise ValueError("the number of microphones cannot change")
         if self._mics is None:
+            _receiver_patterns(self.rir_kw.get("receiver_directivity"), len(p))
             _check_channels(self._src.values(), len(p))
         self._mics = p.copy()
         dtype = dtype if dtype.kind == "f" and dtype.itemsize < 8 else self._mics.dtype
@@ -2056,7 +2060,7 @@ class Auralizer:
     def _arrival_delays(self, pos, mics, h, pattern):
         # A directional null can silence a channel even when its path exists.
         silent = ~np.any(h, axis=1)
-        if silent.any() and pattern.function is None:
+        if silent.any() and pattern.function is None and self.rir_kw.get("receiver_directivity") is None:
             return None
         limit = self.room._rir_limit(self.duration, self.rir_kw.get("lmax"))
         delays = np.empty(len(mics))

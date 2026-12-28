@@ -913,11 +913,16 @@ def test_directional_grids_and_replacement(moving_source):
 
 
 @pytest.mark.parametrize("moving_source", [False, True])
-def test_route_with_one_microphone_in_a_source_null(moving_source):
+@pytest.mark.parametrize("receiving", [False, True])
+def test_route_with_one_microphone_in_a_null(moving_source, receiving):
     r = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
     source = np.array([3., 3., 1.])
     mics = np.array([[4., 3., 1.], [2., 3., 1.]])
-    kw = dict(fs=FS, duration=.02, fmax=1500., lmax=1.5, source_directivity=lambda d, f: (1 + d[:, 0]) / 2)
+    kw = dict(fs=FS, duration=.02, fmax=1500., lmax=1.5)
+    if receiving:
+        kw["receiver_directivity"] = lambda d, f: (1 - d[:, 0]) / 2
+    else:
+        kw["source_directivity"] = lambda d, f: (1 + d[:, 0]) / 2
     shift = np.array([.025, 0., 0.])
     poses = [source + i * shift if moving_source else mics - i * shift for i in range(3)]
     with Auralizer(r, **kw, interpolate=True, tol=.1) as a:

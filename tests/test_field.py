@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from diffractroom import C_SOUND, MicArray, Room
+from diffractroom import C_SOUND, MicArray, Room, cardioid
 from examples.scenes import door_grid
 
 
@@ -534,6 +534,127 @@ def test_source_directivity_at_first_leg(backend):
         h = paths.transfer(f, source_directivity=pattern, channel_batch=batch, block_size=2)
         np.testing.assert_allclose(h, expected, atol=1e-12, rtol=1e-9)
     np.testing.assert_allclose(paths.transfer(f), sum(p["transfer"] for p in full), atol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_coincident_microphones_with_different_axes(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    options = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(np.zeros((8, 8)), cell=1., height=8., backend=backend, device="cpu", use_numba=False,
+                floor_ceiling_order=None, max_reflections=0, **options)
+    source = [1., 1., .5]
+    mics = np.tile([4., 4., 1.5], (5, 1))
+    f = np.array([500., 0., 700., 500.])
+    axes = np.deg2rad([0., 45., 90., 135., 180.])
+    patterns = [cardioid([np.cos(a), np.sin(a), 0.]) for a in axes]
+    gains = .5 - 1.5 * (np.cos(axes) + np.sin(axes)) / np.sqrt(19.)
+    distance = np.sqrt(19.)
+    ref = gains[:, None] * np.exp(-2j * np.pi * distance * f / C_SOUND) / distance
+    ref[:, 1] = 0
+    opts = dict(lmax=5., receiver_directivity=patterns, channel_batch=5)
+    np.testing.assert_allclose(room.transfer(source, mics, f, **opts), ref, atol=1e-13)
+    p = room.prepare(source, mics, lmax=5.)
+    for block in (1, 3, 4):
+        values = p.transfer(f, receiver_directivity=patterns, block_size=block, channel_batch=3)
+        np.testing.assert_allclose(values, ref, atol=1e-13)
+    assert not p.transfer([0.], receiver_directivity=patterns).any()
+    ir, paths = room.rir(source, mics, return_paths=True, fmax=2000, **opts)
+    ref_ir = room.rir(source, mics[:1], lmax=5., fmax=2000)
+    np.testing.assert_allclose(ir, ref_ir * gains[:, None], atol=1e-13)
+    np.testing.assert_allclose(room.rirs([source], mics, fmax=2000, **opts)[0], ir, atol=1e-13)
+    np.testing.assert_allclose(paths.transfer(f, receiver_directivity=patterns[::-1]), ref[::-1], atol=1e-13)
+
+
+def test_microphone_direction_at_each_height_image():
+    room = Room(np.zeros((10, 10)), cell=1., height=3., max_reflections=0, floor_ceiling_order=1,
+                backend="numpy", double_diffraction="utd", use_numba=False)
+    source = np.array([5., 5., 1.])
+    mics = np.array([[5., 5., 1.5], [6., 5., 1.5]])
+    f = np.array([0., 330., 770.])
+
+    def pattern(d, hz):
+        assert (hz >= 1.).all()
+        return (1 + d[:, 2:3] + .2 * d[:, :1]) * (1 + .2j * hz / 1000)
+
+    expected = np.zeros((2, len(f)), complex)
+    for z in [1., -1., 5., -5., 7., -7., 11.]:
+        v = np.array([5., 5., z]) - mics
+        length = np.linalg.norm(v, axis=1)[:, None]
+        expected[:, 1:] += pattern(v / length, f[1:]) * np.exp(-2j * np.pi * f[1:] * length / C_SOUND) / length
+    options = dict(receiver_directivity=pattern, lmax=12.)
+    np.testing.assert_allclose(room.transfer(source, mics, f, **options), expected, atol=1e-13)
+    np.testing.assert_allclose(room.transfer_grid(source, [5., 6.], [5.], 1.5, f, **options)[0], expected, atol=1e-13)
+    row, = room.path_transfers(source, mics, f, **options)
+    np.testing.assert_allclose(row["transfer"], expected, atol=1e-13)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_both_patterns_at_doorway(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    options = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(door_grid(), height=40., yaw=.7, device="cpu", backend=backend, use_numba=False,
+                xi=18., btm_span=.25, **options)
+    source = room.to_world([4.5, 4.5, 20.])
+    mics = room.to_world([[6.775, 7.6, 20.], [6.75, 7.5, 20.], [6.775, 7.6, 20.]])
+    f = np.array([500., 0., 250., 500.])
+    paths = room.prepare(source, mics, lmax=12., reuse=True)
+    send = cardioid([1., 0., 0.], alpha=.7)
+    receive = [cardioid([0., -1., 0.], alpha=0.), None, lambda d, hz: d[:, :1] - .3j * hz / 500.]
+    opts = dict(source_directivity=send, receiver_directivity=receive)
+    plain = paths.path_transfers(f)
+    rows = paths.path_transfers(f, **opts)
+    assert any(p["kind"] == "d2" for p in rows)
+    assert any(p["events"][-1][0] == "wall" for p in rows if p["events"])
+    expected = np.zeros((len(mics), len(f)), complex)
+    for p, row in zip(plain, rows, strict=True):
+        for i in np.flatnonzero(p["present"]):
+            pts = p["points"][i]
+            u, v = pts[1] - pts[0], pts[-2] - pts[-1]
+            tx = send((u / np.linalg.norm(u))[None], f)
+            rx = 1 if receive[i] is None else receive[i]((v / np.linalg.norm(v))[None], f)
+            target = (tx * rx * p["transfer"][i]).ravel()
+            np.testing.assert_allclose(row["transfer"][i], target, atol=1e-12)
+            expected[i] += target
+    for block in (2, 4):
+        actual, stats = paths.transfer(f, **opts, channel_batch=3, block_size=block, profile=True)
+        np.testing.assert_allclose(actual, expected, atol=1e-12)
+        assert stats["channel_batches"] == 2
+    np.testing.assert_allclose(room.transfer(source, mics, f, lmax=12., **opts), expected, atol=1e-12)
+    rotated = paths.transfer(f, source_directivity=send, receiver_directivity=receive[::-1])
+    np.testing.assert_allclose(rotated, expected[::-1], atol=1e-12)
+
+
+def test_receiver_pattern_inputs():
+    room = Room(np.zeros((8, 8)), cell=1., backend="numpy", double_diffraction="utd", use_numba=False)
+    p = room.prepare([3., 3., 1.], [[4., 3., 1.], [2., 3., 1.]], lmax=1.5)
+    for axis in ([0, 0, 0], [1, 1], [1, np.nan, 0], [True, 0, 1], ["1", "0", "0"], [10**350, 0, 0]):
+        with pytest.raises(ValueError, match="axis"):
+            cardioid(axis)
+    for alpha in (-.1, 1.1, np.inf, True):
+        with pytest.raises(ValueError, match="alpha"):
+            cardioid([1, 0, 0], alpha=alpha)
+    for bad in ([], [None], [None, 2], lambda d, f: np.nan, lambda d, f: np.ones((3, 3))):
+        with pytest.raises(ValueError, match="receiver_directivity"):
+            p.transfer([500.], receiver_directivity=bad)
+
+
+def test_fixed_microphone_patterns_across_sources():
+    room = Room(np.zeros((8, 8)), cell=1., xi=18., backend="numpy", double_diffraction="utd", use_numba=False)
+    sources = [(3., 3., 1.)] * 2
+    mics = [(4., 3., 1.)] * 2
+    patterns = [cardioid([1., 0., 0.]), None]
+    kwargs = dict(fmax=2000, lmax=1.5, receiver_directivity=patterns)
+    response = room.iter_rirs(sources, mics, **kwargs)
+    h = next(response)
+    assert not h[0].any() and h[1].any()
+    patterns.reverse()
+    np.testing.assert_array_equal(next(response), h)
+    seed = np.random.SeedSequence(42)
+    with pytest.raises(ValueError, match="receiver_directivity"):
+        room.iter_rirs(sources, mics[:1], seed=seed, tail=True, **kwargs)
+    assert seed.n_children_spawned == 0
 
 
 def test_source_directivity_response_and_input():
