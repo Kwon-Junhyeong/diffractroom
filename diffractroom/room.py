@@ -398,6 +398,11 @@ class Room:
         (``double_diffraction="utd"``).
     use_numba : bool, optional
         Compiled path search and response grid interpolation. Enabled by default when Numba is installed.
+    shortest_only : bool, optional
+        Use one shortest path in the floor plan per microphone. This skips wall
+        reflections and other routes. Floor and ceiling images still follow
+        floor_ceiling_order. A route outside the chosen diffraction model gives
+        no early signal. Check first_arrivals before using the response.
     blend_shadow_boundaries : bool, optional
         In hybrid mode, use UTD near a shadow boundary to reduce abrupt changes
         as a single diffraction path appears or disappears. Default False.
@@ -446,7 +451,7 @@ class Room:
                  backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
                  wall_reflection="plane", match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
                  blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None, tail_sampling="cell",
-                 **params):
+                 shortest_only=False, **params):
         if not isinstance(tail_sampling, str) or tail_sampling not in ("cell", "bilinear"):
             raise ValueError("tail_sampling must be 'cell' or 'bilinear'")
         self.tail_sampling = tail_sampling
@@ -483,7 +488,7 @@ class Room:
             warnings.warn(f"Path search may be slow with {len(self.geometry.corners)} diffraction edges. "
                           "Check narrow passages before reducing the grid resolution.", stacklevel=2)
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
-                           floor_xi=floor_xi, ceiling_xi=ceiling_xi,
+                           floor_xi=floor_xi, ceiling_xi=ceiling_xi, shortest_only=shortest_only,
                            btm_kernel=btm_kernel, sound_speed=sound_speed, wall_reflection=wall_reflection,
                            match_reflection_order=match_reflection_order, reflected_triples=reflected_triples,
                            btm_grid_hz=btm_grid_hz, blend_shadow_boundaries=blend_shadow_boundaries,
@@ -1527,7 +1532,8 @@ class Room:
         cut = limit if math.isfinite(limit) else None
         with self._lock:
             return tuple(tuple((leg.walls, leg.weight)
-                               for leg in self.model.pf.legs(s[:2], m[:2], max_len=cut)
+                               for leg in self.model.pf.legs(s[:2], m[:2], max_len=cut,
+                                                            max_order=0 if self.model.shortest_only else None)
                                if np.hypot(leg.length, m[2] - s[2]) <= limit)
                          for m in self.to_grid(microphones))
 

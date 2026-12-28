@@ -269,6 +269,8 @@ class Model:
         Speed of sound in m/s, default 343.
     shortest_fifth : bool, optional
         Include the shortest path when it has five bends. Requires BTM.
+    shortest_only : bool, optional
+        Use one shortest plan route per microphone, retaining the height images.
 
     Raises
     ------
@@ -283,7 +285,10 @@ class Model:
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
                  btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane",
                  match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
-                 blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None):
+                 blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None, shortest_only=False):
+        if not isinstance(shortest_only, (bool, np.bool_)):
+            raise ValueError("shortest_only must be a boolean")
+        self.shortest_only = bool(shortest_only)
         if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
             raise ValueError("wall_reflection must be 'plane' or 'spherical'")
         self.wall_reflection = wall_reflection
@@ -364,6 +369,7 @@ class Model:
         self.blend_shadow_boundaries = False
         self.match_reflection_order = False
         self.reflected_triples = False
+        self.shortest_only = False
         self.floor_xi = self.ceiling_xi = state["xi"]
         self.__dict__.update(state)
         self._configure_integrals()
@@ -646,18 +652,77 @@ class Model:
         A, B = self.g.corners[ca], self.g.corners[cb]
         return bool(not lm.walls and A.faces & B.faces)
 
-    def _shortest_fifth(self, src, rec, limit):
-        length, chain = self.g.shortest_path(src, rec, use_numba=self.pf.use_numba)
-        if chain is None or len(chain) != 5 or length > limit:
-            return []
+    def _chain_legs(self, src, rec, chain, limit):
         points = [src, *(self.g.corners[i].pos for i in chain), rec]
         legs = []
         for a, b in zip(points, points[1:]):
             direct = self.pf.legs(a, b, max_order=0, max_len=limit)
-            if not direct or not direct[0].length:
-                return []
+            if not direct or (chain and not direct[0].length):
+                return None
             legs.append(direct[0])
-        return [(5, tuple(chain), tuple(legs))]
+        return tuple(legs)
+
+    def _chain_pattern(self, ids, legs):
+        """Choose the edge groups for one unreflected third- or fourth-order path."""
+        far = [self._far(leg) for leg in legs[1:-1]]
+        face = [self.shares_face(a, b, leg) for a, b, leg in zip(ids, ids[1:], legs[1:-1])]
+        pair = [shared or (self.pairs != "face" and not distant) for shared, distant in zip(face, far)]
+        if len(ids) == 3:
+            if self.triples and not any(far):
+                return 3
+            layouts = ((2, (0,), self._separates(legs[2], legs[1])),
+                       (1, (1,), self._separates(legs[1], legs[2])))
+        else:
+            if self.triples and self.order3 and far == [True, False, False]:
+                return "CT"
+            if self.triples and self.order3 and far == [False, False, True]:
+                return "TC"
+            layouts = (("PP", (0, 2), self._separates(legs[2], legs[1], legs[3])),
+                       ("PCC", (0,), far[2] and self._separates(legs[2], legs[1])),
+                       ("CPC", (1,), far[0] and far[2]),
+                       ("CCP", (2,), far[0] and self._separates(legs[2], legs[3])))
+        # The full search visits shared faces first, then other pairs in corner order.
+        choices = []
+        for kind, indices, separated in layouts:
+            if separated and all(pair[i] for i in indices):
+                i = indices[0]
+                choices.append(((not face[i], ids[i:i + 2]), kind, sum(legs[j + 1].length for j in indices)))
+        best, cost = None, math.inf
+        for _, kind, value in sorted(choices, key=lambda x: x[0]):
+            if value < cost - 1e-12:
+                best, cost = kind, value
+        return best
+
+    def shortest_paths(self, src, rec, limit, route=None):
+        """Return the model contribution of one shortest plan route, without wall images."""
+        out = {kind: [] for kind in self.components}
+        length, chain = route if route is not None else self.g.shortest_path(src, rec, use_numba=self.pf.use_numba)
+        if chain is None or length > limit:
+            return out
+        n = len(chain)
+        if (n > 5 or (n == 5 and not self.shortest_fifth) or (n == 4 and not self.order4)
+                or (n == 3 and not self.order3) or (n > 2 and not self.btm)):
+            return out
+        legs = self._chain_legs(src, rec, chain, limit)
+        if legs is None or sum(leg.length for leg in legs) > limit:
+            return out
+        ids = tuple(chain)
+        if not n:
+            out["spec"].append(legs[0])
+        elif n <= 2:
+            out[f"d{n}"].append(ids + legs)
+        else:
+            pattern = 5 if n == 5 else self._chain_pattern(ids, legs)
+            if pattern is not None:
+                out[f"d{n}"].append((pattern, ids, legs))
+        return out
+
+    def _shortest_fifth(self, src, rec, limit):
+        length, chain = self.g.shortest_path(src, rec, use_numba=self.pf.use_numba)
+        if chain is None or len(chain) != 5 or length > limit:
+            return []
+        legs = self._chain_legs(src, rec, chain, limit)
+        return [(5, tuple(chain), legs)] if legs else []
 
     def _active_corners(self, src, rec, limit):
         """A path through a corner is at least the sum of its two straight distances."""
@@ -674,6 +739,8 @@ class Model:
         g, pf = self.g, self.pf
         src2, rec2 = np.asarray(src2, float), np.asarray(rec2, float)
         Lp = pf.max_len if max_len is None else float(max_len)
+        if self.shortest_only:
+            return self.shortest_paths(src2, rec2, Lp if lmax is None else min(Lp, lmax))
         out = {"spec": [], "d1": [], "d2": []}
         out["spec"] = pf.legs(src2, rec2, near=near, slack=slack, max_len=Lp)
         active = self._active_corners(src2, rec2, Lp)
