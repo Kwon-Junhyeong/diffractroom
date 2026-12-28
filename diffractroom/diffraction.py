@@ -1007,6 +1007,23 @@ def _grid_rows(it, steps, on, K):
     return first, index
 
 
+def _sorted_pair_grid(u, rows, lines, K, dz):
+    """Sort the second edge and keep the original columns for distances and weights in Triton."""
+    torch = require_torch()
+    n, height = rows.shape[:2]
+    k = torch.arange(K, dtype=u.dtype, device=u.device)
+    steps = np.stack([a for _, a, _ in lines], axis=1)
+    offsets = _line_offsets(u, steps.ravel(), k, dz).view(n, 2, 2 * K)
+    active = torch.as_tensor(np.stack([on for _, _, on in lines], axis=1), device=u.device)
+    centres = torch.cat([centre for centre, _, _ in lines], dim=2)
+    extra = torch.where(active[:, None, :, None], centres[..., None] + offsets[:, None], rows[..., None])
+    v = torch.cat((u.expand(n, height, -1), extra.flatten(2)), dim=2)
+    del extra
+    values, order = v.sort(dim=2)
+    del v
+    return values, order.int(), offsets, active, centres
+
+
 def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, sound_speed, accumulate,
                 excluded=None, outer=None):
     """Pack the geometry, gain and four numerator and denominator pairs per edge into one row per path."""
@@ -1021,7 +1038,10 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     p = torch.as_tensor(np.ascontiguousarray(p), dtype=u.dtype, device=u.device)
     p[:, 5] *= NU_W ** 2 / (16 * math.pi ** 2)
     grid = None
-    if K or outer is not None:
+    if u.is_cuda and not K and outer is not None:
+        # The outer grid can differ from the uniform second edge.
+        grid = u, tap
+    elif K or outer is not None:
         first, index = _grid_rows(it, steps, on, K)
         lengths = torch.as_tensor(it[first, :3], dtype=u.dtype, device=u.device)
         rs, mid, rr = (lengths[:, j, None, None] for j in range(3))
@@ -1030,8 +1050,7 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
         lines = [(rows * (rs + mid) / rs, steps[0][first], on[0][first]),
                  (rows * rr / (rr + mid), steps[1][first], on[1][first])]
         if u.is_cuda:
-            v, (da, db), w = _line_grid(u, rows, lines, K, dz)
-            grid = v, da, db, w * _taper(v, span), torch.as_tensor(index, device=u.device)
+            grid = (*_sorted_pair_grid(u, rows, lines, K, dz), torch.as_tensor(index, device=u.device), span)
         else:
             k = torch.arange(K, dtype=u.dtype)
             centres = [centre[..., 0].numpy() for centre, _, _ in lines]

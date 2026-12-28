@@ -146,6 +146,39 @@ def test_edge_grid(integral, cut):
     assert not result[-1].any()
 
 
+@pytest.mark.parametrize("depth", [0, 12])
+def test_triton_pair_grid_with_outer_nodes(monkeypatch, depth):
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        pytest.skip("CUDA is unavailable")
+    pytest.importorskip("triton")
+    kernel = diffraction._btm_kernel("triton", "cuda")
+    it = np.array([[.6, .2, .7, z, 1., .8, 1.5 * math.pi, 0., math.pi + .01, .5, 1., .6, .8, .4]
+                   for z in (1., 1.2, 1., 1.)])
+    order = np.array([1, 0, 1, 2])
+    na, ca, _, ra = diffraction._pair_terms(it, 0, order)
+    nb, cb, _, rb = diffraction._pair_terms(it, 1, order)
+    span = .7
+    dz, dtb, u, tap = diffraction._edge_grid([1000.], span, 8.5, torch.float32, "cuda")
+    outer = diffraction._first_edge_grid(u, dz, span, 2, np.ones((4, 3)), np.full(4, .75))
+    # Share one height grid, alternate inactive lines and include offsets smaller than a float32 ulp.
+    steps = np.array([1.e-9, 1.e-9, 1., .008]), np.array([1., 1., .003, .002])
+    on = tuple(a < dz for a in steps)
+    t0, nloc = diffraction._bin_layout(it, 2, span, dtb, 1.85, 343., torch.float32)
+    args = (it, (na, ca, nb, cb), steps, on, depth, u, tap, dz, dtb, span, 1.85, nloc,
+            u.new_tensor(t0), 343.)
+    opts = dict(excluded=np.column_stack((ra, rb)), outer=outer)
+    expected = diffraction._btm2_block(*args, **opts)
+
+    def unexpected(*args):
+        pytest.fail("Triton should compute the line distances and weights during integration")
+
+    monkeypatch.setattr(diffraction, "_line_grid", unexpected)
+    actual = diffraction._btm2_fused(*args, kernel, **opts)
+    for row, target in zip(actual, expected, strict=True):
+        assert target.abs().max() > 0
+        assert (row - target).abs().max() <= 1.e-3 * target.abs().max()
+
+
 @pytest.mark.parametrize("paths", [1, 3])
 def test_numba_split_edge(monkeypatch, paths):
     nb = pytest.importorskip("numba")
