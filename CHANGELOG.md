@@ -20,7 +20,7 @@ third digit does not.
 - Share receiver paths across sources in `Room.rirs` and `Room.iter_rirs`.
 - Skip out-of-range samples in third-order CPU integrals with Numba.
 - Reduce temporary GPU storage for double diffraction with Triton.
-- Reject masked and complex coordinates before computing a field map.
+- Reject masked, complex, Boolean and text coordinates before computing a field map.
 - Batch fractional delays across moving microphones during playback of measured responses.
 - The README illustrates diffraction at doorways, moving sources and CPU and GPU timings.
 

@@ -602,6 +602,10 @@ impulse response without storing the full three-dimensional grid of amplitudes.
 
 Use `room` and `source` from the [quick start](../README.md#quick-start) to compare levels
 on both sides of the doorway. One call to `transfer_grid` supplies every panel.
+Use numeric coordinates in metres. For `OrderMaps`, each axis must be strictly increasing
+or decreasing. To select positions with a Boolean mask, index the coordinate array
+before calling `transfer_grid`.
+
 The first plot samples 40 positions at 0.6 m intervals. For the finer map, call
 `doorway_maps(room, source, step=0.2)`. Changing the spacing of the microphones
 leaves the walls and the diffraction grid unchanged.
