@@ -1126,7 +1126,8 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     else:
         product = gain * _beta(nA[bi], cA[bi], eA) * _beta(nB[bi], cB[bi], eB)
     amp = product / (m * d * l) * w[keep]
-    pos = (L / sound_speed - t0[bi]) / dtb
+    # Rounding can place the shortest path just before bin zero.
+    pos = ((L / sound_speed - t0[bi]) / dtb).clamp_min_(0)
     i0 = torch.floor(pos)
     fr = pos - i0
     i0 = bi * nloc + i0.long().clamp(0, nloc - 2)
@@ -1274,7 +1275,7 @@ def _btm3_block(it, u, tap, dz, dtb, span, cut, nloc, t0, sound_speed, kernel=No
             L = m[:, :, None] + d + e + l[:, None, :]
             if cut < math.inf:
                 amp = torch.where(L <= cut, amp, torch.zeros_like(amp))
-            pos = (L / sound_speed - t0[i]) / dtb
+            pos = ((L / sound_speed - t0[i]) / dtb).clamp_min_(0)
             i0 = torch.floor(pos)
             fr = (pos - i0).flatten()
             idx = i * nloc + i0.long().clamp(0, nloc - 2).flatten()

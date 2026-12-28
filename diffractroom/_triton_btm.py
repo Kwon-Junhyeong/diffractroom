@@ -97,7 +97,7 @@ def _bin(coeffs, u, tap, vv, tap_v, order, offsets, active, centres, index, widt
     else:
         product = gain * ga * gb
     amp = libdevice.div_rn(product, m * leg * r) * w
-    pos = libdevice.div_rn(libdevice.div_rn(length, SPEED) - tl.load(t0 + row), dtb)
+    pos = tl.maximum(0., libdevice.div_rn(libdevice.div_rn(length, SPEED) - tl.load(t0 + row), dtb))
     lo = tl.floor(pos)
     frac = pos - lo
     idx = row * bins + tl.maximum(0, tl.minimum(lo.to(tl.int32), bins - 2))
@@ -147,7 +147,7 @@ def _bin_triple(m, d, b, ga, e, g, l, gc, num, den, d0, d1, gain, speed, dtb, cu
     eb = libdevice.div_rn(x * x, (second * third + u * v + d0 * d1) * d0 * d1)
     gb, _ = _beta(num, den, eb, num, False)
     amp = gain * a * gb * c
-    pos = libdevice.div_rn(libdevice.div_rn(length, speed) - t0, dtb)
+    pos = tl.maximum(0., libdevice.div_rn(libdevice.div_rn(length, speed) - t0, dtb))
     lo = tl.floor(pos)
     frac = pos - lo
     idx = tl.maximum(0, tl.minimum(lo.to(tl.int32), bins - 2))

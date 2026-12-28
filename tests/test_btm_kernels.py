@@ -114,6 +114,21 @@ def test_uneven_frequency_spacing():
         np.testing.assert_allclose(actual, np.exp(-2j * np.pi * t[-1].item() * f), atol=1e-13, rtol=0.)
 
 
+def test_shortest_edge_arrival(integral):
+    device, name, dt, tol = integral
+    pair = [.39, .2, .9, .2, 1.5, 1.2, 2., .3, 2.1, 1.] + [1.] * 4
+    triple = [.19, .2, .2, .9, .2, 1.5, 1.2, 2., .4, 3.31, .3, 2.1, 1.] + [1.] * 6
+    f = np.array([1000.])
+    # A single midpoint on each edge gives the phase of the shortest path.
+    phase = np.exp(2j * np.pi * f * np.hypot(1.49, 1.3) / 343.)
+    for row, evaluate in [(pair, diffraction.btm2_weighted), (triple, diffraction.btm3_weighted)]:
+        kernel = diffraction._btm_kernel(name, device, triple=row is triple)
+        for backend in (None, kernel):
+            result = evaluate([row], f, 1.e-8, device, None, dtype=dt, kernel=backend)
+            value = result.cpu().numpy() * phase
+            assert abs(value.imag[0]) < tol * abs(value.real[0])
+
+
 def test_long_diffraction_sweep(integral):
     device, name, dt, _ = integral
     f = np.linspace(100., 1800., 4097)[::-1]
@@ -603,14 +618,15 @@ def test_shadow_blend_with_mixed_channels(integral):
     assert np.max(abs(data - ref)) < tol * np.max(abs(ref))
 
 
-def test_reflected_triple_blocks(integral):
+@pytest.mark.parametrize("xi", [None, 18.])
+def test_reflected_triple_blocks(integral, xi):
     device, name, dt, tol = integral
     occ = np.zeros((80, 84))
     occ[42:, 37:42] = 1
     occ[43:48, :37] = 1
     src = [.425, .68, 1.25]
     mics = [[1.175, .84 + dy, 1.25] for dy in (-1e-6, 1e-6)]
-    opts = dict(cell=.02, device=device, use_numba=False, reflected_triples=True, btm_span=.5, btm_ppw=6)
+    opts = dict(cell=.02, device=device, use_numba=False, reflected_triples=True, btm_span=.5, btm_ppw=6, xi=xi)
     f = np.arange(300., 1201., 300.)
     paths = Room(occ, btm_kernel=name, **opts).prepare(src, mics, lmax=1.31)
     expected = paths.estimate(f, channel_batch=2)["integration"]

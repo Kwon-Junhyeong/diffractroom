@@ -235,7 +235,7 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, e
                     amp = amplitudes[k]
                     if amp == 0.0:
                         continue
-                    pos = (lengths[k] / speed - t0[i]) / dtb
+                    pos = max(0., (lengths[k] / speed - t0[i]) / dtb)
                     lo = math.floor(pos)
                     frac = pos - lo
                     ix = min(max(lo, 0), ir.shape[1] - 2)
@@ -347,7 +347,7 @@ def _triple_rows(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop
             amp = amplitudes[k]
             if amp == 0.0:
                 continue
-            pos = positions[k]
+            pos = max(0., positions[k])
             lo = math.floor(pos)
             frac = pos - lo
             ix = min(max(lo, 0), len(out) - 2)
