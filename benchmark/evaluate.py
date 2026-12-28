@@ -100,7 +100,8 @@ def load_plan(bench_dir, seed):
         return dict({k: z[k] for k in z.files}, seed=seed)
 
 
-def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"), plans=None, log=print):
+def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"), plans=None, log=print,
+             *, windows_ms=None):
     """Score a model on the benchmark, array by array.
 
     Parameters
@@ -119,6 +120,9 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
         Only these plan seeds.
     log : callable, optional
         Called with one line of text per plan and wall condition.
+    windows_ms : sequence of float, optional
+        Window ends in milliseconds after first arrival, up to 10 ms.
+        All windows start 1.5 ms before arrival and use the same transfer.
 
     Returns
     -------
@@ -128,7 +132,11 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
         None when it is silent in that window), "early_db" (model minus FDTD level at 200-1500 Hz in the
         early window, None when silent), "silent" (silent in the 10 ms window), "db" (level errors in the
         bands of BANDS, the last 200-1500 Hz; None when silent) and "ipd_deg" (error of the inter-microphone
-        phase differences, degrees; None when silent).
+        phase differences, degrees; None when silent). With windows_ms, each row
+        describes one window. Its after_ms field gives the end time. The three
+        early fields are omitted and all metrics use the specified window.
+        active_channels counts non-silent channels. Direction and phase
+        are only scored for complete arrays in this mode.
 
     Raises
     ------
@@ -136,6 +144,13 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
         If a split or wall condition is unknown, the transfer function has the wrong
         shape, or the model or reference contains nonfinite values.
     """
+    times = (("early", W_EARLY * 1000), ("win", W_AFTER * 1000))
+    if windows_ms is not None:
+        values = np.asarray(windows_ms)
+        if (values.ndim != 1 or not len(values) or values.dtype.kind not in "fiu"
+                or not np.all((values > 0) & (values <= W_AFTER * 1000)) or len(np.unique(values)) != len(values)):
+            raise ValueError("windows_ms must contain distinct times in (0, 10] ms")
+        times = [("win", float(ms)) for ms in values]
     missing = [n for n in ("manifest.csv", "source.npz", "plans") if not os.path.exists(os.path.join(bench_dir, n))]
     if missing:
         raise FileNotFoundError("%s has no %s: bench_dir is the folder of the benchmark data that holds manifest.csv, "
@@ -169,6 +184,7 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
                 raise ValueError(f"plan {seed} {w} contains nonfinite reference pressure")
             n = trace.shape[0]
             trace = np.fft.irfft(np.fft.rfft(trace, NFFT, axis=0) * taper[:, None], NFFT, axis=0)[:n]
+            start = len(rows)
             for r in (r for r in man if r["plan"] == seed):
                 a = r["array"]
                 mics, centre = plan["microphones"][4 * a:4 * a + 4], plan["centres"][a]
@@ -183,26 +199,60 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
                 ym = np.fft.irfft(Q[None] * g, NFFT)[:, :n]
                 if not np.isfinite(ym).all():
                     raise ValueError(f"{context} produced nonfinite pressure")
-                row = dict(split=r["split"], plan=seed, walls=w, array=a, los=r["los"], first_kind=r["first_kind"])
-                for name, after in (("early", W_EARLY), ("win", W_AFTER)):
+                base = dict(split=r["split"], plan=seed, walls=w, array=a, los=r["los"], first_kind=r["first_kind"])
+                row = base
+                for name, ms in times:
+                    after = ms / 1000
+                    if windows_ms is not None:
+                        row = dict(base, after_ms=ms)
                     win = window(n, int((r["t_first_s"] - W_BEFORE) / dt), int((r["t_first_s"] + after) / dt))
                     Xf = np.stack([np.fft.rfft(trace[:, 4 * a + i] * win, NFFT) for i in range(4)])
                     Xm = np.stack([np.fft.rfft(ym[i] * win, NFFT) for i in range(4)])
-                    silent = not np.any(np.abs(Xm) > 1e-30)
+                    active = int(np.count_nonzero(np.any(np.abs(Xm) > 1e-30, axis=1)))
+                    silent = active == 0
+                    if windows_ms is not None:
+                        row["active_channels"] = active
+                    spatial = active == 4 if windows_ms is not None else not silent
                     row["az_fdtd_" + name] = srp_az(Xf, f, mics[:, :2], centre)
-                    row["az_model_" + name] = None if silent else srp_az(Xm, f, mics[:, :2], centre)
+                    row["az_model_" + name] = srp_az(Xm, f, mics[:, :2], centre) if spatial else None
                     if name == "early":
                         row["early_db"] = None if silent else band_db(Xm, f, BANDS[-1]) - band_db(Xf, f, BANDS[-1])
                     else:
                         row["silent"] = silent
                         row["db"] = None if silent else [band_db(Xm, f, b) - band_db(Xf, f, b) for b in BANDS]
-                        row["ipd_deg"] = None if silent else ipd_err(Xf, Xm, f)
-                rows.append(row)
-            got = [q for q in rows if q["plan"] == seed and q["walls"] == w]
-            log("plan %d %s: " % (seed, w) + " ".join(
-                "%s %s" % ("L" if q["los"] else "N", "silent" if q["silent"] else "%+.2f" % q["db"][-1])
-                for q in got))
+                        row["ipd_deg"] = ipd_err(Xf, Xm, f) if spatial else None
+                        rows.append(row)
+            got = rows[start:]
+            if windows_ms is not None:
+                log(f"plan {seed} {w}: {len(got) // len(times)} arrays, {len(times)} windows")
+            else:
+                log("plan %d %s: " % (seed, w) + " ".join(
+                    "%s %s" % ("L" if q["los"] else "N", "silent" if q["silent"] else "%+.2f" % q["db"][-1])
+                    for q in got))
     return rows
+
+
+def _window_summary(rows):
+    groups = {}
+    for r in rows:
+        key = (r["split"], r["walls"], r["first_kind"], r["after_ms"])
+        groups.setdefault(key, []).append(r)
+    lines = []
+    for (split, wall, kind, end), group in sorted(groups.items()):
+        audible = [r for r in group if not r["silent"]]
+        complete = [r for r in audible if r["active_channels"] == 4]
+        prefix = (f"{split} {wall} {kind} +{end:g} ms: {len(group)} arrays, "
+                  f"{len(group) - len(audible)} silent, {len(audible) - len(complete)} partial")
+        if audible:
+            db = np.abs([r["db"][-1] for r in audible])
+            prefix += f", absolute level error median {np.median(db):.2f} dB, p90 {np.percentile(db, 90):.2f} dB"
+        if complete:
+            phase = np.median([r["ipd_deg"] for r in complete])
+            prefix += f", median phase error {phase:.2f} deg"
+        hits = sum(abs(wrap(r["az_model_win"] - r["az_fdtd_win"])) <= 5 for r in complete)
+        prefix += f", direction within 5 deg {hits}/{len(group)}"
+        lines.append(prefix)
+    return "\n".join(lines)
 
 
 def summary(rows):
@@ -219,7 +269,11 @@ def summary(rows):
         One line per split, wall condition and sight (NLOS, LOS): number of arrays and of silent ones and, unless
         all are silent, absolute level error at 200-1500 Hz (median, 90th percentile, maximum), signed mean, arrays
         off by more than 3 and 6 dB, and early directions within 5 degrees.
+        Custom windows are grouped by the first path at the array centre
+        and the window end. Silent arrays count as missed directions.
     """
+    if rows and "after_ms" in rows[0]:
+        return _window_summary(rows)
     out = []
     for sp in sorted({r["split"] for r in rows}):
         for w in sorted({r["walls"] for r in rows}):
@@ -297,6 +351,8 @@ def main():
     ap.add_argument("--walls", default="rigid,xi18", help="wall conditions (default rigid,xi18)")
     ap.add_argument("--plans", help="only these plan seeds, e.g. 1001,1002")
     ap.add_argument("--device", help="torch device, e.g. cuda")
+    ap.add_argument("--windows-ms", type=float, nargs="+", metavar="MS",
+                    help="window ends after first arrival in ms, up to 10")
     ap.add_argument("--out", help="write the rows to this JSON file")
     a = ap.parse_args()
     if any("=" not in s for s in a.set):
@@ -305,7 +361,7 @@ def main():
     kinds = None if a.kinds is None else tuple(a.kinds.split(","))
     rows = evaluate(a.bench_dir, package_transfer(a.preset, kinds, a.device, **params),
                     splits=tuple(a.splits.split(",")), walls=tuple(a.walls.split(",")),
-                    plans=None if a.plans is None else [int(p) for p in a.plans.split(",")])
+                    plans=None if a.plans is None else [int(p) for p in a.plans.split(",")], windows_ms=a.windows_ms)
     print(summary(rows))
     if a.out:
         json.dump(dict(preset=a.preset, kinds=kinds or "all", params=params, bands=BANDS, rows=rows),
