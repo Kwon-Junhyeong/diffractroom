@@ -314,7 +314,8 @@ def main(argv=None):
     outputs.add_argument("--preview", type=Path, help="save a plan with positions as PNG (requires Matplotlib)")
     outputs.add_argument("--focus", type=float, metavar="M", help="frame positions and paths with a margin in metres")
     outputs.add_argument("-o", "--output", type=Path, action="append", default=[],
-                         help="save a 32-bit float WAV with one channel per microphone. Repeat in source order "
+                         help="write a new 32-bit float WAV in an existing directory, one channel per microphone. "
+                              "Repeat in source order "
                               "for impulse responses or give one output for the mix with --signal")
     args = parser.parse_args(argv)
     if not (args.output or args.preview or args.arrivals or args.grid_info):
