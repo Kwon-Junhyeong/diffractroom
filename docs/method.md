@@ -221,6 +221,20 @@ distinguish functions by object identity. A zero gain can silence a path without
 changing its geometric arrival time. Recorded responses already include the
 directivity of the measured source and microphone.
 
+## Screens on a rigid floor
+
+`screen_transfer` uses the Kirchhoff approximation for a thin opaque polygon.
+For a vertical rectangle in contact with an infinite rigid floor, the image
+construction extends the rectangle below the floor. Its lower edge at the
+floor becomes an interior line, with no diffraction from that line.
+
+Write $K(s,r)$ for the complex pressure across the extended screen and
+$s'=(s_x,s_y,-s_z)$ for the image of the source. The pressure above the
+floor is $K(s,r)+K(s',r)$. This field is even in receiver height, so its
+normal derivative vanishes at the floor. A source on the floor and its
+image coincide and give twice the pressure of one source. This construction
+does not account for panel thickness, transmission or an absorbing floor.
+
 ## Single diffraction (UTD)
 
 The uniform theory of diffraction (UTD) follows Kouyoumjian and Pathak (1974) for hard faces and spherical incidence.

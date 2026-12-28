@@ -253,9 +253,41 @@ to each microphone with `distance = np.linalg.norm(array.positions - source, axi
 Keeping the distances in one column applies the same distance to every
 frequency in a microphone's row.
 
-At frequencies of at least 1 Hz, the insertion loss in dB is
+In free space at frequencies of at least 1 Hz, the insertion loss in dB is
 `-20 * np.log10(np.abs(H) * distance)`. Positive values mean the screen
 reduces the pressure level.
+
+### Screen on a rigid floor
+
+Use `rigid_floor=True` for a vertical rectangle resting on an infinite
+reflecting plane at `z = 0`. The lower edge must lie on the floor. The
+source and microphones must be on or above it. The following screen is
+2 m wide and 1.5 m high. It separates a source and a microphone 1 m above
+the floor, each 2 m from the screen.
+
+```python
+from diffractroom import screen_transfer
+
+panel = [(0, -1, 0), (0, 1, 0), (0, 1, 1.5), (0, -1, 1.5)]
+hz = np.array([250, 500, 1000, 2000])
+pressure = screen_transfer((-2, 0, 1), (2, 0, 1), hz, panel, rigid_floor=True)
+```
+
+The reference for insertion loss must include the floor reflection. Here
+the direct path is 4 m long and the reflected path is `sqrt(4**2 + 2**2)` m.
+Add their complex pressures before taking the magnitude.
+
+```python
+from diffractroom import C_SOUND
+
+distances = np.array([4, np.hypot(4, 2)])[:, None]
+reference = (np.exp(-2j * np.pi * hz * distances / C_SOUND) / distances).sum(axis=0)
+loss_db = 20 * np.log10(np.abs(reference / pressure[0]))
+```
+
+The [screen calculation](method.md#screens-on-a-rigid-floor) is independent of
+`Room`. It has no side walls or ceiling. Near cancellation in the reference,
+small changes in position can produce large changes in insertion loss.
 
 ## Recordings and WAV files
 

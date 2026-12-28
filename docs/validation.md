@@ -527,6 +527,24 @@ window the median level error is 3.40 dB. With the office ceiling (3.28 m) for t
 2.07 dB, and with the hallway 1.94 m wide as drawn 1.40 dB (663 pairs out of sight). With the windows at fixed anchors,
 at the 608 pairs out of sight whose measured onset is at most 1 ms before the alignment point, it is 1.51 dB.
 
+## A screen on a rigid floor
+
+The [BRAS measurements](https://doi.org/10.14279/depositonce-6726.3) include
+16 source and receiver pairs around a freestanding barrier (scene RS5).
+We modelled it as a 4.75 m wide, 2.066 m high screen on a rigid floor.
+We used the loudspeaker's on-axis response. A level correction of −0.92 dB
+derived from the five unobstructed pairs was applied to all 16 pairs.
+
+For each pair the comparison started 0.5 ms before the first arrival and
+ended 0.3 ms before the earliest arrival around either side of the screen.
+For a window of length $T$ seconds we compared energy from the higher of
+500 Hz and $2/T$ Hz to 8 kHz.
+
+The mean absolute level difference was 0.91 dB for the 11 obstructed pairs.
+Extending the window by 3 ms raised it to 1.07 dB. The five pairs used for
+calibration had a mean absolute difference of 1.02 dB in the original window.
+These measurements cover one screen and floor arrangement.
+
 ## An independent FDTD data set
 
 The Extended Room Transition Dataset (Götz, Schlecht and Pulkki; data: Zenodo 12169116 version 1.0, CC BY 4.0) holds
