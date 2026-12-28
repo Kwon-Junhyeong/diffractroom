@@ -11,14 +11,19 @@ third digit does not.
 - Check the first arrival, path limit and response window at each microphone with `Room.first_arrivals`.
 - Set `receiver_directivity` for an array or for each microphone. Use `cardioid` for first-order source and microphone patterns.
 - Include the reflection from a rigid floor under a vertical rectangular screen with `screen_transfer(..., rigid_floor=True)`.
+- Read a sound field one row at a time with `Room.iter_transfer_grid`.
 
 ### Changed
 
 - Reuse distances and angular factors in the Numba kernel for two-edge diffraction.
+- Batch microphones at different positions when they share a directional pattern.
+- Average impedance factors over both propagation directions in three-edge integrals.
 
 ### Fixed
 
 - Show a single logo in the PyPI description.
+- Keep the earliest contribution in the first time bin when a path length rounds down.
+- Centre the three-edge integration grid so that reversed paths sample the same heights.
 
 ## 0.7.0 - 2026-12-28
 
