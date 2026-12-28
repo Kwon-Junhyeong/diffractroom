@@ -347,6 +347,25 @@ def test_include_shortest_fifth(tmp_path, capsys):
     assert "included" in capsys.readouterr().out
 
 
+def test_short_gap_arrivals_and_audio(tmp_path, capsys):
+    pytest.importorskip("torch")
+    pixels = np.full((25, 25), 255, dtype=np.uint8)
+    pixels[[9, 15]] = 0
+    pixels[9, 13:18] = pixels[15, 4:9] = 255
+    plan = tmp_path / "openings.pgm"
+    plan.write_bytes(b"P5\n25 25\n255\n" + pixels[::-1].tobytes())
+    args = [str(plan), "--cell", ".2", "--source", "1.05", ".75", "1.35", "--mic", "3.15", "4.15", ".45",
+            "--device", "cpu", "--arrivals", "--shortest-only"]
+    main(args)
+    assert "no model path" in capsys.readouterr().out
+    path = tmp_path / "response.wav"
+    main([*args, "--third-order-pairs", "relative", "--output", str(path), "--fs", "4000", "--fmax", "1000"])
+    assert "included" in capsys.readouterr().out
+    from scipy.io import wavfile
+    fs, h = wavfile.read(path)
+    assert fs == 4000 and np.isfinite(h).all() and h.any()
+
+
 def test_first_arrival_with_later_model_path(tmp_path, capsys):
     pytest.importorskip("torch")
     pixels = np.full((29, 48), 255, dtype=np.uint8)
