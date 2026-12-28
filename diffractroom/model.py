@@ -147,6 +147,27 @@ def _plane_impedance(value, default, name):
     return None if np.isposinf(raw) else float(raw)
 
 
+class _ReceiverLegs:
+    """Corner-to-receiver legs shared by sources in one render."""
+
+    def __init__(self):
+        self.entries = {}
+        self.remaining = 8192
+
+    def find(self, pf, ci, receiver, order, near, slack, limit):
+        key = (ci, *receiver, order, limit)
+        if key in self.entries:
+            return self.entries[key]
+        corner = pf.g.corners[ci]
+        legs = pf.legs(corner.pos, receiver, order, exclude_first=corner.faces,
+                       near=near, slack=slack, max_len=limit)
+        cost = 1 + len(legs)
+        if cost <= self.remaining:
+            self.entries[key] = legs
+            self.remaining -= cost
+        return legs
+
+
 class Model:
     """Plan paths and transfer functions from a source to receivers.
 
@@ -602,7 +623,7 @@ class Model:
         lower = np.hypot(x - src[0], y - src[1]) + np.hypot(x - rec[0], y - rec[1])
         return np.flatnonzero(lower <= limit + 1e-9).tolist()
 
-    def paths(self, src2, rec2, near=None, slack=0.1, lmax=None, max_len=None):
+    def paths(self, src2, rec2, near=None, slack=0.1, lmax=None, max_len=None, receiver_legs=None):
         """Group plan paths by diffraction order for two grid positions in metres.
 
         max_len bounds plan length. lmax bounds 3D length for fourth-order paths.
@@ -625,7 +646,10 @@ class Model:
             if ci not in cache:
                 cache[ci] = pf.legs(src2, cn.pos, order, exclude_last=cn.faces, max_len=Ls)
             to_c[ci] = cache[ci] if Ls == Lp else [lg for lg in cache[ci] if lg.length <= Lp]
-            from_c[ci] = pf.legs(cn.pos, rec2, order, exclude_first=cn.faces, near=near, slack=slack, max_len=Lp)
+            if receiver_legs is None:
+                from_c[ci] = pf.legs(cn.pos, rec2, order, exclude_first=cn.faces, near=near, slack=slack, max_len=Lp)
+            else:
+                from_c[ci] = receiver_legs.find(pf, ci, rec2, order, near, slack, Lp)
             for l1 in to_c[ci]:
                 for l2 in from_c[ci]:
                     if self.match_reflection_order and len(l1.walls) + len(l2.walls) > pf.max_order:

@@ -20,7 +20,7 @@ from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
 from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
                    _positions, _rasterize_outlines, _rasterize_segments, _region_changes, _routes, _wall_yaw,
                    coarsen, fit_grid, load_floorplan_image, load_ros_map)
-from .model import Model, _frequencies, _measurement
+from .model import Model, _frequencies, _measurement, _ReceiverLegs
 from .tail import _band_taper, tail_ir
 
 
@@ -1264,7 +1264,7 @@ class Room:
         _check_directivity(source_directivity)
         return self.prepare(source, array, lmax=lm)._group(limit, f, dtype, source_directivity)
 
-    def prepare(self, source, array, *, lmax=None):
+    def prepare(self, source, array, *, lmax=None, reuse=False):
         """Find paths once for repeated frequency sweeps.
 
         Parameters
@@ -1275,6 +1275,10 @@ class Room:
             Microphone positions in world coordinates, m.
         lmax : float, optional
             Maximum path length in metres. Defaults to the room's max_length.
+        reuse : bool, optional
+            Keep binned diffraction responses and wall factors across transfer calls.
+            Set btm_grid_hz on the room to use the same integration grid for different
+            frequency bands. The transfer cache_bytes limit applies to all channels together.
 
         Returns
         -------
@@ -1290,6 +1294,8 @@ class Room:
             or lmax is not positive.
         """
         start = perf_counter()
+        if not isinstance(reuse, (bool, np.bool_)):
+            raise ValueError("reuse must be a boolean")
         lm = self._path_limits(lmax, None)
         s = self._check(source, "source")
         arr = array if isinstance(array, MicArray) else MicArray(array)
@@ -1301,7 +1307,9 @@ class Room:
             if key not in found:
                 found[key] = self._search(s, m, lm, centre, slack)
             paths.append(found[key])
-        return PreparedPaths(self, s, mics, paths, lm, perf_counter() - start)
+        prepared = PreparedPaths(self, s, mics, paths, lm, perf_counter() - start)
+        prepared._reuse = bool(reuse)
+        return prepared
 
     def _group_paths(self, s, mics, paths_by_mic, lm, limit, f, dtype, source_directivity):
         source_directivity = self._grid_pattern(source_directivity)
@@ -1509,7 +1517,8 @@ class Room:
         radius = max(math.dist(m[:2], centre) for m in mics)
         return mics, centre, max(0.1, radius + 1e-9)
 
-    def _array_transfer(self, s, arr, freqs, lmax, dtype, channel_batch=1, source_directivity=None):
+    def _array_transfer(self, s, arr, freqs, lmax, dtype, channel_batch=1, source_directivity=None,
+                        receiver_legs=None):
         lmax = self._inclusive_limit(lmax)
         source_directivity = self._grid_pattern(source_directivity)
         mics, centre, slack = self._array_frame(s, arr)
@@ -1517,7 +1526,8 @@ class Room:
         out = {k: np.empty((len(arr), len(freqs)), complex) for k in self.model.components}
         with self._lock:
             for sl in _channel_groups(mics, channel_batch):
-                paths = tuple(self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut)
+                paths = tuple(self.model.paths(s[:2], m[:2], near=centre, slack=slack, lmax=cut, max_len=cut,
+                                               receiver_legs=receiver_legs)
                               for m in mics[sl])
                 parts = self.model._transfer_channels(freqs, s, mics[sl.start][2], paths, lmax, dtype,
                                                       source_directivity=source_directivity)
@@ -1805,14 +1815,14 @@ class Room:
         fb, roll = _RIRPlan.band(nfft, fs, fmin, fmax)
         return _RIRPlan(fs, n, lm, fmin, fmax, nfft, fb, roll, dtype, channel_batch, source_directivity)
 
-    def _early(self, s, arr, plan, components=False, paths=None):
+    def _early(self, s, arr, plan, components=False, paths=None, receiver_legs=None):
         if self.model.mz is not None or self._rir_nfft(plan.n, plan.fs, plan.lmax, self.height) == plan.nfft:
-            return self._early_block(s, arr, plan, components, paths)
+            return self._early_block(s, arr, plan, components, paths, receiver_legs)
 
         # A distant microphone must not change the frequency grid of the other channels.
         sizes = [self._rir_nfft(plan.n, plan.fs, plan.lmax, abs(z - s[2])) for z in arr.positions[:, 2]]
         if min(sizes) == max(sizes):
-            return self._early_block(s, arr, plan.with_padding(sizes[0]), components, paths)
+            return self._early_block(s, arr, plan.with_padding(sizes[0]), components, paths, receiver_legs)
         blocks = []
         cuts = [0, *(np.flatnonzero(np.diff(sizes)) + 1), len(arr)]
         for start, stop in zip(cuts, cuts[1:]):
@@ -1821,18 +1831,18 @@ class Room:
             if paths is not None:
                 subset = PreparedPaths(self, s, paths._mics[sl], paths._paths[sl], paths._lmax, paths._seconds)
             group = plan.with_padding(sizes[start])
-            blocks.append(self._early_block(s, MicArray(arr.positions[sl]), group, components, subset))
+            blocks.append(self._early_block(s, MicArray(arr.positions[sl]), group, components, subset, receiver_legs))
         if components:
             return {k: np.concatenate([b[k] for b in blocks]) for k in self.model.components}
         return np.concatenate(blocks)
 
-    def _early_block(self, s, arr, plan, components, paths):
+    def _early_block(self, s, arr, plan, components, paths, receiver_legs=None):
         if not np.any(plan.taper):
             warnings.warn("No frequency below fmax has nonzero gain. The early response is silent. "
                           f"Increase duration or set fmax above {plan.fs / plan.nfft:.8g} Hz.", stacklevel=4)
         if paths is None:
             parts = self._array_transfer(s, arr, plan.freqs, plan.lmax, plan.dtype, plan.channel_batch,
-                                         plan.source_directivity)
+                                         plan.source_directivity, receiver_legs)
         elif len(plan.freqs):
             parts = paths.transfer(plan.freqs, components=True, dtype=plan.dtype, channel_batch=plan.channel_batch,
                                    source_directivity=plan.source_directivity)
@@ -1943,8 +1953,10 @@ class Room:
             ss = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
             seeds = ss.spawn(len(src))
 
+        legs = _ReceiverLegs() if len(src) > 1 else None
+
         def response(s, child):
-            h = self._early(s, arr, plan)
+            h = self._early(s, arr, plan, receiver_legs=legs)
             if tail:
                 h += self._tails(s, [arr], plan, t_join, fade, child, at_mics=True)[0]
             return h
@@ -2030,6 +2042,19 @@ class Room:
 
 class PreparedPaths:
     """Paths for a fixed source and array, returned by Room.prepare or Room.rir."""
+
+    _reuse = False
+    _cache = None
+
+    def __getstate__(self):
+        state = vars(self).copy()
+        state.pop("_cache", None)
+        return state
+
+    def clear_cache(self):
+        """Release the retained edge responses and wall factors without discarding paths."""
+        with self._room._lock:
+            self._cache = None
 
     def __init__(self, room, source, mics, paths, lmax, seconds):
         self._room = room
@@ -2192,7 +2217,9 @@ class PreparedPaths:
             Byte limit for binned edge responses, wall factors and their geometry keys
             within a microphone batch. Defaults to 32 MiB. When a frequency sweep
             spans several blocks, large batches may split to keep the binned responses
-            in the cache. Zero disables reuse and splitting.
+            in the cache. With prepare(reuse=True) the limit covers all batches
+            across calls. Changing the limit releases retained entries. Zero disables
+            reuse and splitting. The limit excludes Python object overhead.
         channel_batch : int, optional
             Maximum consecutive microphones at the same height per batch, as in Room.transfer.
         source_directivity : callable, optional
@@ -2223,6 +2250,17 @@ class PreparedPaths:
             raise ValueError("block_size must be a positive integer")
         if isinstance(cache_bytes, bool) or not isinstance(cache_bytes, (int, np.integer)) or cache_bytes < 0:
             raise ValueError("cache_bytes must be a nonnegative integer")
+        if self._reuse:
+            with self._room._lock:
+                if self._cache is not None and self._cache.limit != cache_bytes:
+                    self._cache = None
+                if cache_bytes and self._cache is None:
+                    self._cache = _BinCache(int(cache_bytes))
+                cache = self._cache
+                if cache is not None:
+                    cache.hits = cache.face_hits = 0
+                    cache.peak = cache.size
+                return self._sweep(f, components, dtype, block_size, profile, cache, channel_batch, source_directivity)
         cache = None
         if block_size < len(f) and cache_bytes and (self._room.model.btm or self._room.model.xi is not None):
             active = f >= 1.
@@ -2230,6 +2268,9 @@ class PreparedPaths:
             last = len(f) - 1 - int(active[::-1].argmax())
             if active[first] and first // block_size != last // block_size:
                 cache = _BinCache(int(cache_bytes))
+        return self._sweep(f, components, dtype, block_size, profile, cache, channel_batch, source_directivity)
+
+    def _sweep(self, f, components, dtype, block_size, profile, cache, channel_batch, source_directivity):
         if profile:
             stats = _IntegrationStats()
             token = _integration_stats.set(stats)
@@ -2299,7 +2340,7 @@ class PreparedPaths:
             paths = tuple(unique._paths[i])
             if channels is not None:
                 targets = channels[i]
-            if cache is not None:
+            if cache is not None and not self._reuse:
                 cache.clear()
             for start in range(0, len(f), block_size):
                 sl = slice(start, start + block_size)
