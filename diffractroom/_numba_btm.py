@@ -205,12 +205,62 @@ def accumulate(p, u, tap, dz, dtb, cut, ir, t0, grid, speed):
 
 
 @nb.njit(cache=True, error_model="numpy")
+def _tight_cut(first, third, d1, gain, cut, start, stop):
+    """Sample the work saved by trimming rows before evaluating beta."""
+    m, d, _, gA = first
+    e, _, l, _ = third
+    count = e.shape[1]
+    skipped = total = 0
+    # Inspect at most 31 rows spread across the task, excluding those already
+    # rejected by the ordinary first-edge test.
+    step = (stop - start + 30) // 31
+    for row in range(start + step // 2, stop, step):
+        i, j = divmod(row, m.shape[1])
+        md = m[i, j] + d[i, j]
+        if gain * gA[i, j] == 0.0 or md + d1 > cut:
+            continue
+        total += count
+        left, right = _triple_interval(e, l, i, md, cut, count)
+        skipped += count - (right - left)
+    return 3 * skipped > total
+
+
+@nb.njit(inline="always")
+def _triple_interval(e, l, i, md, cut, count):
+    left, right = 0, count
+    while left < right and md + e[i, left] + l[i, left] > cut:
+        left += 1
+    while right > left and md + e[i, right - 1] + l[i, right - 1] > cut:
+        right -= 1
+    return left, right
+
+
+@nb.njit(cache=True, error_model="numpy")
 def _triple_part(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop, out):
+    if stop <= start:
+        return
+    # Passing None keeps the full-width vector loop free of length searches.
+    if cut < math.inf and _tight_cut(first, third, d1, gain, cut, start, stop):
+        e, _, l, _ = third
+        first_i = start // first[0].shape[1]
+        size = (stop - 1) // first[0].shape[1] - first_i + 1
+        lower = np.empty((size, 2))
+        for i in range(size):
+            lower[i, 0] = e[first_i + i].min()
+            lower[i, 1] = l[first_i + i].min()
+        _triple_rows(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop, out, lower)
+    else:
+        _triple_rows(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop, out, None)
+
+
+@nb.njit(cache=True, error_model="numpy")
+def _triple_rows(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop, out, lower):
     m, d, b, gA = first
     e, g, l, gC = third
     count = e.shape[1]
     positions = np.empty(count, np.float64)
     amplitudes = np.empty(count, np.float64)
+    first_i = start // m.shape[1]
     for row in range(start, stop):
         i, j = divmod(row, m.shape[1])
         scale = gain * gA[i, j]
@@ -218,13 +268,20 @@ def _triple_part(first, third, p, d0, d1, gain, speed, dtb, cut, t0, start, stop
         md = m[i, j] + leg
         if scale == 0.0 or md + d1 > cut:
             continue
-        for k in range(count):
+        left, right = 0, count
+        if lower is not None:
+            # Keep the original addition order, including at the length limit.
+            if md + lower[i - first_i, 0] + lower[i - first_i, 1] > cut:
+                continue
+            left, right = _triple_interval(e, l, i, md, cut, count)
+        # Still test interior samples. Refinement and rounding can leave gaps.
+        for k in range(left, right):
             eb = (d0 * g[i, k] - d1 * dz) ** 2 / ((leg * e[i, k] + dz * g[i, k] + d0 * d1) * d0 * d1)
             amp = scale * _beta(p, eb) * gC[i, k]
             length = md + e[i, k] + l[i, k]
             positions[k] = (length / speed - t0) / dtb
             amplitudes[k] = amp if length <= cut else 0.0
-        for k in range(count):
+        for k in range(left, right):
             amp = amplitudes[k]
             if amp == 0.0:
                 continue
