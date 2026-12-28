@@ -4,9 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diffractroom"
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 description = "Multichannel room impulse responses with edge diffraction on 2D floor plans"
-readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
