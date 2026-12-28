@@ -161,9 +161,9 @@ space or on a rigid floor, use
 [`screen_transfer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#freestanding-screens)
 separately. It excludes reflections from room walls and the ceiling.
 
-On a detailed map, set
+To simulate one route per microphone on a detailed map, pass
 [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
-to simulate one route per microphone. Check `room.first_arrivals(source, array)`
+when creating the room. Check `room.first_arrivals(source, array)`
 for missing paths. Use the default search to study interference between routes.
 
 ### Porto laboratory
