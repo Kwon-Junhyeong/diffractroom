@@ -49,8 +49,10 @@ def _room(args, *, original=False):
             options["max_detour"] = args.max_detour
     if original or not (args.output or args.arrivals):
         options.update(backend="numpy", double_diffraction="utd", use_numba=False)
-    elif args.shortest_fifth:
-        options["shortest_fifth"] = True
+    else:
+        options.update(shortest_only=args.shortest_only, shortest_fifth=args.shortest_fifth)
+        if args.third_order_pairs is not None:
+            options["third_order_pairs"] = args.third_order_pairs
     if args.plan.suffix.lower() in (".yaml", ".yml"):
         if args.yaw is not None:
             raise ValueError("a ROS map already defines its yaw in the YAML file")
@@ -298,6 +300,10 @@ def main(argv=None):
     model.add_argument("--floor-xi", type=float, help="floor impedance override (inf for rigid)")
     model.add_argument("--ceiling-xi", type=float, help="ceiling impedance override (inf for rigid)")
     model.add_argument("--preset", choices=tuple(PRESETS), default="fast", help="path search settings (default fast)")
+    model.add_argument("--shortest-only", action="store_true",
+                       help="use one shortest route in the floor plan per microphone, without wall reflections")
+    model.add_argument("--third-order-pairs", choices=("face", "close", "relative"),
+                       help="pairing rule for paths with three or four edges")
     model.add_argument("--shortest-fifth", action="store_true",
                        help="include the shortest path if it bends at five corners")
     model.add_argument("--lmax", type=float, help="maximum path length in metres")
@@ -325,8 +331,10 @@ def main(argv=None):
         parser.error("specify --output, --preview, --arrivals or --grid-info")
     if args.allow_shrink and args.max_cell is None:
         parser.error("--allow-shrink requires --max-cell")
-    if args.shortest_fifth and not (args.output or args.arrivals):
-        parser.error("--shortest-fifth requires --output or --arrivals")
+    if not (args.output or args.arrivals):
+        for name in ("shortest_fifth", "shortest_only", "third_order_pairs"):
+            if getattr(args, name):
+                parser.error("--%s requires --output or --arrivals" % name.replace("_", "-"))
     if args.max_detour is not None:
         args.keep_connected = True
     if args.cell is not None:
