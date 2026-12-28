@@ -47,11 +47,11 @@ A wall blocks the direct path from a source to four microphones arranged in a sq
 The grid uses 0.2 m cells. A `1` marks a wall and a `0` marks free space. Five empty cells
 form a 1 m doorway. Source and microphone positions are `(x, y, z)` in metres.
 
-To isolate early arrivals, the example limits path lengths to 6 m (`lmax`). It sets the upper
-frequency limit (`fmax`) to 2 kHz and uses the same normalized impedance (`xi`) for all surfaces.
-You can set
-[floor and ceiling impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
-separately.
+The output lasts 100 ms (`duration=0.1`), but the example keeps only paths up to 6 m long
+(`lmax=6`). At 343 m/s, these paths arrive within 17.5 ms. The upper frequency limit
+(`fmax`) is 2 kHz. All surfaces have the same
+[normalized impedance](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
+(`xi=18`), equivalent to a random-incidence absorption coefficient of about 0.32.
 
 ```python
 import numpy as np
@@ -86,7 +86,7 @@ else:
 ```
 
 The output is `(4, 1600) d2 15.03`. Each row of `h` contains one microphone's impulse
-response, sampled at 16 kHz for 100 ms. The first sound reaches the **array centre**
+response, sampled at 16 kHz. The first sound reaches the **array centre**
 after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door jamb.
 
 <p align="center">
@@ -123,7 +123,9 @@ diffracted signal. No other component contributes at these frequencies.
 The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#analyse-the-response)
 shows how to inspect individual paths. You can also give each microphone a
 [directional response](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#directivity)
-and compare several orientations at the same position.
+and compare several orientations at the same position. Directivity applies to early paths
+only. [Check the orientation on site](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#microphone-orientation)
+before choosing a microphone placement.
 
 ## Use your own floor plan
 
@@ -197,7 +199,7 @@ the orange path.
 </p>
 
 The [maps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#doorway-maps)
-show the levels in the opening scene from 250 Hz to 1.6 kHz, relative to direct sound at 1 m.
+show simulated levels in the opening scene from 250 Hz to 1.6 kHz, relative to direct sound at 1 m.
 On a 5 cm grid in the upper-right room, 15% of positions exceed −60 dB with ISM, 85% with
 first-order diffraction included and 100% with both first- and second-order diffraction.
 
@@ -214,7 +216,16 @@ The two close-ups show the change in the upper-right room relative to the previo
 The new paths can reinforce other arrivals (orange) or partly cancel them (blue). The
 median absolute change is 1.4 dB for third order and 0.4 dB for fourth order.
 Use [OrderMaps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#maps-by-diffraction-order)
-to plot the same quantities on your own floor plan.
+to plot the same quantities on your own floor plan. For a large map,
+`room.iter_transfer_grid` gives you one row at a time.
+
+### Measurements in an office and kitchen
+
+We calibrated the level where the source was in sight and compared [early sound levels](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#measurements)
+where a wall blocked the direct path. The median absolute error was 0.76 dB
+from the office to the kitchen and 3.38 dB
+from the kitchen to the office. The recordings were aligned to the first arrival,
+so this comparison cannot establish absolute travel times.
 
 ## Recordings and moving sources
 
@@ -233,8 +244,9 @@ The graph shows the combined level of all modelled paths against distance walked
 first doorway, the ISM curve has gaps where no direct or reflected path reaches the microphone.
 Diffracted sound reaches the microphone throughout the walk.
 
-Use `room.render(source, array, signal, fs)` to simulate a mono recording at every
-microphone. The result includes the reverberation after the recording ends.
+Use `room.render(source, array, signal, fs)` to simulate how each microphone records
+a mono signal. The output includes the full response to the last sample.
+Pass `tail=True` to add diffuse reverberation. This part is independent of microphone orientation.
 The [command line](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#recordings-and-wav-files)
 can write the result directly to a multichannel WAV file.
 
