@@ -111,6 +111,7 @@ width and all four positions together.
 | `room.visibility_intervals(a, b, times=t)` | Times when the direct path is clear during straight moves between positions. |
 | `room.route_clearance(positions)` | Distance to the nearest wall along each straight move. Include z coordinates to check the floor and ceiling too. |
 | `room.transfer_grid(source, x, y, z, freqs)` | A horizontal sound field. Walls and the source are masked with NaN. |
+| `room.iter_transfer_grid(source, x, y, z, freqs)` | One row of the field per y coordinate, in input order. |
 
 Pressure is relative to the free field at 1 m. Azimuth points toward the arriving sound, measured
 counterclockwise from +x. `lmax` limits path length in metres and `fmax` limits bandwidth in Hz.
@@ -708,3 +709,9 @@ and orange an increase. The colours saturate at ±4 dB. The arrays keep the full
 without Matplotlib. Walls, the source and points outside the room stay NaN. Silence has a level
 of −∞ dB. A transition out of silence gives +∞ dB, a transition into silence gives −∞ dB and
 two silent orders give zero change.
+
+For a large map, `room.iter_transfer_grid` takes the same arguments as
+`room.transfer_grid`. Each row has shape `(len(x), len(freqs))`.
+With `components=True` each row is a dictionary keyed by path kind.
+Write each row to disk or reduce it to levels before requesting the next one.
+This keeps the full array of complex pressures out of memory.
