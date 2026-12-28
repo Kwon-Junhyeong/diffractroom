@@ -815,6 +815,40 @@ def test_microphone_mask_matches_individual_checks():
     np.testing.assert_array_equal(room._free_mask(room.to_grid(points)), expected)
 
 
+@pytest.mark.parametrize("components", [False, True])
+def test_stream_grid_rows(components, monkeypatch):
+    room = Room(door_grid(), backend="numpy", double_diffraction="utd", use_numba=False)
+    source = np.array([4.5, 4.5, 1.4])
+    x, y = np.array([6., 4.5, 3., 3.]), np.array([7.6, 6.1, 4.5, -1.])
+    f = np.array([600., 0., 330.])
+    opts = dict(components=components, lmax=6., receiver_directivity=cardioid([1., 1., 0.]), channel_batch=3)
+    expected = room.transfer_grid(source, x, y, 1.4, f, **opts)
+    calls = []
+    transfer = room._array_transfer
+
+    def compute(*args, **kwargs):
+        calls.append(1)
+        return transfer(*args, **kwargs)
+
+    monkeypatch.setattr(room, "_array_transfer", compute)
+    with pytest.raises(ValueError, match="empty"):
+        room.iter_transfer_grid(source, x, [], 1.4, f)
+    rows = room.iter_transfer_grid(source, x, y, 1.4, f, **opts)
+    assert not calls
+    source[:], x[:], y[:], f[:] = 0., -1., -1., 0.
+    first = next(rows)
+    assert len(calls) == 1
+    result = [first, *rows]
+    assert len(calls) == 3
+    if components:
+        for k, values in expected.items():
+            np.testing.assert_array_equal(np.stack([row[k] for row in result]), values)
+    else:
+        np.testing.assert_array_equal(np.stack(result), expected)
+        assert np.isnan(result[-1]).all()
+        assert np.isnan(result[2][1]).all()
+
+
 def test_transfer_grid_matches_individual_microphones():
     room = Room(door_grid(), device="cpu", use_numba=False)
     src = (4.5, 4.5, 1.4)

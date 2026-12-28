@@ -1848,8 +1848,46 @@ class Room:
             not one-dimensional, the height is outside the room, lmax is not positive, channel_batch is not a
             positive integer or the torch backend does not support dtype.
         """
-        s = self._check(source, "source")
+        shape, keys, rows = self._grid_rows(source, x, y, z, freqs, lmax, components, dtype, channel_batch,
+                                            source_directivity, receiver_directivity)
+        grids = {k: np.empty(shape, complex) for k in keys}
+        for j, row in enumerate(rows):
+            for k in keys:
+                grids[k][j] = row[k]
+        return grids if components else grids["total"]
+
+    def iter_transfer_grid(self, source, x, y, z, freqs, *, lmax=None, components=False, dtype=None, channel_batch=1,
+                           source_directivity=None, receiver_directivity=None):
+        """Compute one row of a horizontal sound field at a time.
+
+        Parameters
+        ----------
+        source, x, y, z, freqs
+            Source position, grid axes, height and frequencies as in `transfer_grid`.
+        lmax, components, dtype, channel_batch, source_directivity, receiver_directivity
+            Same options as `transfer_grid`.
+
+        Returns
+        -------
+        iterator of ndarray or dict
+            Each row corresponds to one y coordinate in input order and has its own storage.
+            A row has shape (len(x), number of frequencies), or one such array per path kind
+            when components=True. Points outside free space and at the source are NaN.
+
+        Raises
+        ------
+        ValueError
+            For invalid inputs as in `transfer_grid`. Errors in individual rows occur during iteration.
+        """
+        _, _, rows = self._grid_rows(source, x, y, z, freqs, lmax, components, dtype, channel_batch,
+                                     source_directivity, receiver_directivity)
+        return rows if components else (row["total"] for row in rows)
+
+    def _grid_rows(self, source, x, y, z, freqs, lmax, components, dtype, channel_batch,
+                   source_directivity, receiver_directivity):
+        s = self._check(source, "source").copy()
         f, lm = self._transfer_params(freqs, lmax, dtype)
+        f = f.copy()
         channel_batch = _batch_size(channel_batch)
         _check_directivity(source_directivity)
         if receiver_directivity is not None and not callable(receiver_directivity):
@@ -1859,21 +1897,27 @@ class Room:
             raise ValueError("z must lie between the floor and the ceiling")
         shape = (len(y), len(x), len(f))
         keys = self.model.components if components else ("total",)
-        grids = {k: np.full(shape, complex(np.nan, np.nan)) for k in keys}
-        for j, row in enumerate(y):
-            pts = np.column_stack((x, np.full(len(x), row), np.full(len(x), float(z))))
-            grid = self.to_grid(pts)
-            valid = self._free_mask(grid) & ~self._coincident(grid, s)
-            if not valid.any():
-                continue
-            parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype, channel_batch, source_directivity,
-                                         receiver_directivity=receiver_directivity)
-            if components:
-                for k in keys:
-                    grids[k][j, valid] = parts[k]
-            else:
-                grids["total"][j, valid] = sum(parts.values())
-        return grids if components else grids["total"]
+        pts = np.empty((len(x), 3))
+        pts[:, 0], pts[:, 2] = x, float(z)
+
+        def rows():
+            for coordinate in y:
+                pts[:, 1] = coordinate
+                grid = self.to_grid(pts)
+                valid = self._free_mask(grid) & ~self._coincident(grid, s)
+                row = {k: np.full(shape[1:], complex(np.nan, np.nan)) for k in keys}
+                if valid.any():
+                    parts = self._array_transfer(s, MicArray(pts[valid]), f, lm, dtype, channel_batch,
+                                                 source_directivity, receiver_directivity=receiver_directivity)
+                    if components:
+                        for k in keys:
+                            row[k][valid] = parts[k]
+                    else:
+                        row["total"][valid] = sum(parts.values())
+                    del parts
+                yield row
+
+        return shape, keys, rows()
 
     def _rir_nfft(self, n, fs, lm, dz=0.):
         # A path leg lies within the room diagonal between consecutive reflections.
