@@ -1,8 +1,6 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.7.0/docs/fig/diffractroom_dark.png">
-    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.7.0/docs/fig/diffractroom.png" width="438" alt="diffractroom">
-  </picture>
+  <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.7.0/docs/fig/diffractroom.png#gh-light-mode-only" width="438" alt="diffractroom">
+  <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.7.0/docs/fig/diffractroom_dark.png#gh-dark-mode-only" width="438" alt="diffractroom">
 </h1>
 
 <p align="center">Compute room impulse responses from floor plans in Python, including diffraction at doorways and corners.</p>
