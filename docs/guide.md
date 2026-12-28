@@ -52,6 +52,11 @@ Save [plan.png](../examples/plan.png) in the working directory. The image is 460
 and spans 9.2 m. The lower-left corner is (0, 0), x increases to the right and y increases
 upward. Heights are measured from the floor. Black pixels mark walls.
 
+This plan has more corners and a longer path limit than the doorway example. On a CPU the
+calculation can take several minutes. To run the edge integrals with Numba, install
+`diffractroom[all]` and add `device="cpu", btm_kernel="numba"` to the
+`Room.from_image` call below. Numba compiles the kernels on first use.
+
 ```python
 def plan_responses(filename):
     from diffractroom import Room
@@ -64,7 +69,8 @@ def plan_responses(filename):
 responses = plan_responses("plan.png")
 ```
 
-The result has shape `(3, 800)`. Rows follow the microphone numbers in the
+The result has shape `(3, 800)`. Each row spans 50 ms at 16 kHz. At 343 m/s the 13.7 m path limit
+corresponds to about 40 ms of travel time. Rows follow the microphone numbers in the
 [figure](../README.md#use-your-own-floor-plan). To use another plan, change the physical
 width and all four positions together.
 
