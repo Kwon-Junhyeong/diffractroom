@@ -922,38 +922,37 @@ class Model:
         move = (gap > 1e-7) & (np.abs(ph - near) < offset)
         return np.where(move, near + np.copysign(offset, ph - near), ph)
 
-    def _pair_faces(self, s, a, b, r, sb, ca, cb, x, y, z):
-        """Return the four angular factors and two reflection factors at each edge."""
+    def _edge_factors(self, u, v, ci, si, so, sb):
+        """Four angular factors and the two reflected terms at one impedance wedge."""
         if _estimating():
-            return (np.ones_like(s),) * 12
+            return (np.ones_like(u),) * 6
         end = 1.5 * np.pi
+        xi = self._edge_impedance(ci)
+        eta = 1. / (xi * np.maximum(sb, 1e-3))
+        lengths = self.g.face_len[ci]
+        fade = 1 - np.exp(-((np.abs(u - v) - np.pi) / SB_FADE) ** 2)
 
-        def edge(u, v, ci, si, so):
-            xi = self._edge_impedance(ci)
-            eta = 1. / (xi * np.maximum(sb, 1e-3))
-            lengths = self.g.face_len[ci]
-            fade = 1 - np.exp(-((np.abs(u - v) - np.pi) / SB_FADE) ** 2)
+        def face(incident, outgoing, side):
+            def weight(angle, cosine, distance):
+                w = self.face_W(cosine, np.minimum(lengths[:, side], distance), xi)
+                # The weight tends to one beyond the face extension.
+                return w + (1 - w) * _smoothstep((angle - np.pi) / SB_FADE)
 
-            def face(incident, outgoing, side):
-                def weight(angle, cosine, distance):
-                    w = self.face_W(cosine, np.minimum(lengths[:, side], distance), xi)
-                    # The weight tends to one beyond the face extension.
-                    return w + (1 - w) * _smoothstep((angle - np.pi) / SB_FADE)
+            p = sb * np.abs(np.sin(incident))
+            q = sb * np.abs(np.sin(outgoing))
+            w = np.minimum(weight(incident, p, si), weight(outgoing, q, so))
+            near = sb * np.sin(np.minimum(np.minimum(incident, outgoing), .5 * np.pi))
+            w *= _smoothstep(near / UTD_GRAZING)
+            rr = self._refl_np((si * p + so * q) / (si + so), xi)
+            return w, 1 + fade * w * (rr - 1)
 
-                p = sb * np.abs(np.sin(incident))
-                q = sb * np.abs(np.sin(outgoing))
-                w = np.minimum(weight(incident, p, si), weight(outgoing, q, so))
-                near = sb * np.sin(np.minimum(np.minimum(incident, outgoing), .5 * np.pi))
-                w *= _smoothstep(near / UTD_GRAZING)
-                rr = self._refl_np((si * p + so * q) / (si + so), xi)
-                return w, 1 + fade * w * (rr - 1)
+        w0, r0 = face(u, v, 0)
+        wn, rn = face(end - u, end - v, 1)
+        factors = impedance._pair_factors(u, v, eta, w0, wn, fade)
+        return factors + (rn, r0)
 
-            w0, r0 = face(u, v, 0)
-            wn, rn = face(end - u, end - v, 1)
-            factors = impedance._pair_factors(u, v, eta, w0, wn, fade)
-            return factors + (rn, r0)
-
-        return edge(s, a, ca, x, y) + edge(b, r, cb, y, z)
+    def _pair_faces(self, s, a, b, r, sb, ca, cb, x, y, z):
+        return self._edge_factors(s, a, ca, x, y, sb) + self._edge_factors(b, r, cb, y, z, sb)
 
     def btm_faces(self, tS, tA, tB, tR, sinb, ca, cb, sS, s0, sR):
         """Return two factors per edge for higher orders and rigid pairs."""
@@ -980,7 +979,7 @@ class Model:
             return functions
         return tuple(partial(cache.face_terms, fn) for fn in functions)
 
-    def _triple_items(self, sel, A, hs, m, zi, zr, zfac, btm_faces):
+    def _triple_items(self, sel, A, hs, m, zi, zr, zfac, cache):
         """Build third-order BTM items for the selected paths and height images.
 
         Return the items, sin(beta) [P, Z] and a function that selects the masked entries.
@@ -998,17 +997,23 @@ class Model:
         ang_in = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_]].virt_a) for n_ in ia]
         ang_out = lambda j: [g.corners[sel[n_][1][j[n_]]].phi(*sel[n_][2][j[n_] + 1].virt_b) for n_ in ia]
         tS, tA, tB0, tB1, tC, tR = ang_in(A), ang_out(A), ang_in(A + 1), ang_out(A + 1), ang_in(A + 2), ang_out(A + 2)
-        tA, tB1, tR = self._btm_out(tS, tA), self._btm_out(tB0, tB1), self._btm_out(tC, tR)
-        rS, d0, d1, rR = X[ia, A], hs[ia, A + 1], hs[ia, A + 2], Ht[:, 0] - X[ia, A + 2]
-        cA, cB, cC = (P_([sel[n_][1][A[n_] + j] for n_ in ia]).astype(int) for j in range(3))
+        # Sum the last leg from the receiver to retain short distances near a corner.
+        tail = np.cumsum(hs[:, ::-1], 1)
+        lengths = (X[ia, A], hs[ia, A + 1], hs[ia, A + 2], tail[ia, hs.shape[1] - A - 4])
+        distances = [P_(d) for d in lengths]
+        angles, factors = [], []
         sb = sinb[m]
-        fA0, fAn, fB0, fBn = btm_faces(P_(tS), P_(tA), P_(tB0), P_(tB1), sb, cA, cB, P_(rS) / sb, P_(d0) / sb,
-                                       P_(d1) / sb)
-        _, _, fC0, fCn = btm_faces(P_(tB0), P_(tB1), P_(tC), P_(tR), sb, cB, cC, P_(d0) / sb, P_(d1) / sb,
-                                   P_(rR) / sb)
-        items = np.stack([P_(rS), P_(d0), P_(d1), P_(rR), np.broadcast_to(zi[None, :], m.shape)[m],
-                          np.full(int(m.sum()), zr), P_(tS), P_(tA), P_(tB0), P_(tB1), P_(tC), P_(tR), r[m],
-                          fA0, fAn, fB0, fBn, fC0, fCn], 1)
+        edge = self._edge_factors if cache is None else partial(cache.face_terms, self._edge_factors)
+        for j, (u, v) in enumerate(((tS, tA), (tB0, tB1), (tC, tR))):
+            u, v = P_(self._btm_out(v, u)), P_(self._btm_out(u, v))
+            angles.extend((u, v))
+            if self.xi is None:
+                factors.extend((np.ones_like(u), np.ones_like(u)))
+            else:
+                ci = P_([sel[n][1][A[n] + j] for n in ia]).astype(int)
+                factors.extend(edge(u, v, ci, distances[j] / sb, distances[j + 1] / sb, sb)[:4])
+        items = np.stack([*distances, np.broadcast_to(zi[None, :], m.shape)[m], np.full(len(sb), zr),
+                          *angles, r[m], *factors], 1)
         return items, sinb, P_
 
     def _fifth_images(self, row, f, k, zi, zr, nzr, lmax, cache, grid_hz):
@@ -1553,7 +1558,7 @@ class Model:
             if not m.any():
                 continue
             A = np.array([anchor if anchor is not None else (1 if p[0] == "CT" else 0) for p in sel])
-            items, sinb, P_ = self._triple_items(sel, A, hs, m, zi, zr, zfac, btm_faces)
+            items, sinb, P_ = self._triple_items(sel, A, hs, m, zi, zr, zfac, cache)
             fac = None
             if kind == "d4":
                 ia = np.arange(len(sel))

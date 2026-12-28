@@ -512,9 +512,12 @@ def _edge_spacing(f, span, ppw, sound_speed):
 
 
 def _edge_grid(f, span, ppw, dt, device, sound_speed=C_SOUND):
-    """Return edge spacing, time bin width, grid offsets and cosine taper."""
+    """Centre the triple grid so reflected height images use the same nodes in reverse."""
+    torch = require_torch()
     dz, dtb, u0, end = _edge_spacing(f, span, ppw, sound_speed)
-    return dz, dtb, *_edge_offsets(u0, end, dz, span, dt, device)
+    n = math.ceil((end - u0) / dz)
+    u = (torch.arange(n, device=device, dtype=dt) - .5 * (n - 1)) * dz
+    return dz, dtb, u, _taper(u, span)
 
 
 def _edge_offsets(u0, end, dz, span, dt, device):
@@ -1137,7 +1140,8 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
                   channel_ends=None, *, sound_speed=C_SOUND, kernel=None, grid_hz=None):
     """Sum third-order BTM transfer functions with optional frequency weights [n, F] into a complex tensor [F].
 
-    Each item contains (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight, fA0, fAn, fB0, fBn, fC0, fCn).
+    Each item starts with (rS, d0, d1, rR, zs, zr, thS, thA, thB0, thB1, thC, thR, weight).
+    Each edge has either two face factors (0, n) or four angular factors in sign order (++,+-,-+,--).
     Distances and heights are in metres, wedge angles in radians. lcut limits the integration path length (m).
     factor(slice) supplies the weights. record(slice, values) receives each weighted block before summation.
     channel_ends gives cumulative row counts for separate sums.
@@ -1201,9 +1205,19 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
 
 def _triple_grids(it, N, dz):
     rS, d0, d1, rR = it[:, :4].T
-    nA, cA, wA = _beta_terms(it[:, 6], it[:, 7], rS, d0, it[:, 13], it[:, 14])
-    nB, cB, _ = _beta_terms(it[:, 8], it[:, 9], d0, d1, it[:, 15], it[:, 16])
-    nC, cC, wC = _beta_terms(it[:, 10], it[:, 11], d1, rR, it[:, 17], it[:, 18])
+
+    def terms(j, p, q):
+        a = 6 + 2 * j
+        if it.shape[1] == 19:
+            b = 13 + 2 * j
+            return _beta_terms(it[:, a], it[:, a + 1], p, q, it[:, b], it[:, b + 1])
+        b = 13 + 4 * j
+        num, den, width = _beta_terms(it[:, a], it[:, a + 1], p, q, 1., 1.)
+        return num * it[:, b:b + 4], den, width
+
+    nA, cA, wA = terms(0, rS, d0)
+    nB, cB, _ = terms(1, d0, d1)
+    nC, cC, wC = terms(2, d1, rR)
 
     grids = []
     stats = _integration_stats.get()

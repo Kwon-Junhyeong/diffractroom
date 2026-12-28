@@ -1731,6 +1731,27 @@ def test_wall_impedance_at_close_edges(scene, s, r, name):
     np.testing.assert_allclose(actual[name], expected[name], atol=1e-13, rtol=1e-10)
 
 
+@pytest.mark.parametrize("xi", [None, 18.])
+def test_close_triples_reciprocity(xi):
+    pytest.importorskip("torch")
+    s, r = (5., 4.2, 1.4), (8., 1.6, .2)
+    room = Room(slit_room(), device="cpu", xi=xi, close_triples=True, third_order_far=3.,
+                floor_ceiling_order=1, btm_span=1., btm_ppw=4., use_numba=False)
+    limit = room.first_arrival(s, r)["length"] + .5
+    results = []
+    for source, receiver in ((s, r), (r, s)):
+        paths = room.prepare(source, receiver, lmax=limit, reuse=True)
+        triples = paths._paths[0]["d3"]
+        assert triples and all(row[0] == 3 for row in triples)
+        f = [300., 510., 700., 1000.]
+        result = paths.transfer(f, components=True)["d3"]
+        assert np.linalg.norm(result) > 1.e-4
+        np.testing.assert_allclose(paths.transfer(f, components=True, block_size=2)["d3"], result,
+                                   rtol=1.e-10, atol=1.e-13)
+        results.append(result)
+    np.testing.assert_allclose(*results, rtol=1.e-10, atol=1.e-13)
+
+
 def test_close_triples_slit():
     pytest.importorskip("torch")
     src, rec = (5.0, 4.2, 1.4), (8.0, 1.6, 0.2)
