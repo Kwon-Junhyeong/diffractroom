@@ -7,14 +7,15 @@ from diffractroom import MicArray, screen_transfer
 
 
 PLATE = np.array([[-.5, 0., -.5], [.5, 0., -.5], [.5, 0., .5], [-.5, 0., .5]])
+STANDING = PLATE + [0., 0., .5]
 MIC = np.array([0., -1.25, 0.])
 
 
-def _surface(src, mic, f, vertices, speed):
+def _surface(src, mic, f, vertices, speed, *, direct=True):
     """Subtract the Kirchhoff integral over triangles from the free field."""
     k = 2j * np.pi * f / speed
     d = np.linalg.norm(src - mic)
-    pressure = np.exp(-k * d) / d
+    pressure = np.exp(-k * d) / d if direct else np.zeros_like(k)
     u, w = np.polynomial.legendre.leggauss(96)
     u = (u + 1) / 2
     origin = vertices[0]
@@ -56,6 +57,70 @@ def test_tilted_screen_with_multiple_receivers():
         assert_allclose(out[i], expected, rtol=0, atol=2e-13)
         reverse = screen_transfer(rec, source, f, vertices[::-1], sound_speed=330.)
         assert_allclose(out[i], reverse[0], rtol=0, atol=2e-13)
+
+
+def test_rigid_floor_matches_surface_and_is_reciprocal():
+    rotate = Rotation.from_rotvec([0., 0., 1.23]).apply
+    offset = [1.34, -2.5, 0.]
+    vertices = rotate(STANDING) + offset
+    source = rotate([.25, 1.1, .77]) + offset
+    receivers = MicArray(rotate([[.1, -1.2, .23], [.75, -1.1, 1.23]]) + offset)
+    f = np.array([2350., 500., 1., 500.])
+    out = screen_transfer(source, receivers, f, vertices, sound_speed=330., rigid_floor=True)
+    mirror = [1., 1., -1.]
+    for i, rec in enumerate(receivers.positions):
+        expected = np.zeros_like(f, complex)
+        for src in (source, source * mirror):
+            expected += _surface(src, rec, f, vertices, 330.)
+            expected += _surface(src, rec * mirror, f, vertices, 330., direct=False)
+        assert_allclose(out[i], expected, rtol=0, atol=2e-13)
+        reverse = screen_transfer(rec, source, f, np.roll(vertices[::-1], 1, axis=0),
+                                  sound_speed=330., rigid_floor=True)
+        assert_allclose(out[i], reverse[0], rtol=0, atol=2e-13)
+
+
+@pytest.mark.parametrize("zs, zr", [(0., .25), (.15, 0.), (0., 0.)])
+def test_rigid_floor_doubles_pressure_on_the_floor(zs, zr):
+    source, rec = [.15, 1., zs], [.24, -1.2, zr]
+    f = np.linspace(0., 6000., 257)
+    actual = screen_transfer(source, rec, f, STANDING, rigid_floor=True)
+    expected = 2 * screen_transfer(source, rec, f, PLATE * [1., 1., 2.])
+    assert_allclose(actual, expected, atol=2e-13, rtol=0)
+
+
+def test_rigid_floor_world_coordinates():
+    rotate = Rotation.from_rotvec([0., 0., -.71]).apply
+
+    def world(points):
+        return (rotate(points) + [40.8, -40.2, 0.]).astype(np.float32)
+
+    vertices = world(np.roll(STANDING, -1, axis=0))
+    source, rec = [.12, 1.1, .85], [.2, -1.2, .31]
+    expected = screen_transfer(source, rec, 1000., STANDING, rigid_floor=True)
+    actual = screen_transfer(world(source), MicArray(world(rec)), 1000., vertices, rigid_floor=np.bool_(True))
+    assert_allclose(actual, expected, atol=3e-5, rtol=0)
+    with pytest.raises(ValueError, match="opposite"):
+        screen_transfer(world(source), MicArray(world([.1, 0., .5])), 1000., vertices, rigid_floor=True)
+
+
+@pytest.mark.parametrize("vertices", [
+    PLATE, STANDING[:3], STANDING + [0., 0., .001], STANDING[[0, 1, 3, 2]],
+    STANDING + [[0., 0., 0.], [0., 0., 0.], [0., .001, 0.], [0., .001, 0.]],
+    STANDING + [[0., 0., 0.], [0., 0., 0.], [.001, 0., 0.], [0., 0., 0.]],
+    STANDING + [[0., 0., 0.], [0., 0., 0.], [0., 0., .001], [0., 0., 0.]],
+])
+def test_invalid_rigid_floor_screen(vertices):
+    with pytest.raises(ValueError, match="vertical rectangle"):
+        screen_transfer(-MIC, MIC, 0., vertices, rigid_floor=True)
+
+
+def test_invalid_rigid_floor_arguments():
+    with pytest.raises(ValueError, match="rigid_floor"):
+        screen_transfer(-MIC, MIC, 0., STANDING, rigid_floor="False")
+    with pytest.raises(ValueError, match="z >= 0"):
+        screen_transfer([0., 1., -.01], MIC, 0., STANDING, rigid_floor=True)
+    with pytest.raises(ValueError, match="z >= 0"):
+        screen_transfer(-MIC, [MIC, [0., -1., -.01]], 0., STANDING, rigid_floor=True)
 
 
 def test_receiver_on_tilted_edge():

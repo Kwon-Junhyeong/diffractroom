@@ -1,4 +1,4 @@
-"""Kirchhoff diffraction by one thin planar screen in free space."""
+"""Kirchhoff diffraction by one thin planar screen."""
 import numpy as np
 from scipy.fft import fft, next_fast_len
 from scipy.spatial import ConvexHull, QhullError
@@ -21,11 +21,30 @@ def _roundoff(points, dtype, normal):
     return .5 * (spacing @ abs(normal))
 
 
-def _screen(vertices):
+def _extend_to_image(p):
+    """Join a vertical rectangle to its reflection across z = 0."""
+    error = "rigid_floor requires four vertices of a vertical rectangle with its bottom edge at z = 0"
+    floor = p[:, 2] == 0
+    start = np.flatnonzero(floor & np.roll(floor, -1))
+    if len(p) != 4 or len(start) != 1 or np.any(p[:, 2] < 0):
+        raise ValueError(error)
+    p = np.roll(p, -start[0], axis=0)
+    tol = 64 * np.finfo(float).eps * np.ptp(p, axis=0).max()
+    if abs(p[2, 2] - p[3, 2]) > tol or np.any(abs(p[2:, :2] - p[1::-1, :2]) > tol):
+        raise ValueError(error)
+    height = p[2:, 2].mean()
+    p[2:, :2] = p[1::-1, :2]
+    p[:, 2] = [-height, -height, height, height]
+    return p
+
+
+def _screen(vertices, rigid_floor=False):
     raw = _measurement(vertices, "vertices")
     p = np.asarray(raw, float)
     if p.ndim != 2 or p.shape[1] != 3 or len(p) < 3 or not np.isfinite(p).all():
         raise ValueError("vertices must be at least three finite (x, y, z) positions in metres")
+    if rigid_floor:
+        p = _extend_to_image(p)
     origin = p.mean(axis=0)
     p = p - origin
     normal = np.cross(p, np.roll(p, -1, axis=0)).sum(axis=0)
@@ -171,12 +190,14 @@ def _response(vertices, src, rec, k, wavelength):
     return response * np.exp(-1j * k * distance) / distance
 
 
-def screen_transfer(source, array, freqs, vertices, *, sound_speed=C_SOUND):
-    """Free-field transfer functions across one thin opaque screen.
+def screen_transfer(source, array, freqs, vertices, *, sound_speed=C_SOUND, rigid_floor=False):
+    """Transfer functions across one thin opaque screen.
 
     The Kirchhoff approximation integrates over the perimeter of a flat
     convex polygon. The result includes the direct sound. The screen has
-    no thickness, transmission or material parameters.
+    no thickness, transmission or material parameters. With a rigid floor,
+    the screen extends to its mirror image and the pressures from the
+    source and its image add coherently.
 
     Parameters
     ----------
@@ -191,12 +212,19 @@ def screen_transfer(source, array, freqs, vertices, *, sound_speed=C_SOUND):
         Supply each corner once. Consecutive sides must not be collinear.
     sound_speed : float, optional
         Speed of sound in m/s.
+    rigid_floor : bool, optional
+        Include reflection from an infinite rigid floor at z = 0. The screen
+        must be a vertical rectangle with its bottom edge on the floor.
+        The source and microphones must be at or above the floor. By default
+        the screen is in free space.
 
     Returns
     -------
     ndarray of complex128, shape (M, F)
         Pressure relative to the free-field amplitude at 1 m, as in Room.transfer.
     """
+    if not isinstance(rigid_floor, (bool, np.bool_)):
+        raise ValueError("rigid_floor must be True or False")
     speed = _sound_speed(sound_speed)
     f = _frequencies(freqs)
     raw = _measurement(source, "source")
@@ -205,7 +233,9 @@ def screen_transfer(source, array, freqs, vertices, *, sound_speed=C_SOUND):
         raise ValueError("source must be a finite (x, y, z) position in metres")
     positions, dtype, error = _mic_input(array)
     mics = MicArray(positions).positions
-    origin, p, normal, tol = _screen(vertices)
+    if rigid_floor and (src[2] < 0 or np.any(mics[:, 2] < 0)):
+        raise ValueError("source and microphones must be at or above the rigid floor (z >= 0)")
+    origin, p, normal, tol = _screen(vertices, rigid_floor)
     src_tol = tol + _roundoff(src, raw.dtype, normal)
     mic_tol = tol + (_roundoff(mics, dtype, normal) if error is None else np.asarray(error) @ abs(normal))
     src = src - origin
@@ -219,6 +249,11 @@ def screen_transfer(source, array, freqs, vertices, *, sound_speed=C_SOUND):
     if active.any():
         k = 2 * np.pi * f[active] / speed
         wavelength = speed / f.max()
+        if rigid_floor:
+            image = src * [1., 1., -1.]
         for i, rec in enumerate(mics):
-            out[i, active] = _response(p, src, rec, k, wavelength)
+            pressure = _response(p, src, rec, k, wavelength)
+            if rigid_floor:
+                pressure += _response(p, image, rec, k, wavelength)
+            out[i, active] = pressure
     return out
