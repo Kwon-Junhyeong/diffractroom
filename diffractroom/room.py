@@ -1540,7 +1540,9 @@ class Room:
             If the source, or with check_model the point, is not in the free space, or if the point is not (x, y, z)
             or coincides with the source, or if lmax is not positive.
         """
-        s, p = self._check(source, "source"), np.asarray(point, float)
+        if isinstance(point, MicArray):
+            raise ValueError("use first_arrivals for a MicArray or pass a single point")
+        s, p = self._check(source, "source"), np.asarray(_measurement(point, "point"), float)
         lm = self._path_limits(lmax, None)
         if p.shape != (3,) or not np.isfinite(p).all():
             raise ValueError("point must be three finite coordinates (x, y, z) in metres")
@@ -1570,6 +1572,54 @@ class Room:
                     out.update(modelled=bool(length <= L3 + 1e-6), model_length=float(length),
                                model_delay=float(length / self.sound_speed))
         return out
+
+    def first_arrivals(self, source, array, *, duration=0.1, lmax=None, return_path=False):
+        """Check the first arrival at each microphone before synthesizing a response.
+
+        Parameters
+        ----------
+        source : array_like, shape (3,)
+            Source position in metres.
+        array : MicArray or array_like, shape (M, 3)
+            Microphone positions in metres, in channel order.
+        duration : float, optional
+            Response duration in seconds. The end of the window is excluded.
+        lmax : float, optional
+            Path length limit in metres, with the same default as rir.
+        return_path : bool, optional
+            Include the points and events of the shortest geometric path.
+
+        Returns
+        -------
+        list of dict or None
+            Each entry contains the fields of first_arrival, or None if there
+            is no route. The status is "outside_window", "beyond_limit",
+            "included", "no_model_path" or "later". The flag model_in_window
+            indicates whether any model path arrives before the end of the
+            window, irrespective of its pressure gain.
+        """
+        duration = _positive("duration", duration)
+        limit = self._rir_limit(duration, lmax)
+        arr = array if isinstance(array, MicArray) else MicArray(array)
+        return [self._arrival_in_window(source, p, duration, limit, return_path) for p in arr.positions]
+
+    def _arrival_in_window(self, source, point, duration, limit, return_path):
+        a = self.first_arrival(source, point, lmax=limit, return_path=return_path)
+        if a is None:
+            return None
+        end = self.sound_speed * duration
+        a["model_in_window"] = a["model_length"] is not None and self._inclusive_limit(a["model_length"]) < end
+        if self._inclusive_limit(a["length"]) >= end:
+            a["status"] = "outside_window"
+        elif a["modelled"]:
+            a["status"] = "included"
+        elif a["length"] > self._inclusive_limit(limit):
+            a["status"] = "beyond_limit"
+        elif a["model_delay"] is None:
+            a["status"] = "no_model_path"
+        else:
+            a["status"] = "later"
+        return a
 
     def _array_frame(self, s, arr):
         """Validate the microphones and find the centre and radius for pruning image trees."""

@@ -204,6 +204,7 @@ def test_cells_touching_at_a_vertex_close_the_free_space(use_numba):
     src, mic = (3.1, 0.9, 1.4), (0.9, 3.1, 1.0)
     assert not room.line_of_sight(src, mic)
     assert room.first_arrival(src, mic) is None
+    assert room.first_arrivals(src, mic) == [None]
     assert np.all(room.transfer(src, MicArray([mic]), [250.0, 500.0]) == 0)
 
 
@@ -524,6 +525,28 @@ def test_shadow_needs_diffraction():
     assert np.abs(parts["d1"][0, 0]) > 0
 
 
+def test_arrivals_by_channel():
+    room = Room(np.zeros((8, 8)), cell=1., sound_speed=340., backend="numpy",
+                double_diffraction="utd", use_numba=False)
+    src = (1., 2., 1.)
+    array = MicArray([(5., 2., 1.), (3., 2., 1.), (4., 2., 1.)])
+    results = room.first_arrivals(src, array, lmax=3., return_path=True)
+    assert [a["status"] for a in results] == ["beyond_limit", "included", "included"]
+    assert [a["model_in_window"] for a in results] == [False, True, True]
+    for a, p in zip(results, array.positions):
+        np.testing.assert_allclose(a["points"], [src, p])
+    window = room.first_arrivals(src, array.positions, duration=3. / 340.)
+    assert [a["status"] for a in window] == ["outside_window", "included", "outside_window"]
+    assert window[-1]["modelled"] and not window[-1]["model_in_window"]
+    boundary, = room.first_arrivals(src, (1.4, 2., 1.), duration=.4 / 340.)
+    assert boundary["status"] == "outside_window" and not boundary["model_in_window"]
+    with pytest.raises(ValueError, match="first_arrivals"):
+        room.first_arrival(src, array)
+    for option in [dict(duration=np.nan), dict(duration=0.), dict(lmax=-1.)]:
+        with pytest.raises(ValueError):
+            room.first_arrivals(src, array, **option)
+
+
 def test_first_arrival():
     occ = l_room()[1:-1, 1:-1].copy()          # Padding shifts the grid origin
     room = Room(occ, origin=(5.0, -2.0), preset="fast", double_diffraction="utd", backend="numpy", max_length=8.0)
@@ -786,6 +809,10 @@ def test_fourth_order_two_doors():
     assert fa["model_delay"] > fa["delay"]
     cut = off.first_arrival(src, rec, lmax=(fa["model_length"] + fa["length"]) / 2)
     assert cut["model_delay"] is cut["model_length"] is None
+    limit = (fa["model_length"] + fa["length"]) / 2
+    assert off.first_arrivals(src, rec, lmax=limit)[0]["status"] == "no_model_path"
+    late, = off.first_arrivals(src, rec, duration=limit / C_SOUND, lmax=20.)
+    assert late["status"] == "later" and not late["model_in_window"]
     on = Room(two_doors(), fourth_order=True, **kw)
     assert on.first_arrival(src, rec)["modelled"]
     pats = {p[0] for p in on.paths(src, rec)["d4"]}

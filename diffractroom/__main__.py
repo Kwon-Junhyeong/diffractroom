@@ -154,7 +154,7 @@ def _arrivals(room, args):
         for j, mic in enumerate(args.mic, 1):
             pair = f"Source {i} -> mic {j}"
             try:
-                a = room.first_arrival(source, mic, lmax=limit, return_path=bool(args.preview))
+                a = room._arrival_in_window(source, mic, args.duration, limit, bool(args.preview))
             except ValueError as exc:
                 raise ValueError(f"{pair}: {exc}") from exc
             if a is None:
@@ -163,18 +163,18 @@ def _arrivals(room, args):
             if args.preview:
                 paths.append(a)
             kind = a["kind"] if a["corners"] else "direct"
-            if a["delay"] >= args.duration:
+            if a["status"] == "outside_window":
                 status = "outside the response window (increase --duration)"
-            elif a["modelled"]:
+            elif a["status"] == "included":
                 status = "included"
-            elif a["length"] > room._inclusive_limit(limit):
+            elif a["status"] == "beyond_limit":
                 status = "beyond the path limit (increase --lmax)"
-            elif a["model_delay"] is None:
+            elif a["status"] == "no_model_path":
                 status = "no model path within the length limit"
             else:
                 delay = a["model_delay"] - a["delay"]
                 status = f"first model path arrives {1000 * delay:.3f} ms later"
-                if a["model_delay"] >= args.duration:
+                if not a["model_in_window"]:
                     status += " (outside the response window)"
             print(f"{pair}  {kind}  {a['length']:.3f} m  {1000 * a['delay']:.3f} ms  {status}")
     return paths
