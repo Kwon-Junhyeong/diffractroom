@@ -8,6 +8,7 @@ responses measured through three doors in two buildings.
 | Sound level and arrival direction on random floor plans | [Fast preset](#simulated-responses) and [errors by split and wall condition](../benchmark/README.md#fast-preset-in-040) |
 | Sound through doors in two buildings | [Measured level and azimuth errors](#measurements) |
 | Effect of diffraction order and path length | [Single features](#scenes-with-one-feature) and [random floor plans](#random-floor-plans) |
+| Effect of higher orders in the three rooms | [Doorway maps](#doorway-maps) |
 | CPU and GPU performance | [Speed](#speed) |
 
 To evaluate a model on the random plans, download the [benchmark data](https://doi.org/10.5281/zenodo.25121120)
@@ -561,7 +562,45 @@ Eyring value, because modes running parallel to floor and ceiling decay slowly w
 reacting surface vanishes at grazing incidence. The diffusion tail does not reproduce this; furnished rooms are
 expected to be closer to diffuse, and level and decay should be calibrated on recordings.
 
+## Doorway maps
+
+The [maps in the README](../README.md#contributions-by-diffraction-order) use the same three rooms as the
+opening animation. The source and receivers are 1.5 m above the floor. The source is at (1.7, 4.4) m
+on an 8.8 m by 6.2 m plan with a ceiling height of 2.5 m. Path lengths are limited to 13 m.
+
+At each position we sum the complex pressures of the included paths before computing the mean squared
+magnitude over 250 to 1600 Hz in 25 Hz steps. Levels are in dB relative to direct sound at 1 m.
+We use the same 4,704 positions on a 5 cm grid in the upper-right room for every order. The level exceeds
+−60 dB at 691 positions for ISM, 3,981 with first-order diffraction and 4,704 with second-order diffraction.
+
+The close-ups subtract the previous cumulative level at each position. With third-order paths included,
+the level falls at 3,799 positions. With fourth-order paths added, it falls at 1,455. The colours saturate
+at ±4 dB. The median absolute changes use the full range. These changes describe the effect of including
+more paths. They do not measure agreement with a recording.
+
 ## Speed
+
+### Four impulse responses in 0.6.0
+
+The [CPU and GPU comparison](../README.md#cpu-and-gpu) times a fresh `Room.from_image` call followed
+by `room.rir`. Each run includes loading the 460 by 400 pixel mask, constructing the room, searching
+for paths and computing all four impulse responses. The source was at (1.7, 6.6, 1.4) m and the centre
+of the square array at (7.0, 4.75, 1.2) m. The image spans 9.2 m. We used `xi=18`, the default `fast`
+preset and PyTorch kernels, a 10 m path limit and a 2 kHz upper frequency limit. Each response spans
+50 ms at 16 kHz.
+
+We used Python 3.10.12, PyTorch 2.10.0 with four CPU threads and CUDA 12.8. After two warm-up runs
+on each device, we timed ten pairs of runs, alternating which device ran first. We synchronized CUDA
+before and after each GPU run.
+
+| Device | Median | Range |
+| --- | ---: | ---: |
+| Core i5-13500 | 25.07 s | 23.25 to 29.99 s |
+| GeForce RTX 4060 Ti | 2.89 s | 2.86 to 2.93 s |
+
+For each channel we divided the largest absolute sample difference by the peak absolute CPU amplitude.
+The maximum across all channels and runs was 0.00134%. The figure shows the first channel of the first
+timed pair from 15 to 26 ms.
 
 ### Second-order integral in 0.2.0
 

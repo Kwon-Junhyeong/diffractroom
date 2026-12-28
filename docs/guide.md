@@ -20,11 +20,18 @@ The partition blocks the direct path to every microphone. The earliest path to t
 centre touches both vertical edges of one door jamb. The room uses the same normalized
 impedance (`xi`) for all surfaces.
 
-<img src="fig/doorway_path.png" width="850" alt="The 15 ms contour passes near the array centre. The orange path runs from the source along the end face of the partition to the array centre.">
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="fig/doorway_path_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="fig/doorway_path_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="fig/doorway_path_dark.png">
+    <img alt="The first path runs from the source to the array centre. A close-up shows how it bends at both edges of the left door jamb." src="fig/doorway_path.png" width="850">
+  </picture>
+</p>
 
-Each curve joins points with the same first arrival time at microphone height (0.2 m).
-The plan is rotated 90° clockwise. It includes paths beyond the 6 m limit used to
-compute the impulse responses.
+The path descends from the source at 1.4 m to the array at 0.2 m and passes the door jamb at
+a height of about 0.9 m. The drawing cuts the walls just below the path. The calculation
+uses their full height.
 
 To inspect the path on the floor plan, pass `arrival` from the quick start to `plot_floorplan`.
 
