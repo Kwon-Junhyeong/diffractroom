@@ -428,12 +428,17 @@ class Geometry:
     def corner_distances(self, p, *, use_numba=True):
         """Length (m) of the shortest free path from point p to every corner [n] (inf where none), Dijkstra over the
         corners. Set use_numba=False to test visibility in Python."""
+        return self._corner_distances(p, use_numba)
+
+    def _corner_distances(self, p, use_numba, counts=None):
         p = np.asarray(p, float)[:2]
         P, n = self._cpos, len(self._cpos)
         D = np.full(n, math.inf)
         heap = []
         for i in self._visible_from(p, use_numba=use_numba):
             D[i] = math.dist(p, P[i])
+            if counts is not None:
+                counts[i] = 1
             heapq.heappush(heap, (D[i], i))
         done = np.zeros(n, bool)
         while heap:
@@ -445,8 +450,49 @@ class Geometry:
                 e = d + math.dist(P[i], P[j])
                 if e < D[j] - 1e-12:
                     D[j] = e
+                    if counts is not None:
+                        counts[j] = counts[i] + 1 if counts[i] >= 0 else -1
                     heapq.heappush(heap, (e, j))
+                elif counts is not None and abs(e - D[j]) <= 1e-12 and counts[j] != counts[i] + 1:
+                    counts[j] = -1
         return D
+
+    def _path_filter(self, source, lower, upper, limit, use_numba):
+        """Test many receiver positions against one source and one set of path bounds."""
+        clear = self._clear_fn(use_numba)
+        P = self._cpos
+        distances = counts = None
+        queries = 0
+
+        def accept(point):
+            nonlocal distances, counts, queries
+            if clear(source, point):
+                return lower == 0 and math.dist(source, point) <= limit
+            if upper == 0 or not len(P):
+                return False
+            queries += 1
+            # Avoid building the full visibility graph for a few receivers.
+            if queries == 32:
+                counts = np.zeros(len(P), dtype=int)
+                distances = self._corner_distances(source, use_numba, counts)
+            if distances is not None:
+                costs = distances + np.hypot(P[:, 0] - point[0], P[:, 1] - point[1])
+                order = np.argsort(costs)
+                for rank, i in enumerate(order):
+                    if not math.isfinite(costs[i]) or costs[i] > limit:
+                        return False
+                    if not clear(P[i], point):
+                        continue
+                    if counts[i] < 0 or (rank + 1 < len(P) and costs[order[rank + 1]] <= costs[i] + 1e-12):
+                        break
+                    return lower <= counts[i] <= upper
+                else:
+                    return False
+            # A* selects the same route as first_arrival when shortest paths tie.
+            length, chain = self.shortest_path(source, point, use_numba=use_numba)
+            return chain is not None and length <= limit and lower <= len(chain) <= upper
+
+        return accept
 
     def shortest_path(self, a, b, *, use_numba=True):
         """Return distance (m) and ordered corners, or (inf, None) if unreachable.

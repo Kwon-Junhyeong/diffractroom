@@ -1070,7 +1070,7 @@ class Room:
         return np.array([p[0], p[1], z])
 
     def random_points(self, source, n, rng=None, clearance=0.5, min_dist=2.0, max_dist=9.0, spacing=1.0,
-                      line_of_sight=None, z=0.2):
+                      line_of_sight=None, z=0.2, *, min_corners=None, max_corners=None, max_path_length=None):
         """Random positions for arrays at the centres of free cells.
 
         Parameters
@@ -1091,22 +1091,49 @@ class Room:
             True or False keeps only positions in or out of sight of the source; None keeps both.
         z : float, optional
             Height of the positions, m.
+        min_corners, max_corners : int, optional
+            Inclusive bounds on the number of corners along a shortest path
+            from the source to the array centre. A clear path has zero corners.
+        max_path_length : float, optional
+            Maximum length of that path in the floor plan, m. Unlike max_dist,
+            this includes detours around walls. Any path filter excludes
+            unreachable points, independently of the diffraction settings.
 
         Returns
         -------
         ndarray, shape (k, 3)
-            Positions (x, y, z), world frame, m; k < n when the plan has fewer.
+            Positions (x, y, z), world frame, m. The sample can be smaller
+            than requested if the filters or spacing rule exclude candidates.
 
         Raises
         ------
         ValueError
-            If n is not a whole number or z is not between floor and ceiling.
+            If n is not a whole number, z is outside the room, or a path
+            filter is invalid or requires a source outside free space.
         """
         rng = np.random.default_rng(rng)
         if not 0.0 < z < self.height:
             raise ValueError("z must lie between the floor (0) and the ceiling (%g)" % self.height)
         if not float(n).is_integer():
             raise ValueError("n must be a whole number")
+        filter_path = any(v is not None for v in (min_corners, max_corners, max_path_length))
+        if filter_path:
+            if not self.is_free(source):
+                raise ValueError("path filters require a source in free space")
+            start = self.to_grid(source)[:2]
+            for key, value in (("min_corners", min_corners), ("max_corners", max_corners)):
+                if value is not None and (np.ndim(value) or not _whole(value) or float(value) < 0):
+                    raise ValueError(f"{key} must be a nonnegative integer")
+            lower = 0 if min_corners is None else int(min_corners)
+            upper = math.inf if max_corners is None else int(max_corners)
+            if lower > upper:
+                raise ValueError("min_corners cannot exceed max_corners")
+            limit = math.inf
+            if max_path_length is not None:
+                if np.ndim(max_path_length) or isinstance(max_path_length, (bool, np.bool_)):
+                    raise ValueError("max_path_length must be a finite positive number")
+                limit = self._inclusive_limit(_positive("max_path_length", max_path_length))
+            accept = self.geometry._path_filter(start, lower, upper, limit, self.model.pf.use_numba)
         n = int(n)
         if n < 1:
             return np.zeros((0, 3))
@@ -1119,6 +1146,8 @@ class Room:
             if any(np.linalg.norm(p - q) < spacing for q in out):
                 continue
             if line_of_sight is not None and self.line_of_sight(source, p) != line_of_sight:
+                continue
+            if filter_path and not accept(self.to_grid(p)):
                 continue
             out.append(p)
             if len(out) == n:
