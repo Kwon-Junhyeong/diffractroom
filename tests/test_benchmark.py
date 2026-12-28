@@ -96,6 +96,46 @@ def test_free_field_model_scores_no_error(tmp_path):
     assert "2 arrays: silent 0; level |err| median 0.00" in ev.summary(rows)
 
 
+def test_window_sweep_partial_array(tmp_path):
+    bench = fake_bench(tmp_path)
+
+    def transfer(plan, walls, a, f, lmax):
+        h = free_field(plan["microphones"][4 * a:4 * a + 4], f)
+        h[a + 1:] = 0
+        return h
+
+    rows = ev.evaluate(bench, transfer, splits=("val",), walls=("rigid",), windows_ms=(3,))
+    assert [r["active_channels"] for r in rows] == [1, 2]
+    assert all(not r["silent"] and r["db"] is not None for r in rows)
+    assert all(r["az_model_win"] is None and r["ipd_deg"] is None for r in rows)
+    assert "0 silent, 2 partial, absolute level" in ev.summary(rows)
+    assert "direction within 5 deg 0/2" in ev.summary(rows)
+
+
+def test_window_sweep_reuses_transfers(tmp_path):
+    bench = fake_bench(tmp_path)
+    calls = []
+
+    def transfer(plan, walls, a, f, lmax):
+        calls.append(a)
+        return free_field(plan["microphones"][4 * a:4 * a + 4], f) * (a == 0)
+
+    options = dict(splits=("val",), walls=("rigid",))
+    rows = ev.evaluate(bench, transfer, **options, windows_ms=(3, 5, 10))
+    assert calls == [0, 1]
+    assert [r["after_ms"] for r in rows] == [3, 5, 10] * 2
+    assert all(r["silent"] and r["ipd_deg"] is None for r in rows[3:])
+    base = ev.evaluate(bench, transfer, **options)[0]
+    assert rows[0]["db"][-1] == base["early_db"]
+    assert rows[0]["az_model_win"] == base["az_model_early"]
+    assert rows[2]["db"] == base["db"] and rows[2]["ipd_deg"] == base["ipd_deg"]
+    assert "direct +3 ms: 2 arrays, 1 silent" in ev.summary(rows)
+    assert "within 5 deg 1/2" in ev.summary(rows)
+    for invalid in ([], [3, 3], [11], [np.nan], [0], [True], "3", [[5]]):
+        with pytest.raises(ValueError, match="windows_ms"):
+            ev.evaluate(bench, transfer, **options, windows_ms=invalid)
+
+
 def test_delayed_arrival_reduces_early_level(tmp_path):
     def delayed(plan, walls, a, f, lmax):
         response = free_field(plan["microphones"][4 * a:4 * a + 4], f)
