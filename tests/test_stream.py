@@ -270,6 +270,28 @@ def test_variable_delay_requires_alignment_and_preserves_causality():
         np.testing.assert_allclose(a.step(64)[0, :-1], 0., atol=1e-13)
 
 
+@pytest.mark.parametrize("fs,speed", [(16000, 343.), (44100, 340.), (48000, 320.)])
+def test_variable_delay_at_window_limits(fs, speed):
+    length = 1024
+    margin = 16 + .002 * fs
+    delays = np.array([margin, length - 1 - margin, margin - 1.e-7, length - 1 - margin + 1.e-7])
+    p = np.zeros((4, 3))
+    p[:, 0] = delays * speed / fs
+    h = np.eye(length)[np.rint(delays).astype(int)]
+    with Auralizer(fs=fs, duration=length / fs) as player:
+        grid = ResponseGrid(p, h, layout="scattered")
+        player.add_measured_source("x", (0., 0., 0.), [1.], grid, sound_speed=speed,
+                                   align=True, variable_delay=True)
+        player.set_array(p[0])
+        player.step(length)
+        for invalid, valid in zip(p[2:], p[:2]):
+            player.set_array(invalid)
+            with pytest.raises(ValueError, match="16 samples"):
+                player.step(64)
+            player.set_array(valid)
+            np.testing.assert_allclose(player.step(64), 1., atol=1.e-12)
+
+
 @pytest.mark.parametrize("first", [1, 14, 490, 502])
 def test_moving_pulse_near_recording_ends(first):
     fs = 48000
