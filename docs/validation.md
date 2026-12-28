@@ -580,6 +580,48 @@ more paths. They do not measure agreement with a recording.
 
 ## Speed
 
+### Four impulse responses in 0.7.0
+
+The [README comparison](../README.md#cpu-and-gpu) measures the time from loading
+[plan.png](../examples/plan.png) with `Room.from_image` to receiving four waveforms from `room.rir`.
+Each run builds the room and searches for paths. The 460 by 400 pixel plan spans 9.2 m.
+The source was at (1.7, 6.6, 1.4) m. Four microphones formed a square with 6.67 cm sides
+centred at (7.0, 4.75, 1.2) m. We used the `fast` preset, `xi=18`, a 10 m path limit and a
+2 kHz upper frequency limit. Each response spans 50 ms at 16 kHz.
+
+| Device | Edge integrals | Median | Range |
+| --- | --- | ---: | ---: |
+| CPU | PyTorch | 37.60 s | 33.19 to 40.54 s |
+| CPU | Numba | 4.19 s | 3.79 to 4.60 s |
+| CUDA | PyTorch | 2.78 s | 2.66 to 2.91 s |
+| CUDA | Triton | 0.37 s | 0.34 to 0.40 s |
+
+All four settings used Numba for path search. The CPU ran in float64 on four cores of a Core i5-13500
+and the GPU in float32 on a GeForce RTX 4060 Ti. Other CPU cores were in use. We used Python 3.10.12,
+PyTorch 2.10.0, Numba 0.62.1, Triton 3.6.0 and CUDA 12.8. We warmed up each setting twice, varied
+the order over ten timed rounds and synchronized CUDA before and after each GPU run.
+
+For each microphone we divided the largest absolute sample difference by the peak absolute amplitude
+of its PyTorch CPU response. The largest difference across all settings and runs was 0.00148%.
+The plot shows the first microphone from 15 to 26 ms in the first timed round.
+
+### Repeated frequency sweeps in 0.7.0
+
+We prepared paths from one source to four microphones across a doorway with `Room.prepare`.
+The first call to `transfer` used 100 to 600 Hz. The second applied a cardioid source pattern
+and used either the same frequencies or 700 to 1350 Hz. Both bands used 50 Hz steps.
+We set `btm_grid_hz=1400` so both bands used the same integration grid.
+
+| Second call | `reuse=False` | `reuse=True` |
+| --- | ---: | ---: |
+| Change directivity | 11.02 ms | 2.22 ms |
+| Change directivity and frequency band | 11.47 ms | 2.27 ms |
+
+These are medians of nine paired runs on one Core i5-13500 thread with the Numba kernel.
+We alternated the order and cleared the cache before each pair of calls. The first call took
+about 11 ms in both modes. Reuse kept 44,960 bytes of arrays and keys across the four channels.
+The complex responses matched exactly in both bands.
+
 ### Moving microphones in 0.7.0
 
 We moved four microphones by different distances during playback of four sources on response grids using
@@ -597,12 +639,9 @@ in 0.7.0 exceeded 2.67 ms. Block duration, channel count and CPU load all affect
 
 ### Four impulse responses in 0.6.0
 
-The [CPU and GPU comparison](../README.md#cpu-and-gpu) times a fresh `Room.from_image` call followed
-by `room.rir`. Each run includes loading the 460 by 400 pixel mask, constructing the room, searching
-for paths and computing all four impulse responses. The source was at (1.7, 6.6, 1.4) m and the centre
-of the square array at (7.0, 4.75, 1.2) m. The image spans 9.2 m. We used `xi=18`, the default `fast`
-preset and PyTorch kernels, a 10 m path limit and a 2 kHz upper frequency limit. Each response spans
-50 ms at 16 kHz.
+The 0.6.0 test used the same plan, source, array and acoustic settings as the four-response test
+above, with the default PyTorch kernels. CPU placement and background load can vary between measurements.
+Compare kernels within the same test.
 
 We used Python 3.10.12, PyTorch 2.10.0 with four CPU threads and CUDA 12.8. After two warm-up runs
 on each device, we timed ten pairs of runs, alternating which device ran first. We synchronized CUDA
@@ -614,8 +653,7 @@ before and after each GPU run.
 | GeForce RTX 4060 Ti | 2.89 s | 2.86 to 2.93 s |
 
 For each channel we divided the largest absolute sample difference by the peak absolute CPU amplitude.
-The maximum across all channels and runs was 0.00134%. The figure shows the first channel of the first
-timed pair from 15 to 26 ms.
+The maximum across all channels and runs was 0.00134%.
 
 ### Second-order integral in 0.2.0
 

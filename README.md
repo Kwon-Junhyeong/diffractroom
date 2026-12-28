@@ -244,23 +244,23 @@ can estimate the response between microphone positions.
 
 ## CPU and GPU
 
-Set `device="cpu"` or `device="cuda"` when you create the room. The same `room.rir` call
-runs on either device. For this comparison we placed a square array of four microphones in
-the room containing microphone 1 in the [floor plan](#use-your-own-floor-plan).
+Set `device="cpu"` or `device="cuda"` when you create the room. Both use PyTorch by default
+for second- and third-order diffraction integrals. To speed up `room.rir`, try the
+[optional kernels](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#installation-options)
+with `btm_kernel="numba"` on the CPU or `btm_kernel="triton"` on CUDA.
 
 <p align="center">
   <picture>
     <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_mobile_dark.png">
     <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_mobile.png">
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_dark.png">
-    <img alt="The CPU and CUDA impulse responses overlap at the first microphone. Median times for all four microphones in version 0.6.0 were 25.07 seconds on the CPU and 2.89 seconds on the GPU." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices.png" width="740">
+    <img alt="The Numba and Triton waveforms overlap at the first microphone. In 0.7.0 the median times for four responses were 37.60 s with PyTorch and 4.19 s with Numba on CPU, and 2.78 s with PyTorch and 0.37 s with Triton on CUDA." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices.png" width="740">
   </picture>
 </p>
 
-In version 0.6.0, the two waveforms differ by less than 0.002% of the CPU peak at each microphone.
-The bars show the median time to load the plan and compute all four responses over ten runs per device.
-[Measurement details](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed)
-include the hardware and timing range.
+We timed how long diffractroom 0.7.0 took to load the [floor plan](#use-your-own-floor-plan)
+and compute responses for four microphones in a square. Each bar shows the median of ten runs
+after warm-up. See [timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed).
 
 ## Citation and license
 
