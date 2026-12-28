@@ -100,16 +100,25 @@ to the early one. Check `early_db` alongside the early direction. A silent early
   along each plan axis between the cell centres of the two grids; with the source and the microphones on grid points both grids share
   (eight `test` plans) the FDTD level itself changed by a median of 0.06 dB. Comparisons use 200-1500 Hz.
 
+The shortest path to the centre can differ from the one to the first microphone.
+The number of corners varies across microphones at 51 of the 3,555 arrays.
+The centre path has four bends at 124 arrays and five at eight. These 132 arrays
+occupy 69 plans. When estimating uncertainty, resample entire plans so that
+neighbouring arrays stay together.
+
 ## Splits
+
+The table describes how the original presets were chosen. All splits have
+since been used to study path coverage and the effect of the scoring window.
 
 | split | plans | use |
 |---|---|---|
 | `dev` | 16 (seeds 101, 111, 202, 222, 303, 333, 404, 444, 505, 555, 606, 666, 707, 777, 808, 888) | the engine and its parameters were developed on them; the presets were chosen on them with `val` and `deep-dev` |
 | `val` | 80 (seeds 1001-1080) | presets compared; they revealed an error in the absorbing-wedge factors, which was fixed |
-| `test` | 120 (seeds 1081-1200) | confirmed the presets chosen on the other splits (a pass/fail check written down beforehand) and served no other decision; analysed further afterwards |
+| `test` | 120 (seeds 1081-1200) | checked the selected presets against criteria set in advance |
 | `deep-dev` | 20 (seeds 2001-2020) | fourth-order diffraction and the presets were chosen on them |
 | `deep-test` | 39 (seeds 2022-2060; seed 2021 is missing: none of 20 windows of its map allowed the placement) | like `test` |
-| `final` | 120 (seeds 9001-9120) | generated with the generator and placement rule of `test` after the presets were fixed and evaluated once, with the evaluation and its comparison with `test` written down before the first plan was generated; no decision |
+| `final` | 120 (seeds 9001-9120) | generated after preset selection with the placement rule of `test`. The evaluation and comparison with `test` were specified before generation. |
 
 395 plans, 3555 arrays, 2590 of them out of sight. Models tuned on this benchmark should be tuned on `dev`, `val` and
 `deep-dev` and reported on `test`, `deep-test` and `final`.
