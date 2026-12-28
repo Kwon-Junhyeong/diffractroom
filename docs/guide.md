@@ -46,6 +46,28 @@ ax = plot_floorplan(room, source=source, microphones=array, arrivals=[arrival])
 plt.show()
 ```
 
+The centre is a convenient reference for the drawing. The microphones have
+different path lengths. To check all four channels before computing `h`, pass
+the same duration and path limit to `first_arrivals` as to `rir`.
+
+```python
+arrivals = room.first_arrivals(source, array, duration=0.1, lmax=6)
+for channel, a in enumerate(arrivals, 1):
+    if a is None:
+        print(channel, "No route")
+    else:
+        print(channel, round(1000 * a["delay"], 2), "ms", a["status"])
+```
+
+All four arrivals are `included`. Reducing `lmax` to 5.16 m keeps the centre
+within reach but puts channels 1 and 3 `beyond_limit`. A 10 ms response puts
+all four `outside_window`. The end of the window is excluded.
+
+If the model misses the shortest route, `later` means another path fits the
+length limit. Check `model_in_window` to see whether that path arrives in time.
+With `no_model_path`, none fits the limit. These checks use geometry. A path
+can have zero gain, and band limiting can produce samples before its arrival.
+
 ## Floor plan image
 
 Save [plan.png](../examples/plan.png) in the working directory. The image is 460 pixels wide
@@ -83,6 +105,7 @@ width and all four positions together.
 | `room.iter_rirs(sources, receivers)` | One array of shape `(receivers, samples)` per source, in input order. |
 | `room.transfer(source, array, freqs)` | Complex pressure at each microphone and frequency in Hz. |
 | `room.first_arrival(source, point)` | Length, delay, azimuth and model coverage. Use `return_path=True` for 3D coordinates. Returns `None` if unreachable. |
+| `room.first_arrivals(source, array)` | One entry per microphone, including [response window and path limit checks](#the-doorway-example). |
 | `room.line_of_sight(a, b)` | True for each direct path that is clear of walls. |
 | `room.visibility_intervals(a, b, times=t)` | Times when the direct path is clear during straight moves between positions. |
 | `room.route_clearance(positions)` | Distance to the nearest wall along each straight move. Include z coordinates to check the floor and ceiling too. |
@@ -241,7 +264,7 @@ The second command renders the recording at the centre of the array in the Pytho
 | --- | --- |
 | A position lies in a wall | Run with `--preview` and the positions alone. Check the scale, origin and wall colour. |
 | No path connects the positions | Check that the doorway is open in the preview, especially after resizing a map. |
-| The path exceeds a limit | Compare its length with `--lmax` in metres and its delay with `--duration` in seconds. |
+| The path exceeds a limit | The display rounds lengths and delays. Set `--lmax` in metres and `--duration` in seconds slightly above the printed values. |
 | The shortest path is missing from the model | For five bends (`d5`), try `--shortest-fifth`. See [Model and limits](#model-and-limits) for the paths each preset includes. |
 
 Repeat `--mic X Y Z` in channel order. The output is a 32-bit float WAV without peak normalization.
