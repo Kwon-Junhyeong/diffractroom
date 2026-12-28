@@ -199,6 +199,7 @@ The second command renders the recording at the centre of the array in the Pytho
 | The shortest path is missing from the model | For five bends (`d5`), try `--shortest-fifth`. See [Model and limits](#model-and-limits) for the paths each preset includes. |
 
 Repeat `--mic X Y Z` in channel order. The output is a 32-bit float WAV without peak normalization.
+Create the output directory first and choose unused filenames. The command refuses to overwrite files.
 To save impulse responses, omit `--signal` and give one `-o` filename per `--source`, in source order.
 Each file contains all microphones. The command writes each file before computing the next response.
 If a channel is silent, match its number to the corresponding `--mic` (starting at 1)
