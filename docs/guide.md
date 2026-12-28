@@ -208,8 +208,11 @@ a sweep into small blocks can switch the calculation to direct summation.
 `output_bytes` covers the result arrays. It excludes the integration grids,
 transform workspace and cache.
 
-Prepared paths share the search and the frequency response for microphones at
-identical coordinates. The output keeps one row per channel in the original order.
+Prepared paths share the search and edge integrals for microphones at identical
+coordinates. The output keeps one row per channel in the original order.
+For distinct positions at the same height, pass a single microphone pattern
+and increase `channel_batch` to evaluate several positions together.
+Different patterns at different positions require separate evaluations.
 
 For a sweep in frequency blocks, `work["bin_cache_bytes"]` estimates the space
 needed for binned edge responses and their keys in the largest microphone batch.
