@@ -36,6 +36,7 @@ def _read_mono(path, rate):
 def _room(args, *, original=False):
     xi = args.xi if args.absorption is None else xi_from_absorption(args.absorption)
     options = dict(height=args.height, xi=xi, preset=args.preset, device=args.device, sound_speed=args.sound_speed)
+    options.update(floor_xi=args.floor_xi, ceiling_xi=args.ceiling_xi)
     if not original:
         options.update(max_cell=args.max_cell, allow_shrink=args.allow_shrink)
         if args.keep_route:
@@ -294,11 +295,13 @@ def main(argv=None):
     material = model.add_mutually_exclusive_group()
     material.add_argument("--xi", type=float, help="real specific impedance of all surfaces (default rigid)")
     material.add_argument("--absorption", type=float, help="random-incidence absorption coefficient of all surfaces")
+    model.add_argument("--floor-xi", type=float, help="floor impedance override (inf for rigid)")
+    model.add_argument("--ceiling-xi", type=float, help="ceiling impedance override (inf for rigid)")
     model.add_argument("--preset", choices=tuple(PRESETS), default="fast", help="path search settings (default fast)")
     model.add_argument("--shortest-fifth", action="store_true",
                        help="include the shortest path if it bends at five corners")
     model.add_argument("--lmax", type=float, help="maximum path length in metres")
-    model.add_argument("--tail", action="store_true", help="add a diffuse tail (requires --xi or --absorption)")
+    model.add_argument("--tail", action="store_true", help="add a diffuse tail (requires at least one absorbing surface)")
     model.add_argument("--seed", type=int, help="random seed for the diffuse tail")
     audio = parser.add_argument_group("rendering")
     audio.add_argument("--fs", type=int, help="sample rate in Hz (default 16000 or the source WAV rate)")
@@ -367,7 +370,8 @@ def main(argv=None):
     if args.output and not args.signal and len(args.output) != len(args.source):
         parser.error("provide one --output per --source, in the same order")
     if args.tail and args.xi is None and args.absorption is None:
-        parser.error("--tail requires --xi or --absorption")
+        if all(v is None or v == np.inf for v in (args.floor_xi, args.ceiling_xi)):
+            parser.error("--tail requires --xi or --absorption, or an absorbing floor or ceiling")
     if args.seed is not None and not args.tail:
         parser.error("--seed requires --tail")
     try:

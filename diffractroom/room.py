@@ -300,6 +300,9 @@ class Room:
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling; None for rigid surfaces.
         `xi_from_absorption` converts a random-incidence absorption coefficient.
+    floor_xi, ceiling_xi : float or None, optional
+        Override xi for the floor or ceiling. Use a positive normalized impedance or
+        np.inf for a rigid surface. None inherits xi.
     wall_reflection : {"plane", "spherical"}, optional
         For vertical walls, use plane or spherical reflection coefficients on specular paths
         and paths with one or two UTD edges. The default is "plane". BTM integrals,
@@ -370,7 +373,7 @@ class Room:
     def __init__(self, occupancy, cell=0.2, height=2.5, xi=None, origin=(0.0, 0.0), preset="fast", device=None,
                  backend=None, use_numba=None, btm_kernel="torch", sound_speed=C_SOUND, yaw=0.,
                  wall_reflection="plane", match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
-                 blend_shadow_boundaries=False, **params):
+                 blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None, **params):
         occ = (np.asarray(occupancy) != 0).astype(np.uint8)
         if occ.ndim != 2 or not occ.size:
             raise ValueError("the occupancy grid must be 2D and not empty")
@@ -404,6 +407,7 @@ class Room:
             warnings.warn(f"Path search may be slow with {len(self.geometry.corners)} diffraction edges. "
                           "Check narrow passages before reducing the grid resolution.", stacklevel=2)
         self.model = Model(self.geometry, height, xi=xi, device=device, backend=backend, use_numba=use_numba,
+                           floor_xi=floor_xi, ceiling_xi=ceiling_xi,
                            btm_kernel=btm_kernel, sound_speed=sound_speed, wall_reflection=wall_reflection,
                            match_reflection_order=match_reflection_order, reflected_triples=reflected_triples,
                            btm_grid_hz=btm_grid_hz, blend_shadow_boundaries=blend_shadow_boundaries,
@@ -1697,7 +1701,7 @@ class Room:
         fmin : float, optional
             Corner of the high-pass, Hz, below fmax; 0 turns it off.
         tail : bool, optional
-            Add the diffuse tail (needs xi). The same frequency tapers apply to the
+            Add the diffuse tail (needs absorption). The same frequency tapers apply to the
             diffuse field before the time envelope and fade.
         t_join : float, optional
             Earliest start of the tail in seconds. Defaults to lmax / c and is required
@@ -1734,8 +1738,8 @@ class Room:
         ValueError
             If fs or duration is not a finite positive number, fmax or lmax is not a positive number or fmin is not
             in [0, fmax), if round(duration * fs) is below 2, if the source or a microphone is not in the free space
-            (`is_free`) or a microphone coincides with the source, or if tail is asked for without xi, with lmax inf
-            and no t_join, or with a t_join that is not finite or a fade that is not a finite length of at least 0.
+            (`is_free`) or a microphone coincides with the source. For a diffuse tail, at least one surface must absorb
+            sound. Supply a finite t_join if lmax is infinite. The fade must be finite and nonnegative.
             Also raised if channel_batch is not a positive integer or the torch backend does not support dtype.
 
         Notes
@@ -1783,7 +1787,7 @@ class Room:
         n = int(round(samples))
         if n < 2:
             raise ValueError("duration * fs must be at least 2 samples")
-        if tail and self.xi is None:
+        if tail and self.xi is None and self.model.floor_xi is None and self.model.ceiling_xi is None:
             raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
         if fmax is None and fs / 2 > 4000.0 and self.model.btm and str(self.model.device).startswith("cpu"):
             advice = "A lower fmax can reduce the cost of BTM integrals on the CPU."
@@ -1851,7 +1855,8 @@ class Room:
         times = [[arrival(p) for p in mics] for mics in arrays]
         return tail_ir(self.geometry.occ, self.cell, self.height, s[:2], arrays, self.xi, plan.fs, plan.n,
                        t_join=tj, fade=fade, seed=seed, at_mics=at_mics, band=(plan.fmin, plan.fmax),
-                       sound_speed=self.sound_speed, arrival_times=times)
+                       sound_speed=self.sound_speed, arrival_times=times,
+                       planes=(self.model.floor_xi, self.model.ceiling_xi))
 
     def rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
         """Impulse responses from each of several sources to each of several receivers, in the layout of gpuRIR.

@@ -37,7 +37,7 @@ def diffusion_energy(occ, cell, H, src_xy, rec_xy, alpha, t_end, *, sound_speed=
     return _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, _sound_speed(sound_speed))
 
 
-def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed):
+def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed, planes=None):
     # Keep a solid rim for the wall flux, including at the edge of the input grid.
     rows, cols = ndimage.find_objects(region, max_label=1)[0]
     free = np.pad(region[rows, cols], 1)
@@ -60,6 +60,8 @@ def _diffusion_energy(region, cell, H, src_xy, rec_xy, alpha, t_end, sound_speed
         cnt[:-1, :] += ey
     nwall *= free
     sink = 2 * h / H
+    if planes is not None:
+        sink = sum(sound_speed * a / (2 * (2 - a)) for a in planes) / H
     # The explicit step must satisfy both the diffusion limit and the local energy loss bound.
     top = float(np.max(D * nopen / cell ** 2 + h * nwall / cell + sink, where=free, initial=0.0))
     dt = 0.2 * cell ** 2 / D if top == 0 else min(0.2 * cell ** 2 / D, 1.0 / top)
@@ -91,8 +93,8 @@ def envelope(occ, cell, H, src_xy, centres_xy, alpha, t_end, *, sound_speed=C_SO
     return _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, _sound_speed(sound_speed))
 
 
-def _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, sound_speed):
-    w, dt, _ = _diffusion_energy(region, cell, H, src_xy, centres_xy, alpha, t_end / STRETCH, sound_speed)
+def _envelope(region, cell, H, src_xy, centres_xy, alpha, t_end, sound_speed, planes=None):
+    w, dt, _ = _diffusion_energy(region, cell, H, src_xy, centres_xy, alpha, t_end / STRETCH, sound_speed, planes)
     return 4 * math.pi * sound_speed * w * 10 ** (LEVEL_DB / 10) / STRETCH, dt * STRETCH
 
 
@@ -118,7 +120,7 @@ def diffuse_noise(mics_xyz, fs, n, rng, K=256, band=None, *, sound_speed=C_SOUND
 
 
 def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed=None, at_mics=False, band=None,
-            *, sound_speed=C_SOUND, arrival_times=None):
+            *, sound_speed=C_SOUND, arrival_times=None, planes=None):
     """Return a diffuse tail [M_a, n] for each array of microphone positions [M_a, 3] in grid coordinates.
 
     Arrays share the same noise field. Use the centre envelope only when the centre and all microphones
@@ -126,12 +128,18 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
     and starts at t_join or the microphone's arrival time, whichever is later.
     When supplied, arrival_times gives seconds per microphone in each array.
     """
-    if xi is None:
+    if xi is None and (planes is None or all(v is None for v in planes)):
         raise ValueError("the diffuse tail needs absorbing surfaces (xi); rigid rooms do not decay")
     if not (math.isfinite(t_join) and math.isfinite(fade) and fade >= 0):
         raise ValueError("t_join must be a finite time and fade a finite length of at least 0, s")
     rng = np.random.default_rng(seed)
-    alpha = random_incidence_absorption(xi)
+
+    def absorption(value):
+        return 0. if value is None else random_incidence_absorption(value)
+
+    alpha = absorption(xi)
+    if planes is not None:
+        planes = tuple(absorption(v) for v in planes)
     occ = np.asarray(occ)
     region = _source_region(occ, cell, src_xy)
     where = []                                         # [1, 2] or [M_a, 2]
@@ -143,7 +151,8 @@ def tail_ir(occ, cell, H, src_xy, arrays_xyz, xi, fs, n, t_join, fade=0.01, seed
         shared = (not at_mics and _wall_distance(occ, cell, *c, ON_WALL) >= ON_WALL
                   and region[_cell(c, cell)] and all(region[_cell(p, cell)] for p in xy))
         where.append(c[None, :] if shared else xy)
-    e, dt = _envelope(region, cell, H, src_xy, np.concatenate(where), alpha, n / fs, _sound_speed(sound_speed))
+    e, dt = _envelope(region, cell, H, src_xy, np.concatenate(where), alpha, n / fs,
+                      _sound_speed(sound_speed), planes)
     t = np.arange(n) / fs
     te = np.arange(e.shape[0]) * dt
 

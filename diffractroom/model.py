@@ -138,6 +138,15 @@ def _source_gains(pattern, xy, rise, freqs):
     return gain.copy() if any(s < 0 or s % gain.itemsize for s in gain.strides) else gain
 
 
+def _plane_impedance(value, default, name):
+    if value is None:
+        return default
+    raw = _measurement(value, name)
+    if raw.ndim or raw.dtype.kind not in "fiu" or not raw > 0 or (np.isfinite(raw) and not np.isfinite(float(raw))):
+        raise ValueError(f"{name} must be positive or infinity for a rigid surface")
+    return None if np.isposinf(raw) else float(raw)
+
+
 class Model:
     """Plan paths and transfer functions from a source to receivers.
 
@@ -162,6 +171,8 @@ class Model:
         At `mz=None`, omit floor and ceiling reflections.
     xi : float or None, optional
         Real specific impedance Z / (rho c) of walls, floor and ceiling (locally reacting); None for rigid surfaces.
+    floor_xi, ceiling_xi : float or None, optional
+        Impedance of each horizontal surface. None inherits xi and infinity means rigid.
     wall_reflection : {"plane", "spherical"}, optional
         Vertical wall model for specular paths, single diffraction and UTD pairs.
     btm : bool, optional
@@ -223,7 +234,7 @@ class Model:
                  order4=False, triples=False, pairs="face", device=None, backend=None, use_numba=None,
                  btm_kernel="torch", sound_speed=C_SOUND, shortest_fifth=False, wall_reflection="plane",
                  match_reflection_order=False, reflected_triples=False, btm_grid_hz=None,
-                 blend_shadow_boundaries=False):
+                 blend_shadow_boundaries=False, floor_xi=None, ceiling_xi=None):
         if not isinstance(wall_reflection, str) or wall_reflection not in ("plane", "spherical"):
             raise ValueError("wall_reflection must be 'plane' or 'spherical'")
         self.wall_reflection = wall_reflection
@@ -232,6 +243,8 @@ class Model:
         self.match_reflection_order = bool(match_reflection_order)
         self.sound_speed = _sound_speed(sound_speed)
         self.g, self.H, self.xi = geo, float(H), xi
+        self.floor_xi = _plane_impedance(floor_xi, xi, "floor_xi")
+        self.ceiling_xi = _plane_impedance(ceiling_xi, xi, "ceiling_xi")
         self.mz = _image_order(mz, "mz")
         self.pf = PathFinder(geo, max_order, max_len, use_numba=use_numba)
         self.mod = max_order_diff
@@ -302,6 +315,7 @@ class Model:
         self.blend_shadow_boundaries = False
         self.match_reflection_order = False
         self.reflected_triples = False
+        self.floor_xi = self.ceiling_xi = state["xi"]
         self.__dict__.update(state)
         self._configure_integrals()
 
@@ -696,6 +710,20 @@ class Model:
             return np.ones_like(c)
         return (self.xi * c - 1.0) / (self.xi * c + 1.0)
 
+    def _vertical_gain(self, cosine, images, count):
+        if self.floor_xi == self.ceiling_xi == self.xi:
+            return self._refl_np(cosine) ** count
+
+        def gain(xi, hits):
+            if xi is None:
+                return 1.
+            x = xi * cosine
+            return ((x - 1.) / (x + 1.)) ** hits
+
+        # Vertical reflections alternate. An odd image below the floor has one more floor hit.
+        floor = count // 2 + (images < 0) * (count % 2)
+        return gain(self.floor_xi, floor) * gain(self.ceiling_xi, count - floor)
+
     def _refl_prod(self, C, frac):
         """Product of the wall reflection coefficients: C [P, M] in-plane incidence cosines (nan = none), frac [P, Z]
         horizontal fraction of the 3D direction -> [P, Z]."""
@@ -938,7 +966,7 @@ class Model:
         for j in range(1, 5):
             weight *= self._pair_weight(ids[j - 1], ids[j], legs[j])
         rise = np.abs(zr - zi)
-        refl = self._refl_np(rise / length) ** nzr[keep]
+        refl = self._vertical_gain(rise / length, zi, nzr[keep])
 
         def tensor(values):
             return torch.as_tensor(values, device=k.device, dtype=k.dtype)
@@ -1059,7 +1087,7 @@ class Model:
         lc = lmax + self.btm_margin if np.isfinite(lmax) else None
 
         def zfac(frac):
-            return self._refl_np(np.sqrt(np.clip(1 - frac ** 2, 0, None))) ** nzr[None, :]
+            return self._vertical_gain(np.sqrt(np.clip(1 - frac ** 2, 0, None)), zi, nzr)
 
         def select(kind, labels=None):
             groups = [p.get(kind, ()) for p in channels]
