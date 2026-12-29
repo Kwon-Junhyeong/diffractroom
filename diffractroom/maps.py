@@ -723,6 +723,126 @@ def _triangle_hits(tri, origin, delta, tol):
     return np.where(valid & (start <= stop + 16 * np.finfo(float).eps), start, np.inf)
 
 
+def _mesh_boxes(vertices, faces, scale):
+    """Group adjacent triangle boxes in Morton order, then merge neighbouring groups."""
+    count = len(faces)
+    low = np.empty((count, 3))
+    high = np.empty_like(low)
+    centres = np.empty_like(low)
+    for i in range(0, count, 65536):
+        s = slice(i, i + 65536)
+        tri = vertices[faces[s]]
+        lo, hi = tri.min(axis=1), tri.max(axis=1)
+        centres[s] = lo + .5 * (hi - lo)
+        # Expanding each side by the contact tolerance scales the triangle about its incentre.
+        # Diameter / inradius is bounded by 3 * diagonal**2 / (2 * area).
+        a = tri[:, 1] - tri[:, 0]
+        b = tri[:, 2] - tri[:, 0]
+        twice_area = np.linalg.norm(np.cross(a, b), axis=1)
+        span = np.sum((hi - lo) ** 2, axis=1)
+        ratio = np.divide(span, twice_area, out=np.zeros_like(span), where=twice_area > 0.)
+        pad = 128 * np.finfo(float).eps * scale * (1 + 3 * ratio)
+        low[s], high[s] = lo - pad[:, None], hi + pad[:, None]
+
+    def spread(x):
+        """Leave two bits between successive bits of a ten-bit coordinate."""
+        x = (x | x << 16) & 0x030000ff
+        x = (x | x << 8) & 0x0300f00f
+        x = (x | x << 4) & 0x030c30c3
+        return (x | x << 2) & 0x09249249
+
+    centres -= centres.min(axis=0)
+    size = centres.max(axis=0)
+    centres /= np.where(size > 0, size, 1.)
+    x, y, z = (1023 * centres).astype(np.uint32).T
+    order = np.argsort(spread(x) | spread(y) << 1 | spread(z) << 2, kind="stable")
+    start = np.arange(0, count, 4)
+    low = np.minimum.reduceat(low[order], start, axis=0)
+    high = np.maximum.reduceat(high[order], start, axis=0)
+    levels = [(low, high)]
+    while len(low) > 1:
+        start = np.arange(0, len(low), 2)
+        low = np.minimum.reduceat(low, start, axis=0)
+        high = np.maximum.reduceat(high, start, axis=0)
+        levels.append((low, high))
+    return order, levels[::-1]
+
+
+def _box_hits(low, high, start, delta):
+    """Clip the segment parameter to the three slabs, including parallel contact."""
+    near, far = 0., 1.
+    with np.errstate(over="ignore"):
+        for j in range(3):
+            u, v, d = low[:, j] - start[:, j], high[:, j] - start[:, j], delta[:, j]
+            a = np.divide(u, d, out=np.where(u <= 0, -np.inf, np.inf), where=d != 0)
+            b = np.divide(v, d, out=np.where(v >= 0, np.inf, -np.inf), where=d != 0)
+            near = np.maximum(near, np.where(d < 0, b, a))
+            far = np.minimum(far, np.where(d < 0, a, b))
+    return near <= far
+
+
+def _mesh_candidates(order, levels, start, delta):
+    """Return segment and face indices, or None to retry with fewer segments."""
+    rays = np.arange(len(start))
+    nodes = np.zeros(len(start), np.intp)
+    for i, (low, high) in enumerate(levels):
+        if i:
+            rays = rays.repeat(2)
+            nodes = (2 * nodes[:, None] + np.arange(2)).ravel()
+            if len(low) % 2:
+                valid = nodes < len(low)
+                rays, nodes = rays[valid], nodes[valid]
+        hit = _box_hits(low[nodes], high[nodes], start[rays], delta[rays])
+        rays, nodes = rays[hit], nodes[hit]
+        if not len(nodes):
+            break
+        if len(nodes) > 16384:
+            return None
+    ids = (4 * nodes[:, None] + np.arange(4)).ravel()
+    keep = ids < len(order)
+    return rays.repeat(4)[keep], order[ids[keep]]
+
+
+def _mesh_batch(vertices, faces, start, end):
+    scale = max(1., *(np.abs(x).max() for x in (vertices, start, end)))
+    order, levels = _mesh_boxes(vertices, faces, scale)
+    delta = end - start
+    length = np.fromiter((np.linalg.norm(v) for v in delta), float, count=len(delta))
+    tol = 32 * np.finfo(float).eps * np.maximum(1., length)
+    lower = np.minimum(start, end) - tol[:, None]
+    upper = np.maximum(start, end) + tol[:, None]
+    distance = np.full(len(start), np.inf)
+    face = np.full(len(start), len(faces), dtype=np.intp)
+    i, size = 0, 2048
+    while i < len(start):
+        stop = min(i + size, len(start))
+        pairs = _mesh_candidates(order, levels, start[i:stop], delta[i:stop])
+        if pairs is None:
+            if stop - i > 1:
+                size = (stop - i) // 2
+                continue
+            # A single segment exceeds the batch limit. Scan the remaining segments directly.
+            distance[i:], face[i:] = _mesh_scan(vertices, faces, start[i:], end[i:])
+            break
+        else:
+            r, ids = pairs
+            r += i
+            tri = vertices[faces[ids]]
+            keep = ((tri.max(axis=1) >= lower[r]) & (tri.min(axis=1) <= upper[r])).all(axis=1)
+            if keep.any():
+                r, ids = r[keep], ids[keep]
+                t = _triangle_hits(tri[keep], start[r, None, :], delta[r], tol[r])
+                np.minimum.at(distance, r, t)
+                tie = np.isfinite(t) & (t <= distance[r] + tol[r] / np.maximum(length[r], tol[r]))
+                np.minimum.at(face, r[tie], ids[tie])
+                hit = np.flatnonzero(np.isfinite(distance[i:stop])) + i
+                distance[hit] *= length[hit]
+        i, size = stop, min(2048, 2 * size)
+
+    face[face == len(faces)] = -1
+    return distance, face
+
+
 def mesh_first_hit(vertices, faces, start, end):
     """Locate the first contact of each 3D segment with a triangle mesh.
 
@@ -756,6 +876,14 @@ def mesh_first_hit(vertices, faces, start, end):
     if any(p.shape[-1:] != (3,) or not np.isfinite(p).all() for p in (a, b)):
         raise ValueError("start and end must be finite positions with three coordinates")
     a, b = np.broadcast_arrays(a, b)
+    shape = a.shape[:-1]
+    if len(faces) >= 2048 and a.size >= 3 * 32:
+        length, face = _mesh_batch(vertices, faces, a.reshape(-1, 3), b.reshape(-1, 3))
+        return length.reshape(shape), face.reshape(shape)
+    return _mesh_scan(vertices, faces, a, b)
+
+
+def _mesh_scan(vertices, faces, a, b):
     shape = a.shape[:-1]
     length = np.full(shape, np.inf)
     face = np.full(shape, -1, dtype=np.intp)

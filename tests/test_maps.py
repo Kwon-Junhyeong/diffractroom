@@ -198,6 +198,37 @@ def test_mesh_first_hit_coplanar_segments_and_contact():
     assert hit([.8, .8, -1], [.8, .8, 1]) == (np.inf, -1)
 
 
+@pytest.mark.parametrize("offset", [[0., 0., 0.], [1.e6, -2.e6, 30.]])
+def test_mesh_first_hit_batch_matches_individual_segments(offset):
+    rng = np.random.default_rng(213)
+    triangles = rng.uniform(-5., 5., (2101, 1, 3)) + rng.normal(0., .12, (2101, 3, 3))
+    triangles[0] = [[1., 0., 0.], [1., 1., 0.], [1., 0., 1.]]
+    triangles[-1] = triangles[0, ::-1]
+    triangles[1:5, 2] = triangles[1:5, 1]
+    vertices = triangles.reshape(-1, 3) + offset
+    faces = np.arange(len(vertices)).reshape(-1, 3)
+    a, b = rng.uniform(-6., 6., (2, 77, 3))
+    a[:4] = [[1., 0., 0.], [0., .25, .25], [1., .25, -.5], [1., .5, .5]]
+    b[:4] = [[1., 0., 0.], [2., .25, .25], [1., .25, .5], [1., .5, .4]]
+    a += offset
+    b += offset
+    expected = [mesh_first_hit(vertices, faces, p, q) for p, q in zip(a, b, strict=True)]
+    d, hit = mesh_first_hit(vertices, faces, a.reshape(7, 11, 3), b.reshape(7, 11, 3))
+    assert d.shape == hit.shape == (7, 11)
+    np.testing.assert_array_equal(hit.ravel(), [x[1] for x in expected])
+    np.testing.assert_allclose(d.ravel(), [x[0] for x in expected], rtol=1.e-14)
+    np.testing.assert_array_equal(hit.ravel()[:4], 0)
+
+
+def test_mesh_first_hit_batch_keeps_ties_and_misses():
+    vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    faces = np.tile([[0, 1, 2]], (2049, 1))
+    end = np.tile([[.2, .2, 1.], [2., 2., 1.], [.2, .2, -1.]], (12, 1))
+    d, hit = mesh_first_hit(vertices, faces, [.2, .2, -1.], end)
+    np.testing.assert_array_equal(hit, np.tile([0, -1, -1], 12))
+    np.testing.assert_allclose(d, np.tile([1., np.inf, np.inf], 12))
+
+
 def test_mesh_first_hit_batch_shapes_and_validation():
     empty = np.empty((0, 3), int)
     a = np.zeros((2, 1, 3))
