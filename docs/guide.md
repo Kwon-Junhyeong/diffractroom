@@ -624,6 +624,14 @@ points from the receiver towards the last corner, or towards the source in line 
 sight. Angles run counterclockwise from the world x axis. Subtract the robot's heading
 in degrees to express the direction in its own frame.
 
+On a detailed floor plan, many corners can lie within a few metres of a
+doorway. The search can run out of memory even for one microphone. For
+early arrivals, limit the search with `lmax`. A path that arrives 3 ms
+after the first travels about 1.03 m farther at 343 m/s. Allow extra
+distance for the pulse width and the filter response. Use the same limit
+for the whole array and increase it until the levels and phase differences
+in the chosen window are stable. Longer echoes need a separate check.
+
 Set `shortest_only=True` when creating a room, or pass `--shortest-only` on the
 command line, to calculate one shortest route per microphone. If two routes have
 the same length, the search picks one. Floor and ceiling reflections still contribute unless you set
