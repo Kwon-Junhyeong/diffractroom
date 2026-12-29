@@ -1630,13 +1630,14 @@ class Model:
                                 P4(pw2),
                                 *btm_faces(*(P4(x) for x in u), sb, P4(c2).astype(int), P4(c3).astype(int),
                                            P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
-                G2 = btm2_each(loc, fa, self.btm_span, dev, dtype=dt, ppw=self.btm_ppw,
-                               kernel=self._accumulate, cache=cache, sound_speed=self.sound_speed, grid_hz=grid_hz,
-                               channel_ends=None if ends is None else np.searchsorted(np.nonzero(m)[0], ends))
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
-                Hrel = G2 * (Ll[:, None] * torch.exp(1j * k[None, :] * Ll[:, None]))      # / e^{-jkL} / L
-                fac = lambda sl: Hrel[sl]
+
+                def fac(sl):
+                    # Remove the free field already included in the first pair.
+                    length = Ll[sl, None]
+                    return length * torch.exp(1j * k[None, :] * length)
             else:
+                loc = None
                 slots = []
                 for j in (0, 1):
                     ii = np.array([self.D4_FAR[sel[n_][0]][j] for n_ in ia])
@@ -1656,7 +1657,7 @@ class Model:
                         t = T(corr_[sl])[:, None] * utd_t(ph_, php_, Lu_, sb, sl, R0, Rn, dl)
                         out_ = t if out_ is None else out_ * t
                     return out_
-            parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
+            parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc, second=loc,
                                                       ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,
                                                       **reduction("d4", sel, ends, m)).to(ct)

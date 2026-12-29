@@ -566,8 +566,26 @@ def _sum_rows(total, sl, values, ends):
             break
 
 
+def _pair_product(first, second, scale):
+    """Multiply two edge-pair responses in path order. Their grid sizes can give different block boundaries."""
+    a, b = next(first, None), next(second, None)
+    start = 0
+    while a is not None and b is not None:
+        stop = min(a[0].stop, b[0].stop)
+        rows = slice(start, stop)
+        left = a[1][start - a[0].start:stop - a[0].start]
+        right = b[1][start - b[0].start:stop - b[0].start]
+        yield rows, (right if scale is None else right * scale(rows)) * left
+        start = stop
+        if stop == a[0].stop:
+            a = next(first, None)
+        if stop == b[0].stop:
+            b = next(second, None)
+
+
 def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
-                  record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None, grid_hz=None):
+                  record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None, grid_hz=None,
+                  second=None):
     """Sum second-order BTM responses with frequency weights into a complex tensor [F].
 
     Each item starts with the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
@@ -577,14 +595,23 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     factors in sign order (++,+-,-+,--) and reflections for the first and last terms.
     channel_ends gives cumulative row counts for separate sums and refinement depths.
     record(slice, values) receives each weighted block before summation.
+    For two successive pairs, second holds the uncut downstream integrals in the same row order.
     """
     torch = require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     shape = len(f) if channel_ends is None else (len(channel_ends), len(f))
     total = torch.zeros(shape, dtype=ct, device=device)
-    for sl, G in _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends,
-                             sound_speed, face_order, grid_hz):
+    blocks = _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends,
+                         sound_speed, face_order, grid_hz)
+    if second is not None:
+        if len(second) != len(items):
+            raise ValueError("successive edge pairs must have the same number of rows")
+        downstream = _btm2_items(second, f, span, device, dt, None, ppw, chunk, kernel, cache, channel_ends,
+                                 sound_speed, None, grid_hz)
+        blocks = _pair_product(blocks, downstream, factor)
+        factor = None
+    for sl, G in blocks:
         values = G if factor is None else factor(sl) * G
         if record is not None:
             record(sl, values)
