@@ -172,6 +172,21 @@ def test_reflections_through_a_concave_corner(a, b, use_numba):
 
 
 @pytest.mark.parametrize("use_numba", [False, True])
+def test_incidence_near_a_concave_corner(use_numba):
+    if use_numba and not numba_available():
+        pytest.skip("numba is not installed")
+    finder = PathFinder(Geometry(box(6, 6), cell=1.), 2, 8., use_numba=use_numba)
+    a = np.array([2.5, 2.5])
+    b = np.array([3.5, 3.500001])
+    direction = a + b - 2 * np.array([1., 1.])
+    direction /= np.linalg.norm(direction)
+    for start, end in ((a, b), (b, a)):
+        leg, = [p for p in finder.legs(start, end) if len(p.walls) == 2 and (p.virt_a < 0).all()]
+        expected = [abs(finder.g.walls[k].n @ direction) for k in leg.walls]
+        np.testing.assert_allclose(leg.cos_in, expected, rtol=1e-14, atol=0)
+
+
+@pytest.mark.parametrize("use_numba", [False, True])
 def test_legs_from_a_corner_back_to_it(use_numba):
     """Check return paths through concave corners and half weights at wall ends."""
     if use_numba and not numba_available():

@@ -25,16 +25,13 @@ def _dist(p, q):
     return math.sqrt(dx * dx + dy * dy)
 
 
-def _cosines(pts, normals):
-    """In-plane cosines of the incidence angles at the reflection points pts[1:-1]. The second of two reflections at
-    the same point, a concave corner, has that of the piece after it."""
-    out = []
-    for i, n in enumerate(normals):
-        d = pts[i + 1] - pts[i]
-        if not d.any():
-            d = pts[i + 2] - pts[i + 1]
-        out.append(abs(float(np.dot(d / max(np.linalg.norm(d), 1e-12), n))))
-    return tuple(out)
+def _cosines(walls, indices, image, target, length):
+    """Reflections on grid walls preserve the absolute components of the unfolded direction."""
+    if not indices:
+        return ()
+    x = abs(float(image[0] - target[0])) / length
+    y = abs(float(image[1] - target[1])) / length
+    return tuple(x if walls[k].n[0] else y for k in indices)
 
 
 def numba_available():
@@ -113,13 +110,13 @@ class PathFinder:
             L = _dist(img, b)
             if L > lim:
                 continue
-            ok, pts, wgt = self._trace(a, b, ws)
+            ok, _, wgt = self._trace(a, b, ws)
             if not ok:
                 continue
             vb = b.copy()
             for k in reversed(ws):
                 vb = reflect(vb, self.g.walls[k])
-            cos_in = _cosines(pts, [self.g.walls[k].n for k in ws])
+            cos_in = _cosines(self.g.walls, ws, img, b, L)
             out.append(Leg(ws, img, vb, L, cos_in, wgt))
         return out
 
@@ -155,8 +152,8 @@ class PathFinder:
         idx = np.nonzero(sel)[0]
         if not len(idx):
             return []
-        okv, wv, pts = _numba_paths.trace_batch(occ, pin, g.cell, W0, W1, WN, CV, CP, a[0], a[1], b[0], b[1], ws,
-                                                 cnt, idx)
+        okv, wv = _numba_paths.trace_batch(occ, pin, g.cell, W0, W1, WN, CV, CP, a[0], a[1], b[0], b[1], ws,
+                                            cnt, idx)
         out = []
         for r in np.nonzero(okv)[0]:
             e = idx[r]
@@ -165,9 +162,10 @@ class PathFinder:
             vb = b.copy()
             for k in reversed(walls):
                 vb = reflect(vb, g.walls[k])
-            P = pts[r, :n + 2]
-            cos_in = _cosines(P, WN[list(walls)])
-            out.append(Leg(walls, np.array([px[e], py[e]]), vb, float(L[e]), cos_in, float(wv[r])))
+            img = np.array([px[e], py[e]])
+            length = float(L[e])
+            cos_in = _cosines(g.walls, walls, img, b, length)
+            out.append(Leg(walls, img, vb, length, cos_in, float(wv[r])))
         return out
 
     def _trace(self, a, b, ws):

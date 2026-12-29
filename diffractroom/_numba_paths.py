@@ -262,16 +262,13 @@ if AVAILABLE:
 
     @nb.njit(cache=True)
     def trace_batch(occ, pin, cell, W0, W1, WN, CV, CP, ax, ay, bx, by, ws, cnt, idx):
-        """Back-trace b -> image -> ... -> a for the candidate images idx (as PathFinder._trace): (ok [m],
-        weight [m], points [m, max_order + 2, 2] from a to b)."""
+        """Return the visibility and weight of each image indexed by idx."""
         m = idx.shape[0]
         mo = ws.shape[1]
         okv = np.zeros(m, np.bool_)
         wv = np.zeros(m)
-        pts = np.zeros((m, mo + 2, 2))
         imx = np.empty(mo + 1)
         imy = np.empty(mo + 1)
-        rev = np.empty((mo + 2, 2))
         for r in range(m):
             e = idx[r]
             nws = cnt[e]
@@ -279,7 +276,6 @@ if AVAILABLE:
                 if clear_seg(occ, pin, cell, ax, ay, bx, by):
                     okv[r] = True
                     wv[r] = 0.5 ** grazes(CP, ax, ay, bx, by)
-                    pts[r, 0, 0], pts[r, 0, 1], pts[r, 1, 0], pts[r, 1, 1] = ax, ay, bx, by
                 continue
             imx[0], imy[0] = ax, ay
             for i in range(nws):
@@ -289,8 +285,6 @@ if AVAILABLE:
             cx, cy = bx, by
             prev_x, prev_y = np.nan, np.nan
             wgt = 1.0
-            rev[0, 0], rev[0, 1] = bx, by
-            nr = 1
             good = True
             j = nws - 1
             while j >= 0:
@@ -340,18 +334,11 @@ if AVAILABLE:
                     wgt *= 0.5
                 wgt *= 0.5 ** grazes(CP, cx, cy, qx, qy, prev_x, prev_y, end_x, end_y)
                 prev_x, prev_y = end_x, end_y
-                for _ in range(2 if pair else 1):
-                    rev[nr, 0], rev[nr, 1] = qx, qy
-                    nr += 1
                 cx, cy = qx, qy
                 j -= 2 if pair else 1
             if not good or not clear_seg(occ, pin, cell, cx, cy, ax, ay):
                 continue
             wgt *= 0.5 ** grazes(CP, cx, cy, ax, ay, prev_x, prev_y)
-            rev[nr, 0], rev[nr, 1] = ax, ay
-            nr += 1
             okv[r] = True
             wv[r] = wgt
-            for i in range(nr):
-                pts[r, i, 0], pts[r, i, 1] = rev[nr - 1 - i, 0], rev[nr - 1 - i, 1]
-        return okv, wv, pts
+        return okv, wv
