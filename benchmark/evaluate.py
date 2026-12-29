@@ -127,7 +127,7 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     walls : sequence of str, optional
         Wall conditions, "rigid" and "xi18".
     plans : collection of int, optional
-        Only these plan seeds.
+        Only these plan seeds. Each must occur in the selected splits.
     log : callable, optional
         Called with one line of text per plan and wall condition.
     windows_ms : sequence of float, optional
@@ -151,8 +151,8 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     Raises
     ------
     ValueError
-        If a split or wall condition is unknown, the transfer function has the wrong
-        shape, or the model or reference contains nonfinite values.
+        If a requested plan is missing, a split or wall condition is unknown,
+        the transfer has the wrong shape, or the model or reference contains nonfinite values.
     """
     times = (("early", W_EARLY * 1000), ("win", W_AFTER * 1000))
     if windows_ms is not None:
@@ -174,6 +174,19 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     bad = sorted(set(splits) - have)
     if bad:
         raise ValueError("unknown split(s) %s: the manifest has %s" % (", ".join(bad), ", ".join(sorted(have))))
+    man = [r for r in manifest if r["split"] in splits]
+    if plans is not None:
+        plans = set(plans)
+        absent = plans.difference(r["plan"] for r in man)
+        if absent:
+            raise ValueError(f"plans missing from the selected splits {tuple(splits)}: {sorted(absent)}")
+        man = [r for r in man if r["plan"] in plans]
+    if not man or not len(walls):
+        raise ValueError("select at least one plan and one wall condition")
+    if len(set(walls)) != len(walls):
+        raise ValueError("select each wall condition only once")
+    if len({(r["plan"], r["array"]) for r in man}) != len(man):
+        raise ValueError("duplicate plan and array in the selected manifest rows")
     with np.load(os.path.join(bench_dir, "source.npz")) as src:
         f, Q = src["f"], src["Q"]
     if not (np.isfinite(f).all() and np.isfinite(Q).all()):
@@ -183,7 +196,6 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
     ftap = 0.5 - 0.5 * np.cos(np.pi * np.clip((fb - F_LO) / 80.0, 0, 1) * np.clip((F_HI - fb) / 150.0, 0, 1))
     taper = np.zeros(len(f))
     taper[band] = ftap
-    man = [r for r in manifest if r["split"] in splits and (plans is None or r["plan"] in plans)]
     rows = []
     for seed in sorted({r["plan"] for r in man}):
         plan = load_plan(bench_dir, seed)
