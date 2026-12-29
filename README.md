@@ -30,16 +30,15 @@ Orange and blue show positive and negative sound pressure, respectively.
 
 ## Install
 
-With Python 3.10 or later, install diffractroom from [PyPI](https://pypi.org/project/diffractroom/)
-with support for floor plan images and plotting.
+Install diffractroom from [PyPI](https://pypi.org/project/diffractroom/) with Python 3.10 or later.
 
 ```bash
-pip install "diffractroom[maps,plot]"
+pip install diffractroom
 ```
 
 `Room` uses CUDA when available. Pass `device="cpu"` to run on the CPU.
 See [installation options](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#installation-options)
-for PyTorch builds and optional kernels.
+for PNG input, plotting and optional kernels.
 
 ## Quick start
 
@@ -67,9 +66,10 @@ room = Room(
 source = (4.5, 4.5, 1.4)
 array = MicArray.square((3.0, 7.6, 0.2))
 
-h, paths = room.rir(
+h, paths, arrivals = room.rir(
     source, array, fs=16000, duration=0.1,
-    fmax=2000, lmax=6, return_paths=True,
+    fmax=2000, lmax=6,
+    return_paths=True, return_arrivals=True,
 )
 arrival = room.first_arrival(
     source, array.centre_xyz,
@@ -98,10 +98,11 @@ after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door 
   </picture>
 </p>
 
-The shortest path here is 5.155 m. With `lmax=5`, the geometry still gives a delay of 15.03 ms,
-but the four responses are silent. To check the length limit and response window
-at each microphone, use `room.first_arrivals(source, array, duration=0.1, lmax=6)`.
-A sealed partition gives `None` for each unreachable microphone.
+The microphones have slightly different arrival times. `arrivals["delay"]` gives them
+in seconds, in the same order as the rows of `h`. With `lmax=5`, all four channels
+are silent and `arrivals["status"]` reports `beyond_limit` for each one.
+The [channel records](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#arrival-records)
+also tell you when a channel contains only the diffuse tail.
 
 To check which paths reach the four microphones, reuse `paths` at four frequencies in Hz.
 `spec` includes direct sound and specular reflections. The components `d1` through `d4`
@@ -124,13 +125,14 @@ The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs
 shows how to inspect individual paths. You can also give each microphone a
 [directional response](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#directivity)
 and compare several orientations at the same position. Directivity applies to early paths
-only. [Check the orientation on site](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#microphone-orientation)
+only. Check the
+[orientation](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#microphone-orientation)
+on site
 before choosing a microphone placement.
 
 ### Shortest paths
 
-In [version 0.9.0](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/CHANGELOG.md),
-add [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#shortest-paths)
+Add [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#shortest-paths)
 to `Room(...)` above to follow one shortest route per microphone on the floor plan.
 Keep the `room.rir(...)` call unchanged. To exclude floor and ceiling reflections
 as well, set `floor_ceiling_order=None` in `Room(...)`.
@@ -141,6 +143,7 @@ channel reports `included`, sound from the other end of a wall can reverse the r
 
 ## Use your own floor plan
 
+Install `diffractroom[maps]` for PNG input.
 Download [plan.png](https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.9.0/examples/plan.png)
 or use your own wall mask. Black pixels mark walls. The example spans 9.2 m from left to right.
 [Reproduce the three responses](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#floor-plan-image)
@@ -160,7 +163,8 @@ show how the arrival time and amplitude vary by position.
 
 In `room.rir(source, mics)`, each row of `mics` gives the `(x, y, z)` coordinates of one microphone.
 The response for that microphone occupies the same row in the output.
-You can set the [surface impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#surface-impedances)
+You can set the
+[surface impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#surface-impedances)
 of individual walls, the floor and the ceiling.
 
 - For a **PNG or PGM** wall mask, pass the image width or pixel size in metres to `Room.from_image`.
@@ -176,7 +180,7 @@ separately. It excludes reflections from room walls and the ceiling.
 ### Porto laboratory
 
 When slicing a building model, choose a height that cuts through the doorways. The
-[Porto laboratory example](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/floor-plans.md#wall-segments-and-meshes)
+[Porto example](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/floor-plans.md#wall-segments-and-meshes)
 shows how the same building produces different plans at two heights.
 
 <p align="center">
@@ -226,7 +230,7 @@ first-order diffraction included and 100% with both first- and second-order diff
 
 The two close-ups show the change in the upper-right room relative to the previous order.
 The new paths can reinforce other arrivals (orange) or partly cancel them (blue).
-In the [maps published with 0.7.0](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#doorway-maps),
+In the [0.7.0 maps](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#doorway-maps),
 the median absolute change is 1.4 dB for third order and 0.4 dB for fourth order.
 Use [OrderMaps](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/guide.md#maps-by-diffraction-order)
 to plot the same quantities on your own floor plan. For a large map,
@@ -235,7 +239,8 @@ to plot the same quantities on your own floor plan. For a large map,
 ### Measurements in an office and kitchen
 
 We tested the `fast` preset in diffractroom 0.4.0 against recordings in two connected rooms.
-We calibrated the level where the source was in sight and compared [early sound levels](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#measurements)
+We calibrated the level where the source was in sight and compared
+[early sound levels](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#measurements)
 where a wall blocked the direct path. The median absolute error was 0.76 dB
 from the office to the kitchen and 3.38 dB from the kitchen to the office.
 The recordings were aligned to the first arrival,
@@ -284,7 +289,8 @@ with `btm_kernel="numba"` on the CPU or `btm_kernel="triton"` on CUDA.
 
 We timed how long diffractroom 0.7.0 took to load the [floor plan](#use-your-own-floor-plan)
 and compute responses for four microphones in a square. Each bar shows the median of ten runs
-after warm-up. See [timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#speed).
+after warm-up. See
+[timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/v0.9.0/docs/validation.md#speed).
 
 <p align="center">
   <picture>
