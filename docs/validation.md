@@ -368,7 +368,7 @@ instead of −0.3 dB; with ξ = 18, 4 arrays instead of 0. On absorbing walls th
 
 **Arrays placed without the engine.** The arrays of the benchmark were placed where paths of the engine reach them (dev,
 val, test, final) or along the shortest free path (deep splits). To see whether this favours the engine, 20 further
-plans (seeds 6001-6020, used for nothing else) received nine arrays each at random positions that only keep 0.3 m from
+plans (seeds 6001-6020) received nine arrays each at random positions that only keep 0.3 m from
 the walls and 1.0 m from the source and from each other, with no condition on sight or paths: 61 of the 180 arrays see
 the source, and of the 119 out of sight 45, 45 and 29 lie behind one, two and three or more corners. At these 119 arrays
 "fast" is within 0.31 / 2.43 / 13.67 dB (rigid; 10 arrays beyond 3 dB, 99 early directions within 5°) and 0.37 / 3.60 /
@@ -376,6 +376,28 @@ the source, and of the 119 out of sight 45, 45 and 29 lie behind one, two and th
 to that of test, but the tail is heavier (8 % of the arrays beyond 3 dB against 3 %), and it comes from the arrays
 behind three or more corners: their median error is 1.67 dB (90th percentile 7.69 dB, 9 of 29 beyond 3 dB), against 0.22
 and 0.28 dB behind one and two corners. With a line of sight the median is 0.09 dB.
+
+### Arrival coverage and level error
+
+We repeated the rigid-wall calculation on these 20 plans with the `fast` preset in 0.10.0.
+The path limit was 4.5 m beyond the first arrival at the array centre. We compared
+levels with FDTD at 200 to 1,500 Hz from 1.5 ms before that arrival to 10 ms after it.
+
+Of the 29 arrays behind three or more corners, nine had a level error above 3 dB.
+At eight of those nine, the model included the first path at all four microphones.
+For example, on plan 6017 at array 6, the model underestimated the level by 13.67 dB
+even though every microphone received the first path. The azimuth estimated from
+the four signals was within 3° of the FDTD estimate.
+
+On plan 6018 at array 5, the estimated direction depended on how many later
+paths were included. With the limit set 1.65 m beyond the first arrival,
+the estimate was 185°. Increasing that allowance to 4.5 m moved the estimate
+to 120°. The FDTD estimate was 186°. Both runs included the first path at
+all four microphones. The shorter limit omits paths that arrive within the
+10 ms window, so its agreement in direction can be misleading.
+
+The [arrival records](guide.md#arrival-records) distinguish a missing
+path from a channel with zero gain. They do not bound the error in level or direction.
 
 ## Switching between models and reciprocity
 

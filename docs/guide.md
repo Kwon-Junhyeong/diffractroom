@@ -9,6 +9,7 @@ room, see [floor plans](floor-plans.md).
 | Set different materials | [Surface impedances](#surface-impedances) |
 | Plot a sound field | [Maps by diffraction order](#maps-by-diffraction-order) |
 | Check when sound first reaches a microphone | [The doorway example](#the-doorway-example) |
+| Identify channels that contain only a diffuse tail | [Arrival records](#arrival-records) |
 | Select receiver positions and simulate a single route | [Shortest paths](#shortest-paths) |
 | Inspect paths and pressure | [Analyse the response](#analyse-the-response) |
 | Set microphone and source patterns | [Directivity](#directivity) |
@@ -38,7 +39,7 @@ The path descends from the source at 1.4 m to the array at 0.2 m and passes the 
 a height of about 0.9 m. The drawing cuts the walls just below the path. The calculation
 uses their full height.
 
-To inspect the path on the floor plan, pass `arrival` from the quick start to `plot_floorplan`.
+To draw the path, install `diffractroom[plot]` and pass `arrival` from the quick start to `plot_floorplan`.
 
 ```python
 import matplotlib.pyplot as plt
@@ -53,8 +54,8 @@ different path lengths. To check all four channels before computing `h`, pass
 the same duration and path limit to `first_arrivals` as to `rir`.
 
 ```python
-arrivals = room.first_arrivals(source, array, duration=0.1, lmax=6)
-for channel, a in enumerate(arrivals, 1):
+checks = room.first_arrivals(source, array, duration=0.1, lmax=6)
+for channel, a in enumerate(checks, 1):
     if a is None:
         print(channel, "No route")
     else:
@@ -70,10 +71,40 @@ length limit. Check `model_in_window` to see whether that path arrives in time.
 With `no_model_path`, none fits the limit. These checks use geometry. A path
 can have zero gain, and band limiting can produce samples before its arrival.
 
+## Arrival records
+
+A channel can contain sound even when the model misses the first path.
+Set `return_arrivals=True` to check the paths and signal peaks as you compute the responses.
+The result is `(h, arrivals)`, or `(h, paths, arrivals)` with `return_paths=True`.
+
+In the [quick start](../README.md#quick-start), `arrivals[0]` describes the first row of `h`.
+With `room.rirs`, `arrivals[i, j]` describes the response from source `i` at microphone `j`.
+`room.iter_rirs` yields one `(h, arrivals)` pair per source.
+
+| Field | Meaning |
+| --- | --- |
+| `delay` | Travel time in seconds along the shortest geometric path. |
+| `model_delay` | Travel time in seconds along the earliest path selected for synthesis, before applying gains. |
+| `status` | The [path and window check](#the-doorway-example). A disconnected microphone has status `unreachable`. |
+| `model_in_window` | Whether a selected path arrives before the response ends. |
+| `corners`, `azimuth` | Number of bends and direction of the shortest geometric path at the microphone, in degrees counterclockwise from the positive x axis. |
+| `early_peak`, `tail_peak` | Largest absolute sample in each part of the response before the two are added. |
+
+Missing times and undefined azimuths are NaN. With no route, `corners` is −1.
+If `early_peak` is zero and `tail_peak` is positive, only the tail contributes.
+Check `status` before increasing the path limit. A directional microphone can
+give zero gain to a path that arrived in time.
+
+When `status` is `later`, compare `model_delay` with `delay` to see how much later
+the first model path arrives. For a route with five bends, try `shortest_fifth=True`
+in `Room` and check the same channels again. An `included` path tells you when
+sound can reach a microphone. Reflections and other paths can change both the
+[level and the direction estimated from the signals](validation.md#arrival-coverage-and-level-error).
+
 ## Floor plan image
 
-Save [plan.png](../examples/plan.png) in the working directory. The image is 460 pixels wide
-and spans 9.2 m. The lower-left corner is (0, 0), x increases to the right and y increases
+Install `diffractroom[maps]` and save [plan.png](../examples/plan.png) in the working directory.
+The image is 460 pixels wide and spans 9.2 m. The lower-left corner is (0, 0), x increases to the right and y increases
 upward. Heights are measured from the floor. Black pixels mark walls.
 
 This plan has more corners and a longer path limit than the doorway example. On a CPU the
@@ -345,6 +376,12 @@ To save impulse responses, omit `--signal` and give one `-o` filename per `--sou
 Each file contains all microphones. The command writes each file before computing the next response.
 If a channel is silent, match its number to the corresponding `--mic` (starting at 1)
 and check that pair with `--arrivals`.
+
+Add `--arrival-csv` with a new CSV filename to save the [arrival records](#arrival-records)
+alongside the impulse responses. The source and channel numbers follow the order of
+`--source` and `--mic`, both starting at 1. Times are in seconds (`delay_s`,
+`model_delay_s`) and azimuths in degrees (`azimuth_deg`). The peaks precede conversion to
+32-bit samples. This option is unavailable for a mix made with `--signal`.
 
 To mix recordings into one file, give a single `-o` filename and repeat `--source` and `--signal`
 in matching order. All input files must have the same sample rate.
