@@ -149,6 +149,25 @@ def test_free_field_model_scores_no_error(tmp_path):
     assert "2 arrays: silent 0; level |err| median 0.00" in ev.summary(rows)
 
 
+def test_requested_plans_and_walls(tmp_path):
+    bench = fake_bench(tmp_path)
+
+    def unused(*args):
+        pytest.fail("invalid selection reached the model")
+
+    with pytest.raises(ValueError, match="selected splits.*8"):
+        ev.evaluate(bench, unused, splits=("val",), plans=(7, 8))
+    with pytest.raises(ValueError, match="at least one plan"):
+        ev.evaluate(bench, unused, splits=("val",), plans=())
+    with pytest.raises(ValueError, match="wall condition only once"):
+        ev.evaluate(bench, unused, splits=("val",), walls=("rigid", "rigid"))
+    manifest = tmp_path / "manifest.csv"
+    data = manifest.read_text()
+    manifest.write_text(data + data.splitlines(True)[1].replace("val,", "test,"))
+    with pytest.raises(ValueError, match="duplicate plan and array"):
+        ev.evaluate(bench, unused)
+
+
 def test_window_sweep_partial_array(tmp_path):
     bench = fake_bench(tmp_path)
 
