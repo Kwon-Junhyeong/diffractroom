@@ -19,6 +19,10 @@ third digit does not.
 - Skip the search for longer paths when `Room.first_arrival` confirms that the model includes the shortest route.
 - Reuse the transfer function across benchmark windows and reduce the cost of estimating arrival directions.
 
+### Fixed
+
+- Report missing plan seeds when a benchmark selection would silently omit them.
+
 ## 0.8.0 - 2026-12-29
 
 ### Added
