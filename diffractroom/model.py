@@ -82,18 +82,27 @@ def z_images(zs, H, mz):
     return out
 
 
+def _plane_hits(images, count):
+    # Reflections alternate. An odd image below the floor has one more floor hit.
+    floor = count // 2 + (images < 0) * (count % 2)
+    return floor, count - floor
+
+
+def _path_legs(path):
+    if isinstance(path, Leg):
+        return (path,)
+    if isinstance(path[-1], Leg):
+        return path[len(path) // 2:]
+    return path[2]
+
+
 def _endpoint_vectors(group, point, *, receiving=False, ends=None):
     """Unfold the path at the source or microphone, looking into the room."""
     vectors = np.zeros((len(group), 2))
     if ends is not None:
         point = np.repeat(point, np.diff(ends, prepend=0), axis=0)
     for i, path in enumerate(group):
-        if isinstance(path, Leg):
-            legs = (path,)
-        elif isinstance(path[-1], Leg):
-            legs = path[len(path) // 2:]
-        else:
-            legs = path[2]
+        legs = _path_legs(path)
         end = legs[-1] if receiving else legs[0]
         image = end.virt_a if receiving else end.virt_b
         if end.length:
@@ -922,9 +931,8 @@ class Model:
             x = xi * cosine
             return ((x - 1.) / (x + 1.)) ** hits
 
-        # Vertical reflections alternate. An odd image below the floor has one more floor hit.
-        floor = count // 2 + (images < 0) * (count % 2)
-        return gain(self.floor_xi, floor) * gain(self.ceiling_xi, count - floor)
+        floor, ceiling = _plane_hits(images, count)
+        return gain(self.floor_xi, floor) * gain(self.ceiling_xi, ceiling)
 
     def _refl_prod(self, C, frac):
         """Product of the wall reflection coefficients: C [P, M] in-plane incidence cosines (nan = none), frac [P, Z]
@@ -1262,7 +1270,13 @@ class Model:
         if receiver_directivity is not None and not callable(receiver_directivity):
             raise ValueError("receiver_directivity must be callable")
         receiver = None if receiver_directivity is None else (rec, (receiver_directivity,))
-        return self._transfer_channels(f, src, rec[2], (paths,), lmax, dtype, chunk_elems, collect, cache,
+
+        def record(kind, group, rows, images, values):
+            for i, row in zip(rows, values, strict=True):
+                collect(group[i], row)
+
+        return self._transfer_channels(f, src, rec[2], (paths,), lmax, dtype, chunk_elems,
+                                       record if collect is not None else None, cache,
                                        source_directivity, receiver=receiver)
 
     def _sweep_paths(self, paths):
@@ -1387,8 +1401,7 @@ class Model:
                     if patterns[0] is not None:
                         matrix *= gains(patterns[0], incoming, -dzv, sl, "receiver_directivity")
                 if collect is not None:
-                    for i, values in zip(ids[sl], to_np(matrix), strict=True):
-                        collect(group[i], values)
+                    collect(kind, group, ids[sl], images[sl], to_np(matrix))
 
             if collect is not None or directional:
                 options["record"] = add

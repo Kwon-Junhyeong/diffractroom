@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from diffractroom import C_SOUND, MicArray, Room, cardioid
+from diffractroom import C_SOUND, MicArray, PathOrder, Room, cardioid
 from examples.scenes import door_grid
 
 
@@ -42,6 +42,57 @@ def test_path_transfers_at_door(backend, monkeypatch):
     for p, q in zip(first, paths[:3], strict=True):
         assert p["events"] == q["events"]
         np.testing.assert_allclose(p["transfer"], q["transfer"])
+
+
+def test_floor_and_ceiling_orders():
+    room = Room(np.zeros((40, 40)), cell=.2, height=3., backend="numpy", double_diffraction="utd",
+                floor_xi=5., ceiling_xi=12., max_reflections=0, floor_ceiling_order=1, use_numba=False)
+    source = np.array([3., 3., 1.])
+    mics = np.array([[4., 3., 1.5], [4., 3., 1.5], [7., 3., 2.]])
+    f = np.array([0., 610., 230., 610.])
+    paths = room.prepare(source, mics, lmax=7.)
+    parts = paths.transfer_by_order(f)
+    expected = {}
+    for z, floor, ceiling in [(1., 0, 0), (-1., 1, 0), (5., 0, 1), (-5., 1, 1), (7., 1, 1)]:
+        length = np.hypot(mics[:, 0] - 3., z - mics[:, 2])
+        cosine = np.abs(z - mics[:, 2]) / length
+        gain = ((5 * cosine - 1) / (5 * cosine + 1)) ** floor
+        gain *= ((12 * cosine - 1) / (12 * cosine + 1)) ** ceiling
+        gain[length > 7.] = 0.
+        pressure = (gain / length)[:, None] * np.exp(-2j * np.pi * length[:, None] * f / C_SOUND)
+        pressure[:, 0] = 0.
+        key = PathOrder(0, 0, floor, ceiling)
+        expected[key] = expected.get(key, 0.) + pressure
+    assert parts.keys() == expected.keys()
+    for key in parts:
+        np.testing.assert_allclose(parts[key], expected[key], atol=1.e-13)
+    np.testing.assert_allclose(sum(parts.values()), paths.transfer(f), atol=1.e-13)
+    assert paths.transfer_by_order([0., .5]) == {}
+    assert room.prepare(source, mics, lmax=.5).transfer_by_order(f) == {}
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_path_orders_at_door(backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    opts = dict(double_diffraction="utd") if backend == "numpy" else {}
+    room = Room(door_grid(), device="cpu", backend=backend, use_numba=False, xi=18., **opts)
+    mics = [[6.77, 7.6, .2], [6.77, 7.6, .2], [6.82, 7.6, .4]]
+    paths = room.prepare((4.5, 4.5, 1.4), mics, lmax=8.)
+    f = [0., .5, 250., 750., 1000.]
+    gains = dict(source_directivity=cardioid([1., 1., .3]),
+                 receiver_directivity=[None, cardioid([0., 0., 1.]), None])
+    orders = paths.transfer_by_order(f, **gains)
+    assert any(key.diffractions and key.walls for key in orders)
+    expected = {}
+    for path in paths.path_transfers(f, **gains):
+        events = [kind for kind, _ in path["events"]]
+        key = events.count("corner"), events.count("wall")
+        expected[key] = expected.get(key, 0.) + path["transfer"]
+    for key, pressure in expected.items():
+        actual = sum(v for k, v in orders.items() if k[:2] == key)
+        np.testing.assert_allclose(actual, pressure, rtol=1.e-10, atol=1.e-12)
+    np.testing.assert_allclose(sum(orders.values()), paths.transfer(f, **gains), rtol=1.e-10, atol=1.e-12)
 
 
 def test_doorway_example(monkeypatch, capsys):

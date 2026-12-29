@@ -22,7 +22,8 @@ from .geometry import C_SOUND, GRAZE, ON_WALL, Geometry
 from .maps import (_aligned_grid, _candidate_steps, _cell_step, _connected_blocks, _grid_angle_offset,
                    _positions, _rasterize_outlines, _rasterize_segments, _region_changes, _routes, _wall_yaw,
                    coarsen, fit_grid, load_floorplan_image, load_ros_map)
-from .model import Model, _frequencies, _grid_axis, _measurement, _plane_impedance, _real_numbers, _ReceiverLegs
+from .model import (Model, _frequencies, _grid_axis, _measurement, _path_legs, _plane_hits, _plane_impedance,
+                    _real_numbers, _ReceiverLegs, z_images)
 from .tail import _band_taper, tail_ir
 
 
@@ -2455,6 +2456,15 @@ class Room:
         return out
 
 
+class PathOrder(NamedTuple):
+    """Diffraction and specular reflection counts for a group of paths."""
+
+    diffractions: int
+    walls: int
+    floor: int
+    ceiling: int
+
+
 class PreparedPaths:
     """Paths for a fixed source and array, returned by Room.prepare or Room.rir."""
 
@@ -2535,6 +2545,64 @@ class PreparedPaths:
         self._room._check_limit(limit)
         _check_directivity(source_directivity)
         return self._group(limit, f, dtype, source_directivity, receiver_directivity)
+
+    def transfer_by_order(self, freqs, *, dtype=None, source_directivity=None, receiver_directivity=None):
+        """Group complex pressure by diffraction and reflection counts.
+
+        Sum the complex arrays before taking the magnitude to include interference.
+        Only specular reflections along the geometric path count as reflections.
+        The reflection factors in a wedge coefficient do not add to the wall count.
+
+        Parameters
+        ----------
+        freqs : array_like, shape (F,)
+            Frequencies in Hz.
+        dtype : torch.dtype, optional
+            Computation precision as in Room.transfer.
+        source_directivity : callable, optional
+            Directional pressure gain as in Room.transfer.
+        receiver_directivity : callable or sequence, optional
+            Microphone gains as in Room.transfer.
+
+        Returns
+        -------
+        dict of PathOrder to ndarray
+            Each key counts diffractions and reflections at walls, the floor and the ceiling.
+            Each complex array has shape (M, F), with zeros for microphones missing that order.
+            The dictionary is empty if there are no paths or all frequencies are below 1 Hz.
+        """
+        room = self._room
+        f, _ = room._transfer_params(freqs, self._lmax, dtype)
+        _check_directivity(source_directivity)
+        pattern = room._grid_pattern(source_directivity)
+        mics = self._mics
+        receivers = _receiver_patterns(receiver_directivity, len(mics))
+        response = {}
+        planes = [_plane_hits(float(z), count) for z, count in z_images(self._source[2], room.height, room.model.mz)]
+
+        def collect(kind, paths, indices, images, values):
+            order = 0 if kind == "spec" else int(kind[1:])
+            for i, j, row in zip(indices, images, values, strict=True):
+                walls = sum(len(leg.walls) for leg in _path_legs(paths[i]))
+                key = PathOrder(order, walls, *planes[j])
+                if key not in response:
+                    response[key] = np.zeros((len(mics), len(f)), complex)
+                response[key][channel] += row
+
+        duplicates = self._distinct if source_directivity is None and receiver_directivity is None else None
+        groups = duplicates[1] if duplicates else [[i] for i in range(len(mics))]
+        for channel, *copies in groups:
+            mic, paths, receiver = mics[channel], self._paths[channel], receivers[channel]
+            rec = None if receiver is None else (mic, (room._grid_pattern(receiver),))
+            with room._lock:
+                room.model._transfer_channels(f, self._source, mic[2], (paths,), self._lmax, dtype,
+                                              collect=collect, source_directivity=pattern, receiver=rec)
+            if copies:
+                for values in response.values():
+                    values[copies] = values[channel]
+        for values in response.values():
+            values[:, f < 1.] = 0.
+        return response
 
     @cached_property
     def _distinct(self):
