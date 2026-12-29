@@ -180,7 +180,8 @@ def _arrivals(room, args):
                 status = f"first model path arrives {1000 * delay:.3f} ms later"
                 if not a["model_in_window"]:
                     status += " (outside the response window)"
-            print(f"{pair}  {kind}  {a['length']:.3f} m  {1000 * a['delay']:.3f} ms  {status}")
+            print(f"{pair}  {kind}  {a['length']:.3f} m  {1000 * a['delay']:.3f} ms  {status}"
+                  f"  margin {1000 * a['time_margin']:.3f} ms")
     return paths
 
 
@@ -249,7 +250,7 @@ def _run(args):
                     stream = files.enter_context(args.arrival_csv.open("x", encoding="utf-8", newline=""))
                     writer = csv.writer(stream)
                     writer.writerow(("source", "channel", "status", "delay_s", "model_delay_s", "model_in_window",
-                                     "azimuth_deg", "corners", "early_peak", "tail_peak"))
+                                     "time_margin_s", "azimuth_deg", "corners", "early_peak", "tail_peak"))
                 for j, record in enumerate(records, 1):
                     writer.writerow((i, j, *record.tolist()))
 

@@ -28,7 +28,7 @@ from .tail import _band_taper, tail_ir
 
 _ARRIVAL_DTYPE = np.dtype([
     ("status", "U16"), ("delay", "f8"), ("model_delay", "f8"), ("model_in_window", "?"),
-    ("azimuth", "f8"), ("corners", "i4"), ("early_peak", "f8"), ("tail_peak", "f8"),
+    ("time_margin", "f8"), ("azimuth", "f8"), ("corners", "i4"), ("early_peak", "f8"), ("tail_peak", "f8"),
 ])
 
 
@@ -1729,7 +1729,10 @@ class Room:
             is no route. The status is "outside_window", "beyond_limit",
             "included", "no_model_path" or "later". The flag model_in_window
             indicates whether any model path arrives before the end of the
-            window, irrespective of its pressure gain.
+            window, irrespective of its pressure gain. time_margin is the time
+            in seconds from the first geometric arrival to the earlier of
+            the duration and path length limits. A negative value gives the
+            shortfall, and zero means the arrival is on the boundary.
         """
         duration = _positive("duration", duration)
         limit = self._rir_limit(duration, lmax)
@@ -1745,6 +1748,11 @@ class Room:
     def _arrival_status(self, a, duration, limit):
         """Classify coverage in a half-open response window."""
         end = self.sound_speed * duration
+        margin = min(duration, limit / self.sound_speed) - a["delay"]
+        boundary = min(end, limit)
+        if boundary <= self._inclusive_limit(a["length"]) and a["length"] <= self._inclusive_limit(boundary):
+            margin = 0.
+        a["time_margin"] = margin
         a["model_in_window"] = a["model_length"] is not None and self._inclusive_limit(a["model_length"]) < end
         if self._inclusive_limit(a["length"]) >= end:
             a["status"] = "outside_window"
@@ -1766,11 +1774,11 @@ class Room:
             route = self.geometry.shortest_path(s[:2], p[:2], use_numba=self.model.pf.use_numba)
             a = self._geometric_arrival(s, p, route)
             if a is None:
-                table[i] = ("unreachable", np.nan, np.nan, False, np.nan, -1, 0., 0.)
+                table[i] = ("unreachable", np.nan, np.nan, False, np.nan, np.nan, -1, 0., 0.)
                 continue
             self._model_arrival(a, lengths[i], lm)
             self._arrival_status(a, duration, limit)
-            table[i] = (a["status"], a["delay"], a["model_delay"], a["model_in_window"],
+            table[i] = (a["status"], a["delay"], a["model_delay"], a["model_in_window"], a["time_margin"],
                         a["azimuth"], a["corners"], 0., 0.)
         early = sum(response.values()) if isinstance(response, dict) else response
         table["early_peak"] = np.max(np.abs(early), axis=-1)
@@ -2274,9 +2282,9 @@ class Room:
             The array layout of ``gpuRIR.simulateRIR``, so that data pipelines written for it can take these.
         structured ndarray, shape (S, R), optional
             With return_arrivals, return (responses, arrivals). Each record contains the geometric
-            delay and model_delay in seconds, azimuth in degrees, corners, status and model_in_window
-            as in `first_arrivals`. No route gives status "unreachable" and corners -1. Missing delays
-            and undefined azimuths are NaN. early_peak and tail_peak are the maximum absolute samples
+            delay, model_delay and time_margin in seconds, azimuth in degrees, corners, status and
+            model_in_window as in `first_arrivals`. No route gives status "unreachable" and corners -1.
+            Missing times and undefined azimuths are NaN. early_peak and tail_peak are the maximum absolute samples
             of the two parts before addition. A path may be present even if its gain is zero.
 
         Raises
