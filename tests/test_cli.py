@@ -329,6 +329,7 @@ def test_first_arrival_limits(tmp_path, capsys):
           "--mic", "6.5", ".5", "1", "--duration", ".01", "--lmax", "1.5"])
     rows = capsys.readouterr().out.splitlines()
     assert "direct  1.000 m" in rows[0] and "included" in rows[0]
+    assert "margin 1.458 ms" in rows[0] and "margin -1.458 ms" in rows[1]
     assert "increase --lmax" in rows[1]
     assert "increase --duration" in rows[2]
     assert "no path" in rows[3]
@@ -407,6 +408,7 @@ def test_arrival_csv_matches_impulse_channels(tmp_path, capsys):
     assert [row["status"] for row in rows] == ["included", "beyond_limit", "beyond_limit", "included"]
     for i, row in enumerate(rows):
         peak = np.max(np.abs(wavfile.read(paths[i // 2])[1][:, i % 2]))
+        assert float(row["time_margin_s"]) == pytest.approx((.5 if i in (0, 3) else -.5) / 343.)
         assert np.float32(row["early_peak"]) == peak and float(row["tail_peak"]) == 0.
         assert (row["model_in_window"] == "True") == bool(peak)
         assert np.isnan(float(row["model_delay_s"])) == (peak == 0.)

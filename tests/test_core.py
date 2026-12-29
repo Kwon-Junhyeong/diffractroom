@@ -533,13 +533,16 @@ def test_arrivals_by_channel():
     results = room.first_arrivals(src, array, lmax=3., return_path=True)
     assert [a["status"] for a in results] == ["beyond_limit", "included", "included"]
     assert [a["model_in_window"] for a in results] == [False, True, True]
+    np.testing.assert_allclose([a["time_margin"] for a in results], [-1. / 340., 1. / 340., 0.])
     for a, p in zip(results, array.positions):
         np.testing.assert_allclose(a["points"], [src, p])
     window = room.first_arrivals(src, array.positions, duration=3. / 340.)
     assert [a["status"] for a in window] == ["outside_window", "included", "outside_window"]
     assert window[-1]["modelled"] and not window[-1]["model_in_window"]
+    np.testing.assert_allclose([a["time_margin"] for a in window], [a["time_margin"] for a in results])
     boundary, = room.first_arrivals(src, (1.4, 2., 1.), duration=.4 / 340.)
     assert boundary["status"] == "outside_window" and not boundary["model_in_window"]
+    assert boundary["time_margin"] == 0.
     with pytest.raises(ValueError, match="first_arrivals"):
         room.first_arrival(src, array)
     for option in [dict(duration=np.nan), dict(duration=0.), dict(lmax=-1.)]:
@@ -2165,6 +2168,7 @@ def test_arrival_records_for_sources_and_receivers(monkeypatch):
     np.testing.assert_array_equal(h, original)
     assert a["status"].tolist() == [["included", "unreachable", "included"]] * 2
     assert np.all(np.isnan(a["delay"][:, 1])) and np.all(a["corners"][:, 1] == -1)
+    np.testing.assert_allclose(a["time_margin"], kw["lmax"] / room.sound_speed - a["delay"], equal_nan=True)
     assert np.isnan(a[0, 2]["azimuth"])
     for i, (y, report) in enumerate(room.iter_rirs(src, mics, return_arrivals=True, **kw)):
         np.testing.assert_array_equal(y, h[i])
@@ -2199,6 +2203,7 @@ def test_arrival_records_outside_window_and_later_path():
         _, a = room.rir(src, mic, fs=4000, duration=end, lmax=16., return_arrivals=True)
         assert a["status"][0] == status and not a["model_in_window"][0]
         assert a["model_delay"][0] == pytest.approx(first["model_delay"])
+        assert a["time_margin"][0] == pytest.approx(end - first["delay"])
 
 
 def test_arrival_records_with_only_a_diffuse_tail():
