@@ -26,6 +26,17 @@ from .model import Model, _frequencies, _grid_axis, _measurement, _plane_impedan
 from .tail import _band_taper, tail_ir
 
 
+_ARRIVAL_DTYPE = np.dtype([
+    ("status", "U16"), ("delay", "f8"), ("model_delay", "f8"), ("model_in_window", "?"),
+    ("azimuth", "f8"), ("corners", "i4"), ("early_peak", "f8"), ("tail_peak", "f8"),
+])
+
+
+def _check_arrivals(enabled):
+    if not isinstance(enabled, (bool, np.bool_)):
+        raise ValueError("return_arrivals must be a boolean")
+
+
 def _rotation(yaw):
     if not isinstance(yaw, (float, int, np.integer, np.floating)) or not math.isfinite(yaw):
         raise ValueError("yaw must be a finite angle in radians")
@@ -1654,7 +1665,23 @@ class Room:
         p = self._check(p, "point") if check_model else self.to_grid(p)
         if math.dist(s, p) <= self._source_tol:
             raise ValueError("the point coincides with the source")
-        L, chain = self.geometry.shortest_path(s[:2], p[:2], use_numba=self.model.pf.use_numba)
+        route = self.geometry.shortest_path(s[:2], p[:2], use_numba=self.model.pf.use_numba)
+        out = self._geometric_arrival(s, p, route, return_path)
+        if out is None or not check_model:
+            return out
+        length = math.inf
+        if out["length"] <= lm + self._coord_tol:
+            with self._lock:
+                limit = lm if math.isfinite(lm) else self.model.pf.max_len
+                direct = self.model.shortest_paths(s[:2], p[:2], limit, route)
+                length = self.model.first_length(s, p, direct)
+                if not self.model.shortest_only and not math.isfinite(length):
+                    length = self.model.first_length(s, p, self._search(s, p, lm))
+        return self._model_arrival(out, length, lm)
+
+    def _geometric_arrival(self, s, p, route, return_path=False):
+        """Describe a route between grid positions, with direction and optional points in world coordinates."""
+        L, chain = route
         if chain is None:
             return None
         frm = s[:2] if not chain else self.geometry.corners[chain[-1]].pos
@@ -1669,18 +1696,14 @@ class Room:
             nodes = [s[:2], *(self.geometry.corners[i].pos for i in chain), p[:2]]
             out["points"] = self._world_path(nodes, s[2], p[2])
             out["events"] = tuple(("corner", i) for i in chain)
-        if check_model:
-            out.update(modelled=False, model_length=None, model_delay=None)
-            if L3 <= lm + self._coord_tol:
-                with self._lock:
-                    limit = lm if math.isfinite(lm) else self.model.pf.max_len
-                    direct = self.model.shortest_paths(s[:2], p[:2], limit, (L, chain))
-                    length = self.model.first_length(s, p, direct)
-                    if not self.model.shortest_only and not math.isfinite(length):
-                        length = self.model.first_length(s, p, self._search(s, p, lm))
-                if math.isfinite(length) and length <= lm:
-                    out.update(modelled=bool(length <= L3 + 1e-6), model_length=float(length),
-                               model_delay=float(length / self.sound_speed))
+        return out
+
+    def _model_arrival(self, out, length, limit):
+        """Compare the shortest model path to the geometric arrival."""
+        out.update(modelled=False, model_length=None, model_delay=None)
+        if math.isfinite(length) and length <= limit:
+            out.update(modelled=bool(length <= out["length"] + 1e-6), model_length=float(length),
+                       model_delay=float(length / self.sound_speed))
         return out
 
     def first_arrivals(self, source, array, *, duration=0.1, lmax=None, return_path=False):
@@ -1717,6 +1740,10 @@ class Room:
         a = self.first_arrival(source, point, lmax=limit, return_path=return_path)
         if a is None:
             return None
+        return self._arrival_status(a, duration, limit)
+
+    def _arrival_status(self, a, duration, limit):
+        """Classify coverage in a half-open response window."""
         end = self.sound_speed * duration
         a["model_in_window"] = a["model_length"] is not None and self._inclusive_limit(a["model_length"]) < end
         if self._inclusive_limit(a["length"]) >= end:
@@ -1730,6 +1757,24 @@ class Room:
         else:
             a["status"] = "later"
         return a
+
+    def _arrival_table(self, s, arr, duration, limit, lengths, response):
+        """Match the paths used for synthesis to the peak of each channel before adding the tail."""
+        table = np.empty(len(arr), dtype=_ARRIVAL_DTYPE)
+        lm = self._inclusive_limit(limit)
+        for i, p in enumerate(self.to_grid(arr.positions)):
+            route = self.geometry.shortest_path(s[:2], p[:2], use_numba=self.model.pf.use_numba)
+            a = self._geometric_arrival(s, p, route)
+            if a is None:
+                table[i] = ("unreachable", np.nan, np.nan, False, np.nan, -1, 0., 0.)
+                continue
+            self._model_arrival(a, lengths[i], lm)
+            self._arrival_status(a, duration, limit)
+            table[i] = (a["status"], a["delay"], a["model_delay"], a["model_in_window"],
+                        a["azimuth"], a["corners"], 0., 0.)
+        early = sum(response.values()) if isinstance(response, dict) else response
+        table["early_peak"] = np.max(np.abs(early), axis=-1)
+        return table
 
     def _array_frame(self, s, arr):
         """Validate the microphones and find the centre and radius for pruning image trees."""
@@ -1746,7 +1791,7 @@ class Room:
         return mics, centre, max(0.1, radius + 1e-9)
 
     def _array_transfer(self, s, arr, freqs, lmax, dtype, channel_batch=1, source_directivity=None,
-                        receiver_legs=None, receiver_directivity=None):
+                        receiver_legs=None, receiver_directivity=None, lengths=None):
         lmax = self._inclusive_limit(lmax)
         source_directivity = self._grid_pattern(source_directivity)
         mics, centre, slack = self._array_frame(s, arr)
@@ -1761,8 +1806,11 @@ class Room:
                     paths = self.model.paths(s[:2], mic[:2], near=centre, slack=slack, lmax=cut, max_len=cut,
                                              receiver_legs=receiver_legs)
                     receiver = mic, tuple(self._grid_pattern(patterns[j]) for j in rows)
+                    if lengths is not None:
+                        lengths[rows] = self.model.first_length(s, mic, paths)
                     parts = self.model._transfer_channels(freqs, s, mic[2], (paths,), lmax, dtype,
                                                           source_directivity=source_directivity, receiver=receiver)
+                    del paths
                     for k in out:
                         out[k][rows] = parts[k]
                 return out
@@ -1772,9 +1820,13 @@ class Room:
                                                receiver_legs=receiver_legs)
                               for m in mics[sl])
                 points = mics[sl] if len(paths) > 1 else mics[sl.start]
+                if lengths is not None:
+                    lengths[sl] = [self.model.first_length(s, m, group)
+                                   for m, group in zip(mics[sl], paths, strict=True)]
                 receiver = None if pattern is None else (points, (pattern,))
                 parts = self.model._transfer_channels(freqs, s, mics[sl.start][2], paths, lmax, dtype,
                                                       source_directivity=source_directivity, receiver=receiver)
+                del paths
                 for k in out:
                     out[k][sl] = parts[k]
         return out
@@ -1983,7 +2035,7 @@ class Room:
 
     def rir(self, source, arrays, fs=16000, duration=0.1, fmax=None, fmin=100.0, tail=False, t_join=None,
             fade=0.01, seed=None, lmax=None, components=False, dtype=None, *, return_paths=False, channel_batch=1,
-            source_directivity=None, receiver_directivity=None):
+            source_directivity=None, receiver_directivity=None, return_arrivals=False):
         """Impulse responses from the source to the microphones of one or more arrays.
 
         The deterministic early part holds the paths up to lmax, computed up to fmax with a raised-cosine roll-off
@@ -2029,6 +2081,8 @@ class Room:
             Precision of the torch backend, as in `transfer`.
         return_paths : bool, optional
             Keep the plan paths used to synthesize the early response.
+        return_arrivals : bool, optional
+            Report first arrivals and the early and diffuse peaks at each microphone.
         channel_batch : int, optional
             Maximum consecutive microphones at the same height per batch, as in Room.transfer.
         source_directivity : callable, optional
@@ -2043,6 +2097,8 @@ class Room:
             Impulse responses, n = round(duration * fs); a dict of parts with components; a list for a list of
             arrays. With return_paths, a pair of the responses and the corresponding PreparedPaths
             object or list of objects in array order. The diffuse tail has no path geometry.
+            With return_arrivals, append a structured array of shape (M,) or a list of these arrays
+            to the result, after the paths if requested. See `rirs` for the fields.
 
         Raises
         ------
@@ -2059,27 +2115,35 @@ class Room:
         top frequency in the band and btm_grid_hz. Lowering fmax below btm_grid_hz leaves the
         grid unchanged. Increasing lmax can add corner pairs and height images.
         """
+        _check_arrivals(return_arrivals)
         arrs, single = _as_arrays(arrays)
         s = self._check(source, "source")
         plan = self._rir_plan(fs, duration, tail, fmin=fmin, fmax=fmax, lmax=lmax, dtype=dtype,
                               channel_batch=channel_batch, source_directivity=source_directivity,
                               receiver_directivity=receiver_directivity)
-        out, prepared = [], []
+        out, prepared, arrivals = [], [], []
         for arr in arrs:
             paths = self.prepare(source, arr, lmax=plan.lmax) if return_paths else None
             if return_paths:
                 prepared.append(paths)
-            out.append(self._early(s, arr, plan, components, paths))
+            lengths = np.empty(len(arr)) if return_arrivals else None
+            out.append(self._early(s, arr, plan, components, paths, lengths=lengths))
+            if return_arrivals:
+                arrivals.append(self._arrival_table(s, arr, duration, plan.lmax, lengths, out[-1]))
         if tail:
             for i, t in enumerate(self._tails(s, arrs, plan, t_join, fade, seed)):
+                if return_arrivals:
+                    arrivals[i]["tail_peak"] = np.max(np.abs(t), axis=-1)
                 if components:
                     out[i]["tail"] = t
                 else:
                     out[i] += t
-        responses = out[0] if single else out
+        results = [out[0] if single else out]
         if return_paths:
-            return responses, prepared[0] if single else prepared
-        return responses
+            results.append(prepared[0] if single else prepared)
+        if return_arrivals:
+            results.append(arrivals[0] if single else arrivals)
+        return tuple(results) if len(results) > 1 else results[0]
 
     def _rir_limit(self, duration, lmax):
         if lmax is None:
@@ -2119,16 +2183,16 @@ class Room:
         return _RIRPlan(fs, n, lm, fmin, fmax, nfft, fb, roll, dtype, channel_batch, source_directivity,
                         receiver_directivity)
 
-    def _early(self, s, arr, plan, components=False, paths=None, receiver_legs=None):
+    def _early(self, s, arr, plan, components=False, paths=None, receiver_legs=None, lengths=None):
         if plan.receiver_directivity is not None:
             plan = plan._replace(receiver_directivity=_receiver_patterns(plan.receiver_directivity, len(arr)))
         if self.model.mz is not None or self._rir_nfft(plan.n, plan.fs, plan.lmax, self.height) == plan.nfft:
-            return self._early_block(s, arr, plan, components, paths, receiver_legs)
+            return self._early_block(s, arr, plan, components, paths, receiver_legs, lengths)
 
         # A distant microphone must not change the frequency grid of the other channels.
         sizes = [self._rir_nfft(plan.n, plan.fs, plan.lmax, abs(z - s[2])) for z in arr.positions[:, 2]]
         if min(sizes) == max(sizes):
-            return self._early_block(s, arr, plan.with_padding(sizes[0]), components, paths, receiver_legs)
+            return self._early_block(s, arr, plan.with_padding(sizes[0]), components, paths, receiver_legs, lengths)
         blocks = []
         cuts = [0, *(np.flatnonzero(np.diff(sizes)) + 1), len(arr)]
         for start, stop in zip(cuts, cuts[1:]):
@@ -2139,18 +2203,23 @@ class Room:
             group = plan.with_padding(sizes[start])
             if group.receiver_directivity is not None:
                 group = group._replace(receiver_directivity=group.receiver_directivity[sl])
-            blocks.append(self._early_block(s, MicArray(arr.positions[sl]), group, components, subset, receiver_legs))
+            first = None if lengths is None else lengths[sl]
+            microphones = MicArray(arr.positions[sl])
+            blocks.append(self._early_block(s, microphones, group, components, subset, receiver_legs, first))
         if components:
             return {k: np.concatenate([b[k] for b in blocks]) for k in self.model.components}
         return np.concatenate(blocks)
 
-    def _early_block(self, s, arr, plan, components, paths, receiver_legs=None):
+    def _early_block(self, s, arr, plan, components, paths, receiver_legs=None, lengths=None):
         if not np.any(plan.taper):
             warnings.warn("No frequency below fmax has nonzero gain. The early response is silent. "
                           f"Increase duration or set fmax above {plan.fs / plan.nfft:.8g} Hz.", stacklevel=4)
+        if paths is not None and lengths is not None:
+            lengths[:] = [self.model.first_length(s, m, rows)
+                          for m, rows in zip(paths._mics, paths._paths, strict=True)]
         if paths is None:
             parts = self._array_transfer(s, arr, plan.freqs, plan.lmax, plan.dtype, plan.channel_batch,
-                                         plan.source_directivity, receiver_legs, plan.receiver_directivity)
+                                         plan.source_directivity, receiver_legs, plan.receiver_directivity, lengths)
         elif len(plan.freqs):
             parts = paths.transfer(plan.freqs, components=True, dtype=plan.dtype, channel_batch=plan.channel_batch,
                                    source_directivity=plan.source_directivity,
@@ -2179,7 +2248,7 @@ class Room:
                        bilinear=self.tail_sampling == "bilinear",
                        walls=None if self.model._wall_xi is None else (self.geometry.walls, self.wall_impedances))
 
-    def rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
+    def rirs(self, sources, receivers, fs=16000, duration=0.1, *, return_arrivals=False, **kwargs):
         """Impulse responses from each of several sources to each of several receivers, in the layout of gpuRIR.
 
         Parameters
@@ -2193,6 +2262,8 @@ class Room:
             Sampling rate, Hz.
         duration : float, optional
             Length of the responses, s.
+        return_arrivals : bool, optional
+            Include a per-source, per-receiver record of path coverage and signal peaks.
         **kwargs
             Arguments of `rir` except components and return_paths. With an int seed each source draws the
             noise of its tails from its own stream (``numpy.random.SeedSequence(seed).spawn``).
@@ -2201,21 +2272,32 @@ class Room:
         -------
         ndarray, shape (S, R, n)
             The array layout of ``gpuRIR.simulateRIR``, so that data pipelines written for it can take these.
+        structured ndarray, shape (S, R), optional
+            With return_arrivals, return (responses, arrivals). Each record contains the geometric
+            delay and model_delay in seconds, azimuth in degrees, corners, status and model_in_window
+            as in `first_arrivals`. No route gives status "unreachable" and corners -1. Missing delays
+            and undefined azimuths are NaN. early_peak and tail_peak are the maximum absolute samples
+            of the two parts before addition. A path may be present even if its gain is zero.
 
         Raises
         ------
         ValueError
             If components or return_paths is requested, sources is not [S, 3] with S >= 1, or as `rir`.
         """
-        shape, responses = self._rir_sources(sources, receivers, fs, duration, **kwargs)
+        shape, responses = self._rir_sources(sources, receivers, fs, duration, return_arrivals, **kwargs)
         out = np.empty(shape)
+        if return_arrivals:
+            arrivals = np.empty(shape[:2], dtype=_ARRIVAL_DTYPE)
+            for i in range(len(out)):
+                out[i], arrivals[i] = next(responses)
+            return out, arrivals
         for i in range(len(out)):
             out[i] = next(responses)
         return out
 
     _default_rirs = rirs
 
-    def iter_rirs(self, sources, receivers, fs=16000, duration=0.1, **kwargs):
+    def iter_rirs(self, sources, receivers, fs=16000, duration=0.1, *, return_arrivals=False, **kwargs):
         """Compute impulse responses one source at a time, in input order.
 
         Parameters
@@ -2228,6 +2310,8 @@ class Room:
             Sampling rate, Hz.
         duration : float, optional
             Length of each response, s.
+        return_arrivals : bool, optional
+            Include the arrival records for the current source, as in `rirs`.
         **kwargs
             Options for `rirs`. For tails, a SeedSequence spawns all source seeds at
             construction. A Generator advances as each response is computed.
@@ -2236,16 +2320,18 @@ class Room:
         -------
         iterator of ndarray, shape (R, n)
             Each array contains all receiver channels for one source and has its own storage.
+            With return_arrivals each item is (response, arrivals) with one record per receiver.
 
         Raises
         ------
         ValueError
             For invalid inputs as in `rirs`. Errors in individual responses occur during iteration.
         """
-        _, responses = self._rir_sources(sources, receivers, fs, duration, **kwargs)
+        _, responses = self._rir_sources(sources, receivers, fs, duration, return_arrivals, **kwargs)
         return responses
 
-    def _rir_sources(self, sources, receivers, fs, duration, **kwargs):
+    def _rir_sources(self, sources, receivers, fs, duration, return_arrivals=False, **kwargs):
+        _check_arrivals(return_arrivals)
         if kwargs.pop("return_paths", False):
             raise ValueError("use Room.rir to retain paths for a single source")
         if kwargs.pop("components", False):
@@ -2269,10 +2355,16 @@ class Room:
         legs = _ReceiverLegs() if len(src) > 1 else None
 
         def response(s, child):
-            h = self._early(s, arr, plan, receiver_legs=legs)
+            lengths = np.empty(len(arr)) if return_arrivals else None
+            h = self._early(s, arr, plan, receiver_legs=legs, lengths=lengths)
+            if return_arrivals:
+                arrivals = self._arrival_table(s, arr, duration, plan.lmax, lengths, h)
             if tail:
-                h += self._tails(s, [arr], plan, t_join, fade, child, at_mics=True)[0]
-            return h
+                diffuse = self._tails(s, [arr], plan, t_join, fade, child, at_mics=True)[0]
+                if return_arrivals:
+                    arrivals["tail_peak"] = np.max(np.abs(diffuse), axis=-1)
+                h += diffuse
+            return (h, arrivals) if return_arrivals else h
 
         return (len(src), len(arr), plan.n), (response(s, child) for s, child in zip(positions, seeds))
 
@@ -2321,6 +2413,8 @@ class Room:
         if any(x.dtype.kind not in "iuf" or not np.isfinite(x).all() for x in tracks):
             raise ValueError("signals must contain finite real samples")
         positions = receivers.positions if isinstance(receivers, MicArray) else receivers
+        if kwargs.pop("return_arrivals", False):
+            raise ValueError("use Room.rirs to report arrivals before mixing")
         custom_rirs = getattr(self.rirs, "__func__", None) is not Room._default_rirs
         if custom_rirs or any(kwargs.get(k) is not None for k in ("source_directivity", "receiver_directivity")):
             # Keep callback evaluation and custom rirs implementations ahead of mixing.

@@ -852,12 +852,15 @@ class Model:
     @staticmethod
     def first_length(src, rec, paths):
         """Shortest 3D length (m) of the paths, source at its own height (no floor or ceiling reflection)."""
-        lengths = [lg.length for lg in paths["spec"]]
-        lengths += [l1.length + l2.length for _, l1, l2 in paths["d1"]]
-        lengths += [l1.length + lm.length + l3.length for _, _, l1, lm, l3 in paths["d2"]]
+        first = min((lg.length for lg in paths["spec"]), default=math.inf)
+        for _, l1, l2 in paths["d1"]:
+            first = min(first, l1.length + l2.length)
+        for _, _, l1, lm, l3 in paths["d2"]:
+            first = min(first, l1.length + lm.length + l3.length)
         for kind in ("d3", "d4", "d5"):
-            lengths += [sum(lg.length for lg in legs) for _, _, legs in paths.get(kind, [])]
-        return float(np.hypot(min(lengths), rec[2] - src[2])) if lengths else math.inf
+            for _, _, legs in paths.get(kind, ()):
+                first = min(first, sum(lg.length for lg in legs))
+        return float(np.hypot(first, rec[2] - src[2]))
 
     _wall_xi = None
     _corner_xi = None
