@@ -81,6 +81,29 @@ def integral(request):
     return "cuda", "triton", torch.float32, 1e-3
 
 
+def test_wedge_transition(integral):
+    device, name, dtype, _ = integral
+    if name == "numba":
+        from diffractroom._numba_btm import cot_transition
+        atol, rtol = 1e-10, 1e-8
+    else:
+        from diffractroom._triton_btm import cot_transition
+        atol, rtol = 1e-5, 1e-4
+
+    # Span both ends of the transition table and both sides of a shadow boundary.
+    k = torch.logspace(-6, 5, 257, device=device, dtype=dtype)
+    offset = np.array([0., 1e-10, -1e-7, 2.99e-6, -3.01e-6, .01, -.01, 1.])
+    phi = np.tile(np.pi + offset, 3)
+    length = np.repeat([.001, .37, 180.], len(offset))
+    sinb = np.linspace(.1, 1., len(phi))
+    r0 = torch.linspace(-1., 1., len(phi), device=device, dtype=dtype)
+    args = torch, k, phi, np.zeros_like(phi), length, sinb, r0, 1. - r0.abs()
+    direct, reflected = diffraction.utd_D(*args, split=True)
+    actual = diffraction.utd_D(*args, split=True, kernel=cot_transition)
+    for value, expected in zip(actual, (direct, reflected)):
+        torch.testing.assert_close(value, expected, atol=atol, rtol=rtol)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_uniform_band_transform(reverse):
     f = np.linspace(127.5, 2700., 2051)
@@ -232,6 +255,22 @@ def test_numba_path_length_cut(limit):
     ref = diffraction.btm2_each(*args, lcut=limit)
     actual = diffraction.btm2_each(*args, kernel=diffraction._btm_kernel("numba", "cpu"), lcut=limit)
     torch.testing.assert_close(actual, ref, rtol=1e-10, atol=1e-13)
+
+
+@pytest.mark.parametrize("mid,rr,rise,shift", [(.2, 3., 2., -.35), (2., .001, -3., .1), (1., 1., 0., 0.)])
+def test_numba_second_edge_interval(mid, rr, rise, shift):
+    pytest.importorskip("numba")
+    from diffractroom._numba_btm import _pair_interval
+
+    m = 1.5
+    v = np.sort(np.r_[np.linspace(-4., 4., 81), shift, rise, shift + mid * (rise - shift) / (mid + rr)])
+    lengths = m + np.hypot(mid, v - shift) + np.hypot(rr, rise - v)
+    for cut in [*lengths, math.inf]:
+        lo, hi = _pair_interval(v, len(v), mid, rr, rise, shift, m, cut)
+        inside = np.flatnonzero(lengths <= cut)
+        assert 0 <= lo <= inside[0] <= inside[-1] < hi <= len(v)
+    lo, hi = _pair_interval(v, len(v), mid, rr, rise, shift, m, lengths.min() + .01)
+    assert 0 < lo < hi < len(v)
 
 
 def test_numba_includes_path_at_exact_cut():
@@ -598,7 +637,7 @@ def test_door(integral):
     for precision, selected in ((dt, name), (other, "torch")):
         parts, stats = paths.transfer(args[2], components=True, dtype=precision, profile=True)
         assert stats["btm_blocks"][selected] > 0
-        assert stats["integration"] == paths.estimate(args[2])["integration"]
+        assert stats["integration"] == paths.estimate(args[2], dtype=precision)["integration"]
         assert stats["fallback"] == (None if precision == dt else "precision")
         np.testing.assert_allclose(parts["d2"], field(name, precision), rtol=1e-5, atol=1e-10)
 
@@ -670,6 +709,18 @@ def test_reflected_triple_blocks(integral, xi):
         assert error <= max(tol, 1.e-5) * np.max(abs(ref["d3"]))
 
 
+def test_height_groups_respect_grid_and_row_limits():
+    # The first plane has more images than a single output block can hold.
+    counts = [13, 1, 3, 6, 1, 1, 3]
+    plane = np.repeat(np.arange(len(counts)), counts)
+    first = np.cumsum([0] + counts[:-1])
+    blocks = list(diffraction._pair_blocks(len(plane), 6, first, 2))
+    assert [i for start, n in blocks for i in range(start, start + n)] == list(range(len(plane)))
+    for start, n in blocks:
+        assert 0 < n <= 6
+        assert len(np.unique(plane[start:start + n])) <= 2
+
+
 def test_cached_pair_order_across_frequency_blocks(integral, monkeypatch):
     device, name, dt, tol = integral
     rows = np.array([[3., .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., math.pi + x, .5, 1., 1., 1., 1.]
@@ -699,6 +750,27 @@ def test_cached_pair_order_across_frequency_blocks(integral, monkeypatch):
     changed = evaluate(f, cache)
     torch.testing.assert_close(changed[0], -ref[0], rtol=tol, atol=tol * ref.abs().max().item())
     assert cache.size > size
+
+
+def test_cached_pairs_with_more_frequencies():
+    items = [[1., .2, 1., 1.4, z, .8, 1.2, .4, 1.6, .5, 1., 1., 1., 1.]
+             for z in np.linspace(.4, 1.4, 65)]
+    f = np.linspace(100., 500., 4096)
+    cache = diffraction._BinCache(1 << 20)
+    sizes = []
+
+    def evaluate(band):
+        def record(sl, values):
+            sizes.append(len(values))
+
+        return diffraction.btm2_weighted(items, band, .5, "cpu", None, record=record, cache=cache)
+
+    low = evaluate(f[[-1]])
+    assert sizes == [len(items)]
+    sizes.clear()
+    full = evaluate(f)
+    assert cache.hits > 0 and sum(sizes) == len(items) and len(sizes) > 1
+    torch.testing.assert_close(full[-1:], low, rtol=1.e-10, atol=1.e-13)
 
 
 def test_bins_take_priority_over_wall_factors():

@@ -899,6 +899,27 @@ def test_relative_spacing_next_to_a_distant_corner():
             assert [kind for kind, chain, _ in rows if chain == ids] == [pattern]
 
 
+def test_shared_legs_at_four_corners(monkeypatch):
+    pytest.importorskip("torch")
+    room = Room(two_doors(), device="cpu", fourth_order=True, third_order_far=2., third_order_pairs="face")
+    paths = room.paths((2., 5., 1.4), (8., 1., .2))["d4"]
+    corners = room.model.g.corners
+    expected = [[(corners[c].phi(*legs[i].virt_a), corners[c].phi(*legs[i + 1].virt_b))
+                 for i, c in enumerate(chain)] for _, chain, legs in paths]
+    cls = type(corners[0])
+    phi = cls.phi
+    calls = 0
+
+    def count(self, *args):
+        nonlocal calls
+        calls += 1
+        return phi(self, *args)
+
+    monkeypatch.setattr(cls, "phi", count)
+    np.testing.assert_array_equal(room.model._fourth_angles(paths), expected)
+    assert 0 < calls < len(paths) * 8
+
+
 def test_fourth_order_two_doors():
     pytest.importorskip("torch")
     src, rec = (2.0, 5.0, 1.4), (8.0, 1.0, 0.2)
