@@ -1,4 +1,6 @@
 """File input, microphone channels and geometric first arrivals."""
+import csv
+
 import numpy as np
 import pytest
 from scipy.io import wavfile
@@ -382,6 +384,36 @@ def test_first_arrival_with_later_model_path(tmp_path, capsys):
     assert "no model path within the length limit" in capsys.readouterr().out
     main([*args, "--lmax", "16", "--duration", ".031"])
     assert "ms later (outside the response window)" in capsys.readouterr().out
+
+
+def test_arrival_csv_matches_impulse_channels(tmp_path, capsys):
+    plan = tmp_path / "room.pgm"
+    plan.write_bytes(b"P5\n12 10\n255\n" + bytes([255]) * 120)
+    report = tmp_path / "channels.csv"
+    paths = [tmp_path / "a.wav", tmp_path / "b.wav"]
+    args = [str(plan), "--cell", ".5", "--device", "cpu", "--source", "1", "2", "1", "--source", "4", "2", "1",
+            "--mic", "2", "2", "1", "--mic", "3", "2", "1", "--duration", ".02", "--fs", "8000", "--lmax", "1.5",
+            "--arrival-csv", str(report)]
+    audio = ["-o", str(paths[0]), "-o", str(paths[1])]
+    for invalid in ([], ["-o", str(paths[0]), "--signal", "input.wav"], [*audio, "--arrival-csv", str(plan)]):
+        with pytest.raises(SystemExit):
+            main([*args, *invalid])
+        assert "--arrival-csv" in capsys.readouterr().err
+    assert not report.exists() and not any(p.exists() for p in paths)
+    main([*args, *audio])
+    with report.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["source"], row["channel"]) for row in rows] == [("1", "1"), ("1", "2"), ("2", "1"), ("2", "2")]
+    assert [row["status"] for row in rows] == ["included", "beyond_limit", "beyond_limit", "included"]
+    for i, row in enumerate(rows):
+        peak = np.max(np.abs(wavfile.read(paths[i // 2])[1][:, i % 2]))
+        assert np.float32(row["early_peak"]) == peak and float(row["tail_peak"]) == 0.
+        assert (row["model_in_window"] == "True") == bool(peak)
+        assert np.isnan(float(row["model_delay_s"])) == (peak == 0.)
+    with pytest.raises(SystemExit):
+        main([*args, "-o", str(tmp_path / "c.wav"), "-o", str(tmp_path / "d.wav")])
+    assert "channels.csv already exists" in capsys.readouterr().err
+    assert not (tmp_path / "c.wav").exists()
 
 
 def test_floor_with_rigid_walls(tmp_path):

@@ -2144,6 +2144,81 @@ def test_restore_prepared_paths_with_missing_options():
     np.testing.assert_array_equal(loaded._room.transfer(src, mic, f, lmax=7.), ref)
 
 
+def test_arrival_records_for_sources_and_receivers(monkeypatch):
+    grid = box(24, 20)
+    grid[:, 16] = 1
+    room = Room(grid, xi=18., backend="numpy", double_diffraction="utd", use_numba=False)
+    src = [(1., 1., 1.), (1.5, 1., 1.2)]
+    mics = [(2., 1., 1.), (4., 1., 1.), (1., 1., 1.9)]
+    kw = dict(fs=8000, duration=.05, tail=True, lmax=3., seed=3, channel_batch=2)
+    original = room.rirs(src, mics, **kw)
+    calls = []
+    find = room.model.paths
+
+    def search(*args, **kwargs):
+        calls.append(1)
+        return find(*args, **kwargs)
+
+    monkeypatch.setattr(room.model, "paths", search)
+    h, a = room.rirs(src, mics, return_arrivals=True, **kw)
+    assert len(calls) == 6 and a.shape == h.shape[:2]
+    np.testing.assert_array_equal(h, original)
+    assert a["status"].tolist() == [["included", "unreachable", "included"]] * 2
+    assert np.all(np.isnan(a["delay"][:, 1])) and np.all(a["corners"][:, 1] == -1)
+    assert np.isnan(a[0, 2]["azimuth"])
+    for i, (y, report) in enumerate(room.iter_rirs(src, mics, return_arrivals=True, **kw)):
+        np.testing.assert_array_equal(y, h[i])
+        for key in a.dtype.names:
+            np.testing.assert_array_equal(report[key], a[i][key])
+    with pytest.raises(ValueError, match="return_arrivals"):
+        room.rirs(src, mics, return_arrivals="yes")
+
+
+def test_arrival_records_with_directivity_and_paths():
+    room = Room(box(20, 20), backend="numpy", double_diffraction="utd", use_numba=False)
+    source = (1., 1., 1.)
+    mics = [(2., 2., 1.)] * 2
+    options = dict(fs=4000, duration=.02, lmax=2., receiver_directivity=[None, lambda u, f: 0.])
+    for keep in (False, True):
+        h, *paths, a = room.rir(source, mics, **options, return_paths=keep, return_arrivals=True)
+        assert len(paths) == int(keep)
+        assert a["model_in_window"].all() and np.all(a["status"] == "included")
+        np.testing.assert_allclose(a["model_delay"], np.sqrt(2.) / C_SOUND)
+        np.testing.assert_array_equal(a["early_peak"], np.max(np.abs(h), axis=1))
+        assert a["early_peak"][0] > 0 and a["early_peak"][1] == 0
+    h, a = room.rir(source, [MicArray(mics), MicArray(mics)], **options, return_arrivals=True)
+    assert len(h) == len(a) == 2 and a[0].shape == a[1].shape == (2,)
+
+
+def test_arrival_records_outside_window_and_later_path():
+    pytest.importorskip("torch")
+    room = Room(two_doors(), device="cpu", fourth_order=False, third_order_far=2., third_order_pairs="face")
+    src, mic = (2., 5., 1.4), (8., 1., .2)
+    first = room.first_arrival(src, mic)
+    for end, status in ((first["delay"], "outside_window"), (first["model_delay"], "later")):
+        _, a = room.rir(src, mic, fs=4000, duration=end, lmax=16., return_arrivals=True)
+        assert a["status"][0] == status and not a["model_in_window"][0]
+        assert a["model_delay"][0] == pytest.approx(first["model_delay"])
+
+
+def test_arrival_records_with_only_a_diffuse_tail():
+    pytest.importorskip("torch")
+    grid = box(30, 30)
+    grid[:, [12, 17]] = 1
+    grid[15:20, 12] = grid[8:13, 17] = 0
+    src, mic = (1.2, 1.4, 1.5), (4.6, 4.8, 1.5)
+    opts = dict(fs=16000, fmax=1600, duration=.1, lmax=6.65, tail=True, seed=3, return_arrivals=True)
+    for rule, status in (("close", "no_model_path"), ("relative", "included")):
+        room = Room(grid, cell=.2, height=2.7, xi=18., device="cpu", third_order_pairs=rule)
+        parts, paths, a = room.rir(src, mic, components=True, return_paths=True, **opts)
+        assert a["status"][0] == status and a["corners"][0] == 4
+        assert a["tail_peak"][0] == np.max(np.abs(parts.pop("tail"))) > 0
+        assert a["early_peak"][0] == np.max(np.abs(sum(parts.values())))
+        assert bool(a["early_peak"][0]) == (rule == "relative")
+        assert a["model_in_window"][0] == (rule == "relative")
+        assert np.isnan(a["model_delay"][0]) == (rule == "close")
+
+
 def test_rirs_layout():
     room = Room(l_room(), preset="fast", double_diffraction="utd", backend="numpy", max_length=8.0)
     srcs = np.array([(3.0, 1.0, 1.2), (1.0, 1.0, 1.0)])
