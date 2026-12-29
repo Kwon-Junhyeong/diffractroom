@@ -5,6 +5,7 @@ For other models, pass a transfer function to evaluate. See benchmark/README.md 
 """
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -100,6 +101,15 @@ def load_plan(bench_dir, seed):
         return dict({k: z[k] for k in z.files}, seed=seed)
 
 
+def _reference_id(*values):
+    digest = hashlib.sha256()
+    for value in values:
+        a = np.asarray(value, dtype="<c16" if np.iscomplexobj(value) else "<f8")
+        digest.update(f"{a.dtype.str}{a.shape}".encode())
+        digest.update(a.tobytes())
+    return digest.hexdigest()
+
+
 def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"), plans=None, log=print,
              *, windows_ms=None):
     """Score a model on the benchmark, array by array.
@@ -183,6 +193,9 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
             if not np.isfinite(trace).all():
                 raise ValueError(f"plan {seed} {w} contains nonfinite reference pressure")
             n = trace.shape[0]
+            if windows_ms is not None:
+                reference = _reference_id(f, Q, dt, plan["source"], plan["microphones"], plan["centres"],
+                                          plan["occupancy"], plan["cell"], plan["height"], plan["xi"], trace)
             trace = np.fft.irfft(np.fft.rfft(trace, NFFT, axis=0) * taper[:, None], NFFT, axis=0)[:n]
             start = len(rows)
             for r in (r for r in man if r["plan"] == seed):
@@ -204,7 +217,8 @@ def evaluate(bench_dir, transfer, splits=("val", "test"), walls=("rigid", "xi18"
                 for name, ms in times:
                     after = ms / 1000
                     if windows_ms is not None:
-                        row = dict(base, after_ms=ms)
+                        row = dict(base, after_ms=ms, reference=reference, t_first_s=r["t_first_s"],
+                                   first_length_m=r["first_length_m"])
                     win = window(n, int((r["t_first_s"] - W_BEFORE) / dt), int((r["t_first_s"] + after) / dt))
                     Xf = np.stack([np.fft.rfft(trace[:, 4 * a + i] * win, NFFT) for i in range(4)])
                     Xm = np.stack([np.fft.rfft(ym[i] * win, NFFT) for i in range(4)])

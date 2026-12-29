@@ -1,6 +1,6 @@
 include tests/data/*.npz
 include examples/*.py examples/*.kit examples/plan.png
-include benchmark/evaluate.py
+include benchmark/evaluate.py benchmark/compare.py
 include benchmark/README.md examples/README.md
 include docs/guide.md docs/floor-plans.md docs/method.md docs/validation.md
 include docs/fig/doorway-field.png docs/fig/measured_path.png
