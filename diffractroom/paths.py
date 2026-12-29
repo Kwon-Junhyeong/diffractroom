@@ -126,7 +126,7 @@ class PathFinder:
         occ, pin, W0, W1, WN, CV, CP = g.arrays()
         a, b = np.asarray(a, float), np.asarray(b, float)
         if near is None:
-            tree = _numba_paths.images(W0, W1, WN, a[0], a[1], b[0], b[1], mo, lim)
+            tree = _numba_paths.images(occ, g.cell, W0, W1, WN, a[0], a[1], b[0], b[1], mo, lim)
         else:
             if math.dist(near, b) > slack + 1e-9:
                 raise ValueError("the receiver is farther than slack (%g m) from near" % slack)
@@ -135,8 +135,8 @@ class PathFinder:
                 self._img, self._img_near = {}, nk
             key = (float(a[0]), float(a[1]), mo, "nb")
             if key not in self._img:
-                self._img[key] = _numba_paths.images(W0, W1, WN, a[0], a[1], float(near[0]), float(near[1]), mo,
-                                                     lim + slack)
+                self._img[key] = _numba_paths.images(occ, g.cell, W0, W1, WN, a[0], a[1],
+                                                     float(near[0]), float(near[1]), mo, lim + slack)
             tree = self._img[key]
         ws, cnt, px, py = tree
         sel = cnt <= mo

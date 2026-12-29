@@ -230,6 +230,27 @@ def test_random_floorplan_shape():
 
 
 @pytest.mark.skipif(not numba_available(), reason="numba not installed")
+def test_distance_bound_uses_the_finite_wall():
+    via = diffractroom._numba_paths._via_wall
+    assert via(2., 1., 6., 3., 4., 1., 4., 3.) == pytest.approx(math.sqrt(20))
+    assert via(2., 5., 6., 5., 4., 3., 4., 1.) == pytest.approx(2 * math.sqrt(8))
+    assert via(5., 2., 5., 6., 1., 4., 3., 4.) == pytest.approx(2 * math.sqrt(8))
+
+
+@pytest.mark.skipif(not numba_available(), reason="numba not installed")
+def test_wall_occlusion_keeps_an_opening_at_either_end():
+    blocked = diffractroom._numba_paths._occluded
+    occ = box(9, 7)
+    occ[:, 5] = 1
+    for row in (1, 6):
+        for solid in (1, 0):
+            occ[row, 5] = solid
+            assert blocked(occ, 1., 2., 1.5, 2., 6.5, 8., 6.5, 8., 1.5, 1e-6) == bool(solid)
+            assert blocked(occ.T, 1., 6.5, 8., 1.5, 8., 1.5, 2., 6.5, 2., 1e-6) == bool(solid)
+        occ[row, 5] = 1
+
+
+@pytest.mark.skipif(not numba_available(), reason="numba not installed")
 def test_numba_and_python_search_identical():
     g = Geometry(diffractroom.random_floorplan(202))
     free = np.argwhere(g.occ == 0)

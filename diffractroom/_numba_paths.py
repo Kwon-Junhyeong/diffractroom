@@ -201,10 +201,64 @@ if AVAILABLE:
         return c
 
     @nb.njit(cache=True)
-    def images(W0, W1, WN, ax, ay, nx, ny, max_order, lim):
-        """Image tree of (ax, ay) as in PathFinder.images: (walls [n, max_order] -1 padded, count [n], x [n], y [n])."""
+    def _via_wall(px, py, rx, ry, x0, y0, x1, y1):
+        """Minimum path length from the image to the receiver via a point on the wall."""
+        if x0 != x1:
+            px, py, rx, ry, x0, y0, y1 = py, px, ry, rx, y0, x0, x1
+        a, b = abs(px - x0), abs(rx - x0)
+        y = py if a + b == 0. else py + (ry - py) * a / (a + b)
+        y = min(max(y0, y1), max(min(y0, y1), y))
+        return math.sqrt(a * a + (y - py) ** 2) + math.sqrt(b * b + (y - ry) ** 2)
+
+    @nb.njit(cache=True)
+    def _solid_strip(occ, cell, x0, y0, x1, y1, u0, v0, u1, v1, pad):
+        """Check whether a column of solid cells cuts every line between two wall segments."""
+        left, right = min(x0, x1), max(x0, x1)
+        low, high = min(y0, y1), max(y0, y1)
+        near, far = min(u0, u1), max(u0, u1)
+        bottom, top = min(v0, v1), max(v0, v1)
+        if near < right:
+            if far >= left:
+                return False
+            left, right, low, high, near, far, bottom, top = near, far, bottom, top, left, right, low, high
+        if near - right <= 2 * pad:
+            return False
+        start = max(0, int(math.floor((right + pad) / cell)))
+        stop = min(occ.shape[1] - 1, int(math.floor((near - pad) / cell)))
+        for col in range(start, stop + 1):
+            x = (col + .5) * cell
+            if not right + pad < x < near - pad:
+                continue
+            # Bound the interpolation parameter for all pairs of points on the two segments.
+            a = (x - right - pad) / (far - right)
+            b = (x - left + pad) / (near - left)
+            lo = low + (bottom - low) * (a if bottom > low else b)
+            hi = high + (top - high) * (b if top > high else a)
+            first = int(math.floor((lo - pad) / cell))
+            last = int(math.floor((hi + pad) / cell))
+            if first < 0 or last >= occ.shape[0] or not occ[first, col] or not occ[last, col]:
+                continue
+            for row in range(first + 1, last):
+                if not occ[row, col]:
+                    break
+            else:
+                return True
+        return False
+
+    @nb.njit(cache=True)
+    def _occluded(occ, cell, x0, y0, x1, y1, u0, v0, u1, v1, pad):
+        if 2 * pad >= cell:
+            return False
+        return (_solid_strip(occ, cell, x0, y0, x1, y1, u0, v0, u1, v1, pad) or
+                _solid_strip(occ.T, cell, y0, x0, y1, x1, v0, u0, v1, u1, pad))
+
+    @nb.njit(cache=True)
+    def images(occ, cell, W0, W1, WN, ax, ay, nx, ny, max_order, lim):
+        """Return wall sequences, reflection counts and image coordinates for the receiver region."""
         nw = W0.shape[0]
         mo = max(max_order, 1)
+        prune = math.isfinite(lim)
+        margin = 4 * grazing_limit(lim) + mo * (AT_CORNER + 32 * np.finfo(np.float64).eps * max(occ.shape) * cell)
         cap = 1024
         ws = np.full((cap, mo), -1, np.int32)
         cnt = np.zeros(cap, np.int32)
@@ -233,6 +287,24 @@ if AVAILABLE:
                             continue
                     else:
                         s0x, s0y, s1x, s1y = W0[k, 0], W0[k, 1], W1[k, 0], W1[k, 1]
+                    if prune:
+                        # A tolerance normal to the ray permits a larger offset along a grazing wall.
+                        pad = margin * (1. + lim / d)
+                        x0, y0, x1, y1 = W0[k, 0], W0[k, 1], W1[k, 0], W1[k, 1]
+                        if _via_wall(qx, qy, nx, ny, x0, y0, x1, y1) > lim + 2 * pad:
+                            continue
+                        if hasap[e]:
+                            prev = ws[e, cnt[e] - 1]
+                            ax0, ay0, ax1, ay1 = W0[prev, 0], W0[prev, 1], W1[prev, 0], W1[prev, 1]
+                            gap = abs((px[e] - ax0) * WN[prev, 0] + (py[e] - ay0) * WN[prev, 1])
+                            if gap <= 0.:
+                                pad = cell
+                            else:
+                                pad = max(pad, margin * (1. + lim / gap))
+                        else:
+                            ax0, ay0, ax1, ay1 = ax, ay, ax, ay
+                        if _occluded(occ, cell, ax0, ay0, ax1, ay1, x0, y0, x1, y1, pad):
+                            continue
                     if n == cap:
                         cap *= 2
                         ws2 = np.full((cap, mo), -1, np.int32)
