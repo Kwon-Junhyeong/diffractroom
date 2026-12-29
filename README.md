@@ -163,8 +163,9 @@ separately. It excludes reflections from room walls and the ceiling.
 
 To simulate one route per microphone on a detailed map, pass
 [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
-when creating the room. Check `room.first_arrivals(source, array)`
-for missing paths. Use the default search to study interference between routes.
+when creating the room. Check `room.first_arrivals(source, array)` for missing paths.
+Use the default search to compare microphone locations by level. Even when every
+channel reports `included`, sound from the other end of a wall can reverse the ranking.
 
 ### Porto laboratory
 

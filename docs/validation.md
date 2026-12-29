@@ -467,7 +467,7 @@ there), "accurate" is within a median of 0.82 dB (90th percentile 2.18 dB) and 2
 but 3.43 dB (5.73 dB) and 18.6° (49.1°) at the 46 office pairs. Both groups lie at similar depths in the shadow (the
 shortest free path is a median of 0.45 and 0.35 m longer than the straight line), so the depth does not explain the
 difference; the office side holds that object and the open door leaf, whose position was taken from the drawing;
-neither was tested as the cause, and the plan was not adjusted to the measurement. Image sources alone leave 79 of the
+we used the original plan for the level comparison. Image sources alone leave 79 of the
 93 pairs silent. Single diffraction alone gives 2.91 dB and 4.0° at the kitchen pairs and 2.44 dB and 15.8° at the
 office pairs; double diffraction brings the kitchen pairs to 0.81 dB, while at the office pairs it lowers the mean
 error from +2.04 to +0.13 dB but raises the median absolute error to 3.43 dB; third- and fourth-order paths change
@@ -567,8 +567,14 @@ There were no reversals in the other three groups. The `accurate` preset
 gave the same 27 reversals. Moving the open door leaf sideways by 5 cm or
 changing its length by 5 cm gave 18 to 26 reversals across four variants.
 With the original geometry and the fixed time windows described above,
-17 reversals remained. Both the geometry and the time window affected the
-count. The cause of the discrepancy remains unresolved.
+17 reversals remained.
+
+At 12 of the 27 reversals the measured energy difference between the two
+cardioids was at least 3 dB. Removing the door leaf from the model left
+7 reversals, all below 3 dB. In a separate rigid-wall FDTD simulation
+with a 16.7 mm grid, removing the leaf reduced the count from 30 to 8.
+These comparisons measure sensitivity to the floor plan. They do not
+establish the position of the door during recording.
 
 ## A screen on a rigid floor
 

@@ -645,6 +645,19 @@ Even if every microphone reports `included`, interference with other
 arrivals can change the direction estimated from the channel phases.
 Use the full search to assess that effect.
 
+The choice of microphone location can change too. Consider the 12 m square room
+in the [quick start](../README.md) with a single partition open at both ends.
+Replace the interior wall assignment with `grid[30, 26:36] = 1`. Place the source
+at (6.2, 4.5, 1.4) m and compare two square arrays centred at (6.3, 7.6, 0.2) m
+and (6.7, 7.6, 0.2) m. The shortest path to every microphone goes around the
+right end of the partition.
+
+With `xi=18` and `lmax=6` m, the second location is 1.88 dB stronger using
+only the shortest route. The default search puts the first location 3.07 dB
+ahead. These differences use the mean squared magnitude of the transfer
+function across all four microphones and frequencies from 250 to 1600 Hz
+in 25 Hz steps.
+
 To sample array centres by geometry, pass `min_corners`, `max_corners` or
 `max_path_length` to `room.random_points`. For example, `min_corners=3` with
 `max_path_length=14` selects positions whose shortest route in the floor plan
