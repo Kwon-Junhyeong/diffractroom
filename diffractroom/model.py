@@ -376,7 +376,8 @@ class Model:
 
     def _mid_legs(self, ca, cb, Lp, order=None):
         """Return cached legs from ca to cb up to Lp (m), extending the search if needed."""
-        order = self.mod if order is None else order
+        # Double diffraction supplies its own order. Longer chains obey both limits on each leg.
+        order = min(self.mod, self.mod3) if order is None else order
         key = (ca, cb, order)
         got = self._mids.get(key)
         if got is None or got[0] < Lp:
@@ -552,7 +553,7 @@ class Model:
 
     def _close_links(self, Lp, active):
         """Per corner the (corner, leg) pairs it reaches by a free leg shorter than d3_far (and up to Lp)."""
-        key = (Lp if Lp < self.d3_far else math.inf, self.mod, self.d3_far, tuple(active))
+        key = (Lp if Lp < self.d3_far else math.inf, self.mod, self.mod3, self.d3_far, tuple(active))
         if getattr(self, "_close_key", None) != key:
             P = self.g._cpos[active]
             close = [[] for _ in self.g.corners]
@@ -769,6 +770,10 @@ class Model:
         receivers = [ci for ci in active if from_c[ci]]
         end_pos = g._cpos[receivers]
         last = np.array([min(leg.length for leg in from_c[ci]) for ci in receivers])
+        # Use one bound for every microphone covered by the same image tree.
+        tail = last
+        if near is not None:
+            tail = np.maximum(0., np.hypot(end_pos[:, 0] - near[0], end_pos[:, 1] - near[1]) - slack)
         for ca in active:
             if not to_c[ca]:
                 continue
@@ -780,7 +785,8 @@ class Model:
                 cb = receivers[index]
                 if ca == cb and pair_order == 0:
                     continue
-                for lm in self._mid_legs(ca, cb, Lp, pair_order):
+                middle_limit = min(Lp, Lp - first - tail[index] + 1e-9)
+                for lm in self._mid_legs(ca, cb, middle_limit, pair_order):
                     if ca == cb and not lm.walls:
                         continue
                     for l1 in to_c[ca]:
