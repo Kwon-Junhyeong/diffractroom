@@ -456,6 +456,31 @@ def test_height_image_grids(integral, monkeypatch):
         assert (a - b).abs().max() <= tol * b.abs().max()
 
 
+@pytest.mark.parametrize("angle", [.8, 1.e-5])
+def test_first_edge_blocks(angle, monkeypatch):
+    rows = [[3., .2, 3., z, 1.2, .8, 1.5 * math.pi, 0., math.pi + angle, .5, 1., 1., 1., .7]
+            for z in (1.4, -1.4)]
+    f = np.array([250., 900., 1700.])
+
+    def integrate(limit):
+        monkeypatch.setattr(diffraction, "_TORCH_PAIR_POINTS", limit)
+        stats = diffraction._IntegrationStats()
+        token = diffraction._integration_stats.set(stats)
+        try:
+            result = diffraction.btm2_each(rows, f, 2., "cpu", dtype=torch.float64, lcut=7.)
+        finally:
+            diffraction._integration_stats.reset(token)
+        return result, stats.grids["btm2"]
+
+    full, grid = integrate(1 << 24)
+    split, blocks = integrate(8192)
+    assert blocks["rows"] == grid["rows"] == len(rows)
+    assert blocks["points"] == grid["points"]
+    assert blocks["max_block_points"] <= 8192 < grid["max_block_points"]
+    assert full.abs().min() > 0.
+    torch.testing.assert_close(split, full, atol=1.e-13, rtol=1.e-10)
+
+
 def test_channel_refinement(integral):
     device, name, dt, tol = integral
     pi = math.pi

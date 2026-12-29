@@ -40,8 +40,9 @@ class _IntegrationStats:
         grid["points"] += int(points)
         grid["max_block_points"] = max(grid["max_block_points"], int(points if peak is None else peak))
 
-    def pair(self, rows, first, second, depth):
-        self.add("btm2", rows, rows * first * (second + 4 * depth))
+    def pair(self, rows, first, second, depth, block=None):
+        width = rows * (second + 4 * depth)
+        self.add("btm2", rows, first * width, width * min(first, block) if block else None)
 
 
 class _BinCache:
@@ -378,7 +379,7 @@ def _beta(num, den, e, reflected=None):
     total = sum(num[..., i] / (sh + den[..., i]) for i in range(4))
     if reflected is None:
         return total
-    return total, reflected[:, 0] / (sh + den[:, 0]) + reflected[:, 1] / (sh + den[:, 3])
+    return total, reflected[..., 0] / (sh + den[..., 0]) + reflected[..., 1] / (sh + den[..., 3])
 
 
 def _refinement(widths, dz):
@@ -911,6 +912,24 @@ def _pair_blocks(n, rows, planes=None, grids=None):
         yield offset, min(rows, n - offset)
 
 
+_TORCH_PAIR_POINTS = 1 << 18
+_CUDA_GRID_POINTS = 4_000_000
+
+
+def _pair_stripes(block, args, excluded, outer, step):
+    """Split only the first edge so each row keeps its full quadrature on the second edge."""
+    total = None
+    for start in range(0, outer[0].shape[1], step):
+        rows = tuple(x[:, start:start + step] for x in outer)
+        value = block(*args, excluded=excluded, outer=rows)
+        if value is not None:
+            if total is None:
+                total = value
+            else:
+                total.add_(value)
+    return total
+
+
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
                 sound_speed=C_SOUND, face_order=None, grid_hz=None, raw=False):
     """Yield path slices with their transfer functions or, for raw blocks, their time bins."""
@@ -968,11 +987,6 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                     saved_blocks = 0
         u, tap = _edge_offsets(u0, end, dz, span, dt, device)
         N = len(u)
-        native = torch.float32 if u.is_cuda else torch.float64
-        block = _btm2_block
-        if kernel is not None and dt == native:
-            from functools import partial
-            block = partial(_btm2_fused, accumulate=kernel)
     nA, cA, wA, rA = _pair_terms(it, 0, face_order)
     nB, cB, wB, rB = _pair_terms(it, 1, face_order)
     mix = _short_pairs(it, lcut, dz, span)
@@ -989,21 +1003,24 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     points = height * (N + 4 * K)
     if mix.any():
         points = max(points, _CUT_SIZE ** 2)
-    grids = max(1, 4_000_000 // points)
-    batch_rows = chunk or grids
+    grids = max(1, _CUDA_GRID_POINTS // points)
+    batch_rows = chunk or max(1, _TORCH_PAIR_POINTS // points)
     planes = None
-    if chunk is None and kernel is not None:
-        target = torch.device(stats.device if preview and stats.device is not None else device)
-        cuda = target.type == "cuda"
-        native = torch.float32 if cuda else torch.float64
-        if dt == native and (not cuda or points <= 65535 * 256):
-            # Fused kernels keep the height rows and time bins, without a full grid per image.
-            nf = stats.frequencies if preview and stats.frequencies else len(f)
-            batch_rows = max(1, min(512, (1 << 18) // max(nloc, height, nf)))
-            if cuda:
-                batch_rows = min(batch_rows, max(1, (2 ** 31 - 1) // max(nloc, points)))
-                if K and min(batch_rows, len(it)) > grids:
-                    planes, _ = _grid_rows(it, (aA, aB), (onA, onB), K)
+    target = torch.device(stats.device if preview and stats.device is not None else device)
+    cuda = target.type == "cuda"
+    fused = kernel is not None and dt == (torch.float32 if cuda else torch.float64)
+    block = _btm2_block
+    if fused:
+        from functools import partial
+        block = partial(_btm2_fused, accumulate=kernel)
+    if chunk is None and fused:
+        # Fused kernels keep the height rows and time bins, without a full grid per image.
+        nf = stats.frequencies if preview and stats.frequencies else len(f)
+        batch_rows = max(1, min(512, (1 << 18) // max(nloc, height, nf)))
+        if cuda:
+            batch_rows = min(batch_rows, max(1, (2 ** 31 - 1) // max(nloc, points)))
+            if K and min(batch_rows, len(it)) > grids:
+                planes, _ = _grid_rows(it, (aA, aB), (onA, onB), K)
     fine = onA | onB
     depths = np.zeros(len(it), dtype=int)
     if K:
@@ -1028,11 +1045,18 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             depth, first = divmod(level_id, max_outer + 1)
             sel = np.flatnonzero(valid & (level == group))
             g = s0 + sel
+            height = N * (1 + project_first) + 2 * first
+            width = N + 4 * depth
+            step = height
+            if not fused:
+                step = max(1, _TORCH_PAIR_POINTS // (width * len(g)))
+            elif cuda:
+                step = max(1, _CUDA_GRID_POINTS // width)
             if preview:
                 if mode > 0:
                     stats.pair(len(g), _CUT_SIZE, _CUT_SIZE, 0)
                 if mode < 2:
-                    stats.pair(len(g), N * (1 + project_first) + 2 * first, N, depth)
+                    stats.pair(len(g), height, N, depth, step)
                 continue
             rows = it[g]
             ir = None
@@ -1050,7 +1074,15 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                 args = (rows, (nA[g], cA[g], nB[g], cB[g]), (aA[g], aB[g]), (onA[g], onB[g]),
                         depth, u, tap, dz, dtb, span, lc, nloc, t0t[g], sound_speed)
                 if mode < 2:
-                    ir = block(*args, excluded=excluded, outer=_first_edge_grid(u, dz, span, first, blend[g], scale))
+                    outer = _first_edge_grid(u, dz, span, first, blend[g], scale)
+                    if stats is not None:
+                        stats.pair(len(g), height, N, depth, step)
+                    if step < height:
+                        if outer is None:
+                            outer = u[None], tap[None]
+                        ir = _pair_stripes(block, args, excluded, outer, step)
+                    else:
+                        ir = block(*args, excluded=excluded, outer=outer)
                 if mode > 0:
                     widths = tuple(x[g] for x in cut_widths)
                     inner = _btm2_block(*args, excluded=excluded, cut_widths=widths)
@@ -1197,7 +1229,6 @@ def _btm2_fused(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     stats = _integration_stats.get()
     if stats is not None:
         stats.blocks["triton" if u.is_cuda else "numba"] += 1
-        stats.pair(n, first_u.shape[1], count, K)
     return ir
 
 
@@ -1214,8 +1245,6 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
         if cut_widths is not None:
             stats.cut_blocks += 1
             stats.pair(len(it), _CUT_SIZE, _CUT_SIZE, 0)
-        else:
-            stats.pair(len(it), first_u.shape[1], len(u), K)
     dt, device = u.dtype, u.device
     n = len(it)
     itt = torch.tensor(it[:, :10], dtype=dt, device=device)
@@ -1238,34 +1267,30 @@ def _btm2_block(it, beta, steps, on, K, u, tap, dz, dtb, span, lcut, nloc, t0, s
     l = torch.sqrt(rR ** 2 + c ** 2)
     L = m + d + l
     keep = (w != 0) if cut_widths is not None else (L <= lcut) & (w != 0)
-    keep = keep.nonzero(as_tuple=True)
-    bi = keep[0]
-    if not len(bi):
+    if not keep.any():
         return None
-    m, a = m.expand_as(V)[keep], a.expand_as(V)[keep]
-    b, c, d, l, L = b[keep], c[keep], d[keep], l[keep], L[keep]
-    rS, d0, rR = (itt[bi, i] for i in range(3))
-    # Use the rationalized form of x - 1 to avoid cancellation near a boundary.
-    eA = (rS * DA[keep]) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)
-    eB = ((rR + d0) * DB[keep]) ** 2 / ((d * l + b * c + d0 * rR) * d0 * rR)
-    gain = NU_W ** 2 / (16 * math.pi ** 2) * itt[bi, 9]
+    # Rationalize x - 1 to retain small offsets from a shadow boundary.
+    eA = (rS * DA) ** 2 / ((m * d + a * b + rS * d0) * rS * d0)
+    eB = ((rR + d0) * DB) ** 2 / ((d * l + b * c + d0 * rR) * d0 * rR)
+    gain = NU_W ** 2 / (16 * math.pi ** 2) * itt[:, 9, None, None]
+    nA, cA, nB, cB = (x[:, None, None, :] for x in (nA, cA, nB, cB))
     if excluded is not None:
-        reflected = torch.as_tensor(excluded, dtype=dt, device=device)[bi]
-        va, ra = _beta(nA[bi], cA[bi], eA, reflected[:, :2])
-        vb, rb = _beta(nB[bi], cB[bi], eB, reflected[:, 2:])
+        reflected = torch.as_tensor(excluded, dtype=dt, device=device)[:, None, None, :]
+        va, ra = _beta(nA, cA, eA, reflected[..., :2])
+        vb, rb = _beta(nB, cB, eB, reflected[..., 2:])
         product = gain * (va * vb - ra * rb)
     else:
-        product = gain * _beta(nA[bi], cA[bi], eA) * _beta(nB[bi], cB[bi], eB)
-    amp = product / (m * d * l) * w[keep]
-    # Rounding can place the shortest path just before bin zero.
-    pos = ((L / sound_speed - t0[bi]) / dtb).clamp_min_(0)
+        product = gain * _beta(nA, cA, eA) * _beta(nB, cB, eB)
+    amp = (product / (m * d * l) * w).masked_fill_(~keep, 0.)
+    pos = ((L / sound_speed - t0[:, None, None]) / dtb).clamp_min_(0)
+    pos.masked_fill_(~keep, 0.)
     i0 = torch.floor(pos)
     fr = pos - i0
-    i0 = bi * nloc + i0.long().clamp(0, nloc - 2)
-    ir = torch.zeros(n * nloc, dtype=dt, device=device)
-    ir.index_add_(0, i0, amp * (1 - fr))
-    ir.index_add_(0, i0 + 1, amp * fr)
-    return ir.view(n, nloc)
+    index = i0.long().clamp_(0, nloc - 2).reshape(n, -1)
+    ir = torch.zeros((n, nloc), dtype=dt, device=device)
+    ir.scatter_add_(1, index, (amp * (1 - fr)).reshape(n, -1))
+    ir.scatter_add_(1, index + 1, (amp * fr).reshape(n, -1))
+    return ir
 
 
 def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, ppw=8.5, record=None, cache=None,
