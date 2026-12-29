@@ -132,7 +132,11 @@ For a source $S$, receiver $R$ and path length limit $L$, a corner $C$ can contr
 only if the horizontal distances satisfy $|S-C|+|C-R|\leq L$. For a two-edge path,
 the search also adds the shortest available first and last legs to the straight
 distance between the corners. If this sum exceeds $L$, it skips the image search
-between them. Moving the receiver can bring new corners within the limit.
+between them. Otherwise the middle leg can use only the length left after
+the first and last legs. For a group of microphones, the search bounds the
+last leg from below by the distance to the group centre minus its radius,
+or zero if the corner lies inside the group. Moving the receiver can bring
+new corners within the limit.
 
 | kind | path | parameters |
 |---|---|---|
@@ -475,6 +479,13 @@ other extends to the end of the chain. For a second pair the model multiplies
 by its second-order BTM response from the last corner of the first pair to the
 receiver, divided by the free-field response along those legs. Reversing the
 path can change the result of this approximation.
+
+For two successive pairs the engine computes both responses in blocks of paths.
+The two integrals can use different grids and block sizes. The engine multiplies
+the rows that refer to the same path and height image, then adds their contribution
+to the receiver. This avoids keeping the response of the second pair at every
+frequency for every path. The path list itself still grows with the number of
+corners, the reflection order and the path length limit.
 
 The shortest geometric path can fall outside these patterns. Check `Room.first_arrival` for
 `modelled=False`. With `third_order=True` and `close_triples=True`, a fourth-order path can also combine three close
