@@ -4,6 +4,19 @@ All notable changes to this package are listed here, in the form of [Keep a Chan
 While the version is 0.x, a change of the second digit can change the results for the same input; a change of the
 third digit does not.
 
+## 0.10.0 - unreleased
+
+### Added
+
+- Pass `return_arrivals=True` to `Room.rir`, `Room.rirs` or `Room.iter_rirs` to get first arrival times,
+  path coverage and separate peaks for the early response and diffuse tail at each microphone.
+- Save the same data alongside impulse response WAV files with `--arrival-csv`.
+
+### Changed
+
+- Limit reflection searches between diffraction edges to the remaining path length and reuse links between corners.
+- Compute successive pairs of diffraction edges in blocks to reduce peak memory for fourth-order paths.
+
 ## 0.9.0 - 2026-12-29
 
 ### Added

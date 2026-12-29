@@ -7,9 +7,7 @@ authors:
     given-names: "Junhyeong"
     affiliation: "Chung-Ang University"
     orcid: "https://orcid.org/0009-0007-2780-2440"
-version: 0.9.0
-date-released: 2026-12-29
-doi: "10.5281/zenodo.25741602"
+version: 0.10.0
 license: MIT
 repository-code: "https://github.com/Kwon-Junhyeong/diffractroom"
 keywords:
