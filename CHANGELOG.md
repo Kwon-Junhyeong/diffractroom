@@ -10,6 +10,7 @@ third digit does not.
 
 - Pass `return_arrivals=True` to `Room.rir`, `Room.rirs` or `Room.iter_rirs` to get first arrival times,
   path coverage and separate peaks for the early response and diffuse tail at each microphone.
+- Check how much time remains after the first arrival with `time_margin` in the channel records or `Room.first_arrivals`.
 - Save the same data alongside impulse response WAV files with `--arrival-csv`.
 
 ### Changed

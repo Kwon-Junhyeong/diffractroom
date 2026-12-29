@@ -87,6 +87,7 @@ With `room.rirs`, `arrivals[i, j]` describes the response from source `i` at mic
 | `model_delay` | Travel time in seconds along the earliest path selected for synthesis, before applying gains. |
 | `status` | The [path and window check](#the-doorway-example). A disconnected microphone has status `unreachable`. |
 | `model_in_window` | Whether a selected path arrives before the response ends. |
+| `time_margin` | Seconds from the first geometric arrival to the earlier of the response end and the path length limit. |
 | `corners`, `azimuth` | Number of bends and direction of the shortest geometric path at the microphone, in degrees counterclockwise from the positive x axis. |
 | `early_peak`, `tail_peak` | Largest absolute sample in each part of the response before the two are added. |
 
@@ -94,6 +95,17 @@ Missing times and undefined azimuths are NaN. With no route, `corners` is −1.
 If `early_peak` is zero and `tail_peak` is positive, only the tail contributes.
 Check `status` before increasing the path limit. A directional microphone can
 give zero gain to a path that arrived in time.
+
+In the quick start the recording lasts 100 ms, but the 6 m path limit leaves
+only 2.34 ms after the last microphone's first arrival. To compare the next
+10 ms at all four microphones, allow at least 3.43 m of travel at 343 m/s
+beyond the longest first path (5.20 m). With `lmax=8.7` the smallest `time_margin`
+is 10.21 ms. Keep the channels on the same time axis when comparing phase.
+
+The margin is `min(duration, lmax / room.sound_speed) - delay`. It can be
+negative. At zero, a path exactly at `lmax` is allowed but an arrival exactly
+at `duration` falls outside the recording. The model can still omit paths
+within both limits.
 
 When `status` is `later`, compare `model_delay` with `delay` to see how much later
 the first model path arrives. For a route with five bends, try `shortest_fifth=True`
@@ -377,10 +389,11 @@ Each file contains all microphones. The command writes each file before computin
 If a channel is silent, match its number to the corresponding `--mic` (starting at 1)
 and check that pair with `--arrivals`.
 
-Add `--arrival-csv` with a new CSV filename to save the [arrival records](#arrival-records)
+`--arrivals` prints the time margin in milliseconds. Add `--arrival-csv` with
+a new CSV filename to save the [arrival records](#arrival-records)
 alongside the impulse responses. The source and channel numbers follow the order of
 `--source` and `--mic`, both starting at 1. Times are in seconds (`delay_s`,
-`model_delay_s`) and azimuths in degrees (`azimuth_deg`). The peaks precede conversion to
+`model_delay_s`, `time_margin_s`) and azimuths in degrees (`azimuth_deg`). The peaks precede conversion to
 32-bit samples. This option is unavailable for a mix made with `--signal`.
 
 To mix recordings into one file, give a single `-o` filename and repeat `--source` and `--signal`
