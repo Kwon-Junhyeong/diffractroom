@@ -478,14 +478,28 @@ class Model:
         nC = len(self.g.corners)
         DS, DR, dist = bounds
         short = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3]
-        far = lambda legs: [lg for lg in legs if len(lg.walls) <= self.mod3 and self._far(lg)]
-        mid = lambda a, b: self._mid_legs(a, b, Lp)
-        has_to = np.array([bool(to_c[c]) for c in range(nC)])
-        has_from = np.array([bool(from_c[c]) for c in range(nC)])
+        to_c = [short(legs) for legs in to_c]
+        from_c = [short(legs) for legs in from_c]
+        has_to = np.array([bool(legs) for legs in to_c])
+        has_from = np.array([bool(legs) for legs in from_c])
+        links = [{} for _ in range(nC)]
+        distant = [{} for _ in range(nC)]
         out = []
 
+        def mid(a, b):
+            row = links[a]
+            if b not in row:
+                row[b] = self._mid_legs(a, b, Lp)
+            return row[b]
+
+        def far(a, b):
+            row = distant[a]
+            if b not in row:
+                row[b] = [lg for lg in mid(a, b) if self._far(lg)]
+            return row[b]
+
         def tails(c, h):
-            return [lg for lg in short(from_c[c]) if h + lg.length <= L4]
+            return [lg for lg in from_c[c] if h + lg.length <= L4]
 
         def after(c, h, used, need_from, pair=None):
             """Find the next isolated corner within the path length bound."""
@@ -495,24 +509,27 @@ class Model:
             for c2 in np.flatnonzero(ok):
                 if c2 in used:
                     continue
-                for lg in short(mid(c, c2)):
-                    separated = self._far(lg) if pair is None else self._separates(lg, pair)
-                    if separated and h + lg.length + DR[c2] <= L4:
-                        yield int(c2), lg
+                c2 = int(c2)
+                for lg in far(c, c2) if pair is None else mid(c, c2):
+                    if (pair is None or self._separates(lg, pair)) and h + lg.length + DR[c2] <= L4:
+                        yield c2, lg
 
+        targets = [(a, b, leg) for a, b, leg in pairs if from_c[b]]
+        starts = np.array([a for a, _, _ in targets], dtype=int)
+        widths = np.array([leg.length for _, _, leg in targets])
+        remaining = np.array([DR[b] for _, b, _ in targets])
         for ca, cb, lm in pairs:
             if DS[ca] + lm.length + DR[cb] > L4:
                 continue
-            for l0 in short(to_c[ca]):
+            for l0 in to_c[ca]:
                 h1 = l0.length + lm.length
                 if h1 + DR[cb] > L4:
                     continue
-                for cc, cd, lm2 in pairs:
-                    if cc in (ca, cb) or cd in (ca, cb) or not from_c[cd]:
+                for i in np.flatnonzero(h1 + dist[cb, starts] + widths + remaining <= L4):
+                    cc, cd, lm2 = targets[i]
+                    if cc in (ca, cb) or cd in (ca, cb):
                         continue
-                    if h1 + dist[cb, cc] + lm2.length + DR[cd] > L4:
-                        continue
-                    for lg in short(mid(cb, cc)):
+                    for lg in mid(cb, cc):
                         if not self._separates(lg, lm, lm2):
                             continue
                         h2 = h1 + lg.length + lm2.length
@@ -527,8 +544,8 @@ class Model:
                 c0 = int(c0)
                 if c0 in (ca, cb):
                     continue
-                for l0 in short(to_c[c0]):
-                    for l1 in far(mid(c0, ca)):
+                for l0 in to_c[c0]:
+                    for l1 in far(c0, ca):
                         h = l0.length + l1.length + lm.length
                         if h + DR[cb] > L4:
                             continue
@@ -541,8 +558,8 @@ class Model:
                         c1 = int(c1)
                         if c1 in (c0, ca, cb):
                             continue
-                        for l1 in far(mid(c0, c1)):
-                            for l2 in short(mid(c1, ca)):
+                        for l1 in far(c0, c1):
+                            for l2 in mid(c1, ca):
                                 if not self._separates(l2, lm):
                                     continue
                                 h = h0 + l1.length + l2.length + lm.length
