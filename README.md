@@ -161,9 +161,12 @@ space or on a rigid floor, use
 [`screen_transfer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#freestanding-screens)
 separately. It excludes reflections from room walls and the ceiling.
 
-To simulate one route per microphone on a detailed map, pass
-[`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
-when creating the room. Check `room.first_arrivals(source, array)` for missing paths.
+[Version 0.9.0](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CHANGELOG.md)
+adds [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
+to follow one shortest route on the floor plan per microphone. To exclude floor and
+ceiling reflections as well, set `floor_ceiling_order=None`. Check
+`room.first_arrivals(source, array)` for missing paths.
+
 Use the default search to compare microphone locations by level. Even when every
 channel reports `included`, sound from the other end of a wall can reverse the ranking.
 
@@ -219,18 +222,20 @@ first-order diffraction included and 100% with both first- and second-order diff
 </p>
 
 The two close-ups show the change in the upper-right room relative to the previous order.
-The new paths can reinforce other arrivals (orange) or partly cancel them (blue). The
-median absolute change is 1.4 dB for third order and 0.4 dB for fourth order.
+The new paths can reinforce other arrivals (orange) or partly cancel them (blue).
+In the [maps published with 0.7.0](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#doorway-maps),
+the median absolute change is 1.4 dB for third order and 0.4 dB for fourth order.
 Use [OrderMaps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#maps-by-diffraction-order)
 to plot the same quantities on your own floor plan. For a large map,
 `room.iter_transfer_grid` gives you one row at a time.
 
 ### Measurements in an office and kitchen
 
+We tested the `fast` preset in diffractroom 0.4.0 against recordings in two connected rooms.
 We calibrated the level where the source was in sight and compared [early sound levels](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#measurements)
 where a wall blocked the direct path. The median absolute error was 0.76 dB
-from the office to the kitchen and 3.38 dB
-from the kitchen to the office. The recordings were aligned to the first arrival,
+from the office to the kitchen and 3.38 dB from the kitchen to the office.
+The recordings were aligned to the first arrival,
 so this comparison cannot establish absolute travel times.
 
 ## Recordings and moving sources

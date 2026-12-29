@@ -18,7 +18,8 @@ The [timing script](../examples/README.md#timing) generates its own scenes.
 ## Fast preset
 
 This section reports results for version 0.4.0.
-The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0.
+The results from [Setup](#setup) through [Diffuse tail](#diffuse-tail) use 0.1.0
+unless a section specifies a later version.
 
 ### Simulated responses
 
@@ -570,7 +571,8 @@ With the original geometry and the fixed time windows described above,
 17 reversals remained.
 
 At 12 of the 27 reversals the measured energy difference between the two
-cardioids was at least 3 dB. Removing the door leaf from the model left
+cardioids was at least 3 dB. We repeated the comparison in 0.9.0 and found
+the same 27 reversals. Removing the door leaf from the model left
 7 reversals, all below 3 dB. In a separate rigid-wall FDTD simulation
 with a 16.7 mm grid, removing the leaf reduced the count from 30 to 8.
 These comparisons measure sensitivity to the floor plan. They do not
