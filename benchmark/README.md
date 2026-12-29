@@ -50,9 +50,31 @@ channels contribute zero. A silent array has no level score. Only complete
 arrays have a phase score and a predicted direction. All arrays count in
 the denominator of the direction success rate.
 
+### Paired comparisons
+
 For closely spaced openings, compare the fast preset with
-`--set third_order_pairs=relative` on the same plans. Use
-`--set shortest_only=true` to isolate a single route per microphone.
+`--set third_order_pairs=relative`. Use `--set shortest_only=true` to isolate a single
+route per microphone. Save both runs with the same windows, plans and wall conditions.
+
+```bash
+python evaluate.py "$BENCH_DIR" --splits val --windows-ms 3 10 --out fast.json
+python evaluate.py "$BENCH_DIR" --splits val --windows-ms 3 10 --set third_order_pairs=relative --out relative.json
+python compare.py fast.json relative.json
+```
+
+[`compare.py`](compare.py) reads the two files without rerunning the simulations.
+It checks the reference fields, source and microphone positions, geometry and timing.
+Duplicate or unmatched rows stop the comparison.
+
+Each change is the mean over paired arrays, second run minus first. A positive change
+in the fraction within 5 degrees means more correct directions. A negative change in
+absolute level error (200 to 1500 Hz) or phase error means a smaller error. Level
+requires a signal in both runs. Phase requires all four channels in both. Direction
+counts every array, including silent and partial arrays.
+
+The 95% percentile intervals use 2,000 bootstrap samples of whole plans within each
+group. Arrays from the same plan stay together. A single plan gives no interval.
+With few plans the intervals can be unstable.
 
 ### Python
 

@@ -12,6 +12,7 @@ third digit does not.
 - Include more third- and fourth-order paths at nearby corners with `third_order_pairs="relative"` or `--third-order-pairs relative`.
 - Select array centres with `min_corners`, `max_corners` and `max_path_length` in `Room.random_points`.
 - Compare several time windows in one benchmark run with `--windows-ms`. The summary lists silent and partial arrays separately.
+- Compare two saved window sweeps with `benchmark/compare.py`. It pairs arrays and estimates uncertainty by resampling floor plans.
 
 ### Changed
 
