@@ -20,8 +20,10 @@ _E_M4 = complex(math.cos(-math.pi / 4), math.sin(-math.pi / 4))
 
 
 class _IntegrationStats:
-    def __init__(self, preview=False, *, bins_only=False):
+    def __init__(self, preview=False, *, bins_only=False, device=None, frequencies=None):
         self.bins_only = bins_only
+        self.device = device
+        self.frequencies = frequencies
         self.preview = preview or bins_only
         self.bin_bytes = 0
         self.smallest_bin = math.inf
@@ -196,7 +198,7 @@ def a_pm(beta, n, sign):
     return 2 * np.cos((2 * np.pi * n * N - beta) / 2) ** 2
 
 
-def _cot_F(xp, k, L, h, beta, n, sgn):
+def _cot_F(xp, k, L, h, beta, n, sgn, kernel=None):
     """Evaluate the UTD cotangent and transition function product for k [F] and beta, L, h [P].
 
     The result has shape [P, F]. Within GRAZE of a boundary, use the mean of the two one-sided limits.
@@ -206,6 +208,15 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
     grazing = 2 * n * np.abs(d) * h <= grazing_limit(h)
     near = (np.abs(d) < 1e-6) | grazing
     s = np.where(grazing, 0.0, np.sign(d))
+    if kernel is not None and len(L) * len(k) >= 4096:
+        start, step, table = _F_table(xp, k)
+        arg = a_pm(beta, n, sgn)
+        tangent = np.where(near, 1., np.tan(x))
+        if k.is_cuda:
+            params = np.column_stack((L, arg, tangent, d, s, near))
+            return kernel(k, params, n, start, step, table, _E_P4)
+        values = kernel(k.numpy(), L, arg, tangent, d, s, near, n, start, step, table.numpy(), _E_P4)
+        return xp.from_numpy(values)
     T = lambda v: xp.as_tensor(v, dtype=k.dtype, device=k.device)[:, None] if _is_torch(xp) else v[:, None]
     kL = k[None, :] * T(L)
     far = F_t(xp, kL * T(a_pm(beta, n, sgn))) / T(np.where(near, 1.0, np.tan(x)))
@@ -223,7 +234,7 @@ def _cot_F(xp, k, L, h, beta, n, sgn):
 
 
 def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False,
-          grazing_distance=None):
+          grazing_distance=None, kernel=None):
     """Return the Kouyoumjian-Pathak wedge coefficient [P, F] for wavenumbers k [F].
 
     phi and phip are receiver and source angles from face 0 (rad). L and sinb0 have shape [P].
@@ -238,7 +249,7 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False,
         if split and idx == 1:
             direct, terms = terms, 0
         for sgn in (+1, -1):
-            c = _cot_F(xp, k, L, h, beta, n, sgn)
+            c = _cot_F(xp, k, L, h, beta, n, sgn, kernel)
             if idx == 0:
                 terms = terms + c
             else:
@@ -257,7 +268,7 @@ def utd_D(xp, k, phi, phip, L, sinb0, R0, Rn, n=1.5, delta=None, *, split=False,
     return scale * terms
 
 
-def _utd_pair(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere, shared):
+def _utd_pair(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere, shared, kernel=None):
     """Reciprocal UTD product using local and continued path lengths at both edges."""
     x, y, z = legs
     total = x + y + z
@@ -288,7 +299,7 @@ def _utd_pair(xp, k, legs, sinb, edge_a, edge_b, remaining, sphere, shared):
             clearance = np.tile(h[sl], 2)
 
             def cot(angle, sign):
-                return _cot_F(xp, k, lengths, clearance, np.tile(angle, 2), 1.5, sign)
+                return _cot_F(xp, k, lengths, clearance, np.tile(angle, 2), 1.5, sign, kernel)
 
             plus = cot(direct_angle, 1)
             minus = cot(direct_angle, -1)
@@ -832,6 +843,19 @@ def _bin_layout(it, edges, span, dtb, lcut, speed, dt, active=True, face_order=N
     return t0, nloc
 
 
+def _pair_blocks(n, rows, planes=None, grids=None):
+    """Limit both output rows and the number of distinct grids sorted on the GPU."""
+    start = 0
+    if planes is not None:
+        for stop in planes[grids::grids]:
+            stop = int(stop)
+            for offset in range(start, stop, rows):
+                yield offset, min(rows, stop - offset)
+            start = stop
+    for offset in range(start, n, rows):
+        yield offset, min(rows, n - offset)
+
+
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
                 sound_speed=C_SOUND, face_order=None, grid_hz=None):
     """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
@@ -873,12 +897,15 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                 saved = cache.get(batch_key)
                 if saved is not None:
                     start = 0
-                    for ir in saved:
-                        sl = slice(start, start + len(ir))
-                        G = _transform(ir.to(ct), ft, tl, E)
-                        G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
-                        yield sl, G
-                        start = sl.stop
+                    # A later sweep can have more frequencies than the one that filled the cache.
+                    limit = chunk or max(1, (1 << 18) // len(f))
+                    for batch in saved:
+                        for ir in batch.split(limit):
+                            sl = slice(start, start + len(ir))
+                            G = _transform(ir.to(ct), ft, tl, E)
+                            G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
+                            yield sl, G
+                            start = sl.stop
                     return
                 if size <= cache.limit - cache.size + cache.face_bytes:
                     packed = []
@@ -902,10 +929,25 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     outer, blend = _first_edge_depths(it, wA, wB, dz, sound_speed / peak, span)
     project = blend[:, 2] > 0
     max_outer = int(outer.max())
-    points = int(np.max(N + 2 * outer + N * project)) * (N + 4 * K)
+    height = int(np.max(N + 2 * outer + N * project))
+    points = height * (N + 4 * K)
     if mix.any():
         points = max(points, _CUT_SIZE ** 2)
-    chunk = chunk or max(1, int(4e6 // points))
+    grids = max(1, 4_000_000 // points)
+    batch_rows = chunk or grids
+    planes = None
+    if chunk is None and kernel is not None:
+        target = torch.device(stats.device if preview and stats.device is not None else device)
+        cuda = target.type == "cuda"
+        native = torch.float32 if cuda else torch.float64
+        if dt == native and (not cuda or points <= 65535 * 256):
+            # Fused kernels keep the height rows and time bins, without a full grid per image.
+            nf = stats.frequencies if preview and stats.frequencies else len(f)
+            batch_rows = max(1, min(512, (1 << 18) // max(nloc, height, nf)))
+            if cuda:
+                batch_rows = min(batch_rows, max(1, (2 ** 31 - 1) // max(nloc, points)))
+                if K and min(batch_rows, len(it)) > grids:
+                    planes, _ = _grid_rows(it, (aA, aB), (onA, onB), K)
     fine = onA | onB
     depths = np.zeros(len(it), dtype=int)
     if K:
@@ -920,8 +962,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
     # Split rows that need the ordinary grid, both grids, or the bounded grid alone.
     groups = 3 * groups + (mix > 0)
     groups[mix == 1.] = 2
-    for s0 in range(0, len(it), chunk):
-        n = min(chunk, len(it) - s0)
+    for s0, n in _pair_blocks(len(it), batch_rows, planes, grids):
         G = bins = None
         level = groups[s0:s0 + n]
         valid = active[s0:s0 + n]

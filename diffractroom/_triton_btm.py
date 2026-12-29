@@ -161,3 +161,47 @@ def accumulate_triple(m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, gain, speed, dtb
         _bin_triple[(triton.cdiv(points, 256),)](
             m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, gain, speed, dtb, cut, t0, out,
             points, m.shape[1], e.shape[1], len(out), 256, enable_fp_fusion=False)
+
+
+@triton.jit
+def _cot_transition(k, factors, table, out, size, nf, n, start, step, real, imag, last, BLOCK: tl.constexpr):
+    q = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = q < size
+    data = factors + 6 * (q // nf)
+    length = tl.load(data, mask, 1.)
+    argument = tl.load(data + 1, mask, 1.)
+    tangent = tl.load(data + 2, mask, 1.)
+    delta = tl.load(data + 3, mask, 1.)
+    sign = tl.load(data + 4, mask, 1.)
+    near = tl.load(data + 5, mask, 1.) != 0.
+    kl = tl.load(k + q % nf, mask, 1.) * length
+    x = kl * argument
+    p = libdevice.div_rn(libdevice.log(tl.minimum(1.e5, tl.maximum(1.e-8, x))) - start, step)
+    j = tl.minimum(last, tl.maximum(0, tl.floor(p).to(tl.int32)))
+    frac = p - j
+    re = (1. - frac) * tl.load(table + 2 * j) + frac * tl.load(table + 2 * j + 2)
+    im = (1. - frac) * tl.load(table + 2 * j + 1) + frac * tl.load(table + 2 * j + 3)
+    # Continue the table with the small-argument and asymptotic expansions of F.
+    small = libdevice.sqrt_rn(3.141592653589793 * x)
+    re = tl.where(x < 1.e-8, (small - 2. * x * real) * real + 2. * x * imag * imag, re)
+    im = tl.where(x < 1.e-8, (small - 2. * x * real) * imag - 2. * x * imag * real, im)
+    re = tl.where(x > 1.e5, 1. - libdevice.div_rn(3., 4. * x * x), re)
+    im = tl.where(x > 1.e5, libdevice.div_rn(1., 2. * x), im)
+    a = n * (sign * libdevice.sqrt_rn(6.283185307179586 * kl) - 4. * kl * n * delta * real)
+    b = n * (-4. * kl * n * delta * imag)
+    re = tl.where(near, a * real - b * imag, libdevice.div_rn(re, tangent))
+    im = tl.where(near, a * imag + b * real, libdevice.div_rn(im, tangent))
+    tl.store(out + 2 * q, re, mask)
+    tl.store(out + 2 * q + 1, im, mask)
+
+
+def cot_transition(k, params, n, start, step, table, e):
+    """Evaluate the cotangent product with one thread per path and frequency."""
+    with torch.cuda.device(k.device):
+        inputs = torch.as_tensor(params, device=k.device, dtype=k.dtype)
+        out = k.new_empty((len(inputs), len(k), 2))
+        count = len(k) * len(inputs)
+        _cot_transition[(triton.cdiv(count, 256),)](
+            k.contiguous(), inputs, torch.view_as_real(table), out, count, len(k),
+            float(n), start, step, e.real, e.imag, len(table) - 2, 256, enable_fp_fusion=False)
+        return torch.view_as_complex(out)

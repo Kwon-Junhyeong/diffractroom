@@ -28,6 +28,23 @@ def _smoothstep(t):
     return u * u * (3 - 2 * u)
 
 
+def _batch_weights(factor, paths, frequencies):
+    """Evaluate UTD coefficients in larger batches than the edge quadrature permits."""
+    batch = max(1, (1 << 17) // frequencies)
+    start = stop = 0
+    values = None
+
+    def apply(sl):
+        nonlocal start, stop, values
+        if sl.stop > stop:
+            start = sl.start
+            stop = min(paths, max(sl.stop, start + batch))
+            values = factor(slice(start, stop))
+        return values[sl.start - start:sl.stop - start]
+
+    return apply
+
+
 def _single_delta(phi, phip, eta, w0, wn):
     """Average the regular term over source reversal and the choice of reference face."""
     end = 1.5 * np.pi
@@ -418,6 +435,24 @@ class Model:
             out += [(ca, cb, lm) for ca, links in enumerate(self._close_links(Lp, active)) for cb, lm in links
                     if (ca, cb, id(lm)) not in have]
         return out
+
+    def _fourth_angles(self, paths):
+        """Reuse the incident and outgoing angles of legs shared by fourth-order paths."""
+        incoming = [{} for _ in self.g.corners]
+        outgoing = [{} for _ in self.g.corners]
+        angles = np.empty((len(paths), 4, 2))
+        for row, (_, corners, legs) in enumerate(paths):
+            for j, c in enumerate(corners):
+                before, after = legs[j], legs[j + 1]
+                a, b = incoming[c], outgoing[c]
+                left, right = id(before), id(after)
+                if left not in a:
+                    a[left] = self.g.corners[c].phi(*before.virt_a)
+                if right not in b:
+                    b[right] = self.g.corners[c].phi(*after.virt_b)
+                angles[row, j, 0] = a[left]
+                angles[row, j, 1] = b[right]
+        return angles
 
     def _pair_weight(self, ca, cb, lm):
         """1/2 for a pair whose middle leg runs along the face both corners share, else 1."""
@@ -1262,6 +1297,13 @@ class Model:
         grid_hz = self._grid_frequency(grid_hz if grid_hz is not None else peak)
         utd_faces, btm_faces, single_faces = self._face_functions(cache)
         k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
+        transition = None
+        if not preview and self.btm_kernel == "numba" and dt == torch.float64:
+            from ._numba_btm import cot_transition
+            transition = cot_transition
+        elif not preview and self.btm_kernel == "triton" and dt == torch.float32:
+            from ._triton_btm import cot_transition
+            transition = cot_transition
         rows = max(1, int(chunk_elems // max(nf, 1)))
         Z = np.array(z_images(source[2], self.H, self.mz), float)
         zi, nzr = Z[:, 0], Z[:, 1]
@@ -1346,7 +1388,8 @@ class Model:
             return out
 
         def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
-            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]), delta=T(dlp[sl]))
+            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
+                         delta=T(dlp[sl]), kernel=transition)
 
         sphere = None
         if not preview and self.xi is not None and getattr(self, "wall_reflection", "plane") == "spherical":
@@ -1418,7 +1461,8 @@ class Model:
                     if reflect is not None:
                         mask = T(reflect[sl].astype(float))[:, None]
                         r0, rn = r0 * mask, rn * mask
-                    return utd_D(xp, k, phm[sl], phpm[sl], Lum[sl], sb[sl], r0, rn, delta=T(dl[sl]))
+                    return utd_D(xp, k, phm[sl], phpm[sl], Lum[sl], sb[sl], r0, rn,
+                                 delta=T(dl[sl]), kernel=transition)
 
             gain, factors = wall_factors(C, sinb0, length, m, single)
             amp = w[:, None] * gain * zfac(sinb0) / np.sqrt(sv * spv * length)
@@ -1476,7 +1520,7 @@ class Model:
 
                 a = edge(pa, pap, cA, x, y + z)
                 b = edge(pbp, pb, cB, z, x + y)
-                pair = _utd_pair(xp, k, (x, y, z), sb, a, b, budget, sphere, shared)
+                pair = _utd_pair(xp, k, (x, y, z), sb, a, b, budget, sphere, shared, transition)
                 gain, factors = wall_factors(C, sinb, s1 + s2 + s3, mu, pair)
                 amp = w[:, None] * gain * zfac(sinb)
                 spread = 1 / np.sqrt(x * y * z * (x + y + z))
@@ -1575,7 +1619,8 @@ class Model:
                               *btm_faces(P3(tS), P3(tA), P3(tB), P3(tR), sb, P3(cpa).astype(int),
                                          P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
             fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
-            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc,
+            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, _batch_weights(fac, len(items), nf),
+                                        dtype=dt, lcut=lc,
                                         ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
                                         sound_speed=self.sound_speed, grid_hz=grid_hz,
                                         **reduction("d3", d3, ends, m)).to(ct)
@@ -1604,12 +1649,9 @@ class Model:
             pw = np.array([self._pair_weight(cs[A[n_]], cs[A[n_] + 1], gs[A[n_] + 1])
                            for n_, (_, cs, gs) in enumerate(sel)])
             r = (pw * w * half)[:, None] * self._refl_prod(C, sinb) * zfac(sinb)
-            cor = lambda i: g.corners[i]
-            phi = lambda n_, i, lg, end: cor(sel[n_][1][i]).phi(*(lg.virt_a if end == "a" else lg.virt_b))
-            tS = [phi(n_, A[n_], sel[n_][2][A[n_]], "a") for n_ in ia]
-            tA = [phi(n_, A[n_], sel[n_][2][A[n_] + 1], "b") for n_ in ia]
-            tB = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 1], "a") for n_ in ia]
-            tR = [phi(n_, A[n_] + 1, sel[n_][2][A[n_] + 2], "b") for n_ in ia]
+            angles = self._fourth_angles(sel)
+            tS, tA = angles[ia, A].T
+            tB, tR = angles[ia, A + 1].T
             tA, tR = self._btm_out(tS, tA), self._btm_out(tB, tR)
             rS, d0, rR = X[ia, A], hs[ia, A + 1], Ht[:, 0] - X[ia, A + 1]
             P4 = lambda x: np.broadcast_to(np.asarray(x, float)[:, None], m.shape)[m]
@@ -1622,8 +1664,7 @@ class Model:
                                          P4(cpb).astype(int), P4(rS) / sb, P4(d0) / sb, P4(rR) / sb)], 1)
             if group == ("PP",):
                 zl = np.broadcast_to(zi[None, :], m.shape) + (zr - zi[None, :]) * X[:, 1:2] / Ht   # [P, Z]
-                u = [phi(n_, 2, sel[n_][2][2], "a") for n_ in ia], [phi(n_, 2, sel[n_][2][3], "b") for n_ in ia], \
-                    [phi(n_, 3, sel[n_][2][3], "a") for n_ in ia], [phi(n_, 3, sel[n_][2][4], "b") for n_ in ia]
+                u = (*angles[:, 2].T, *angles[:, 3].T)
                 u = u[0], self._btm_out(u[0], u[1]), u[2], self._btm_out(u[2], u[3])
                 c2 = np.array([sel[n_][1][2] for n_ in ia])
                 c3 = np.array([sel[n_][1][3] for n_ in ia])
@@ -1647,8 +1688,8 @@ class Model:
                     hin = np.where(ii < A, X[ia, ii], hs[ia, ii])
                     hout = np.where(ii < A, hs[ia, ii + 1], Ht[:, 0] - X[ia, ii])
                     s_in, s_out = P4(hin) / sb, P4(hout) / sb
-                    php_ = P4([phi(n_, ii[n_], sel[n_][2][ii[n_]], "a") for n_ in ia])
-                    ph_ = P4([phi(n_, ii[n_], sel[n_][2][ii[n_] + 1], "b") for n_ in ia])
+                    incident, outgoing = angles[ia, ii].T
+                    php_, ph_ = P4(incident), P4(outgoing)
                     cj = P4([sel[n_][1][ii[n_]] for n_ in ia]).astype(int)
                     R0, Rn, dl = utd_faces(ph_, php_, sb, cj, s_in, s_out)
                     slots.append((ph_, php_, s_in * s_out / (s_in + s_out) * sb ** 2, R0, Rn, dl,
@@ -1660,6 +1701,7 @@ class Model:
                         t = T(corr_[sl])[:, None] * utd_t(ph_, php_, Lu_, sb, sl, R0, Rn, dl)
                         out_ = t if out_ is None else out_ * t
                     return out_
+                fac = _batch_weights(fac, len(items), nf)
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc, second=loc,
                                                       ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,

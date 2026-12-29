@@ -2600,7 +2600,7 @@ class PreparedPaths:
         model = self._room.model
         peak = float(f.max())
         size = len(self._mics) * len(f) * np.dtype(complex).itemsize
-        stats = _IntegrationStats(preview=True)
+        stats = _IntegrationStats(preview=True, device=model.device, frequencies=len(f))
         bin_bytes = 0
         if model.btm and peak >= 1.:
             unique, _ = self._distinct or (self, None)

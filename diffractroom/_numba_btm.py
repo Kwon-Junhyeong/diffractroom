@@ -117,8 +117,33 @@ def _merge_line(u, base, a, b, off_a, off_b, on_a, on_b, dz, span, v, da, db, w)
     return size
 
 
+@nb.njit(inline="always")
+def _pair_interval(nodes, count, mid, rr, rise, shift, m, cut):
+    """Find the rows on the second edge inside the path length limit."""
+    if count == 0 or not math.isfinite(cut):
+        return 0, count
+    # The last two legs join (0, shift) to (mid + rr, rise) through (mid, v).
+    # Widen the ellipse for rounding. The integrand still tests the exact length.
+    pad = 64. * np.finfo(np.float64).eps * (cut + abs(shift) + abs(rise))
+    limit = cut - m + pad
+    h = mid + rr
+    z = rise - shift
+    excess = (limit - h) * (limit + h) - z * z
+    if excess < 0.:
+        return 0, 0
+    scale = .5 / (h * h + excess)
+    centre = shift + z * (2. * mid * h + excess) * scale
+    half = limit * math.sqrt(excess * (4. * mid * rr + excess)) * scale + pad
+    left, right = 0, count
+    if nodes[0] < centre - half:
+        left = np.searchsorted(nodes[:count], centre - half)
+    if nodes[count - 1] > centre + half:
+        right = np.searchsorted(nodes[:count], centre + half, side="right")
+    return left, right
+
+
 @nb.njit(cache=True, error_model="numpy")
-def _pair_row(p, u, tap, dz, j, m, a, count, v, w, cut, lengths, amplitudes, excluded, grid, factors):
+def _pair_row(p, u, tap, dz, j, m, a, lo, hi, v, w, cut, lengths, amplitudes, excluded, grid, factors):
     rs, mid, rr, zs, zr, gain = p[:6]
     pa, pb = p[6:14], p[14:22]
     h = rs + mid + rr
@@ -131,7 +156,8 @@ def _pair_row(p, u, tap, dz, j, m, a, count, v, w, cut, lengths, amplitudes, exc
     if factors is not None:
         x = _cbrt_positive((m + abs(a)) / rs)
         inv_mid, inv_rr = factors
-    for k in range(count):
+    for n in range(hi - lo):
+        k = np.uint64(lo + n)
         if grid is None:
             z2 = u[k]
             diff_a = z2 - centre_a
@@ -165,8 +191,8 @@ def _pair_row(p, u, tap, dz, j, m, a, count, v, w, cut, lengths, amplitudes, exc
             va, ra = _beta_parts(pa, sa, p[excluded], p[excluded + 1])
             vb, rb = _beta_parts(pb, sb, p[excluded + 2], p[excluded + 3])
             amp = gain * (va * vb - ra * rb) / (m * leg * r) * weight
-        lengths[k] = length
-        amplitudes[k] = amp if (length <= cut) & (weight != 0.0) else 0.0
+        lengths[n] = length
+        amplitudes[n] = amp if (length <= cut) & (weight != 0.0) else 0.0
 
 
 @nb.njit(parallel=True, cache=True, error_model="numpy")
@@ -211,6 +237,9 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, e
                 m = math.sqrt(rs * rs + a * a)
                 if tap[j] == 0.0 or m + mid + rr > cut:
                     continue
+                lo, hi = _pair_interval(u if uniform else v, count, mid, rr, z * rr / h, u[j] - z * mid / h, m, cut)
+                if hi <= lo:
+                    continue
                 # Opposite steep slopes amplify rounding in the rationalized
                 # denominators. Use the original offset when both legs can be steep.
                 extent = max(abs(u[0]), abs(u[-1])) if uniform else span
@@ -218,7 +247,7 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, e
                 steep = ((extent + abs(u[j])) > (16 - rise) * mid and
                          (abs(a) > 16 * rs or extent > (16 - rise) * rr))
                 # Specialize the inner loop for each grid and offset formula.
-                args = p[i], u, tap, dz, j, m, a, count, v, w, cut, lengths, amplitudes, excluded
+                args = p[i], u, tap, dz, j, m, a, lo, hi, v, w, cut, lengths, amplitudes, excluded
                 if steep:
                     if uniform:
                         _pair_row(*args, None, None)
@@ -231,14 +260,14 @@ def _accumulate(p, offsets, weights, dz, dtb, cut, ir, t0, grid, speed, parts, e
                     else:
                         _pair_row(*args, (da, db), factors)
                 # Bin updates can overlap. Keep them outside the vector loop.
-                for k in range(count):
+                for k in range(hi - lo):
                     amp = amplitudes[k]
                     if amp == 0.0:
                         continue
                     pos = max(0., (lengths[k] / speed - t0[i]) / dtb)
-                    lo = math.floor(pos)
-                    frac = pos - lo
-                    ix = min(max(lo, 0), ir.shape[1] - 2)
+                    index = math.floor(pos)
+                    frac = pos - index
+                    ix = min(max(index, 0), ir.shape[1] - 2)
                     ir[i * parts + part, ix] += amp * (1 - frac)
                     ir[i * parts + part, ix + 1] += amp * frac
 
@@ -383,3 +412,32 @@ def accumulate_triple(m, d, b, gA, e, g, l, gC, nB, cB, d0, d1, gain, speed, dtb
         bins[0] = ir
         _triple_parallel(first, third, p, d0, d1, gain, speed, dtb, cut, t0, bins)
         bins.sum(axis=0, out=ir)
+
+
+@nb.njit(inline="always")
+def _transition(x, pos, table, e):
+    if x < 1e-8:
+        return (math.sqrt(math.pi * x) - 2 * x * e) * e
+    if x > 1e5:
+        return 1 + 1j / (2 * x) - 3 / (4 * x ** 2)
+    index = min(max(math.floor(pos), 0), len(table) - 2)
+    frac = pos - index
+    return table[index] * (1 - frac) + table[index + 1] * frac
+
+
+@nb.njit(parallel=True, cache=True, error_model="numpy")
+def cot_transition(k, length, arg, tangent, distance, sign, near, n, start, step, table, e):
+    """Evaluate the cotangent product one path at a time on a logarithmic grid."""
+    out = np.empty((len(length), len(k)), np.complex128)
+    base = (np.log(k) - start) / step
+    for i in nb.prange(len(length)):
+        if near[i]:
+            for j in range(len(k)):
+                kl = k[j] * length[i]
+                out[i, j] = n * (sign[i] * math.sqrt(2 * math.pi * kl) - 4 * kl * n * distance[i] * e) * e
+        else:
+            offset = (math.log(length[i]) + math.log(arg[i])) / step
+            for j in range(len(k)):
+                x = k[j] * length[i] * arg[i]
+                out[i, j] = _transition(x, base[j] + offset, table, e) / tangent[i]
+    return out
