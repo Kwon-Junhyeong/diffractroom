@@ -34,7 +34,7 @@ With Python 3.10 or later, install diffractroom from [PyPI](https://pypi.org/pro
 with support for floor plan images and plotting.
 
 ```bash
-python -m pip install "diffractroom[maps,plot]"
+pip install "diffractroom[maps,plot]"
 ```
 
 `Room` uses CUDA when available. Pass `device="cpu"` to run on the CPU.
@@ -127,6 +127,18 @@ and compare several orientations at the same position. Directivity applies to ea
 only. [Check the orientation on site](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#microphone-orientation)
 before choosing a microphone placement.
 
+### Shortest paths
+
+In [version 0.9.0](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CHANGELOG.md),
+add [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
+to `Room(...)` above to follow one shortest route per microphone on the floor plan.
+Keep the `room.rir(...)` call unchanged. To exclude floor and ceiling reflections
+as well, set `floor_ceiling_order=None` in `Room(...)`.
+
+Check `room.first_arrivals(source, array, duration=0.1, lmax=6)` for missing paths.
+Use the default search to compare microphone locations by level. Even when every
+channel reports `included`, sound from the other end of a wall can reverse the ranking.
+
 ## Use your own floor plan
 
 Download [plan.png](https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/examples/plan.png)
@@ -151,7 +163,7 @@ The response for that microphone occupies the same row in the output.
 You can set the [surface impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
 of individual walls, the floor and the ceiling.
 
-- For a **PNG or PGM** wall mask, specify the width in metres or the size of a pixel in metres.
+- For a **PNG or PGM** wall mask, pass the image width or pixel size in metres to `Room.from_image`.
 - For a **Robot Operating System (ROS) map**, `Room.from_ros_map` reads the resolution and origin from the YAML file.
 - For **wall centre lines**, pass endpoints and wall thickness in metres to `Room.from_segments`.
 - For a **3D mesh**, pass the outlines from `slice_mesh` to `Room.from_wall_outlines`.
@@ -160,15 +172,6 @@ Room walls extend from floor to ceiling. To study a single thin barrier in free
 space or on a rigid floor, use
 [`screen_transfer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#freestanding-screens)
 separately. It excludes reflections from room walls and the ceiling.
-
-[Version 0.9.0](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/CHANGELOG.md)
-adds [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
-to follow one shortest route on the floor plan per microphone. To exclude floor and
-ceiling reflections as well, set `floor_ceiling_order=None`. Check
-`room.first_arrivals(source, array)` for missing paths.
-
-Use the default search to compare microphone locations by level. Even when every
-channel reports `included`, sound from the other end of a wall can reverse the ranking.
 
 ### Porto laboratory
 
@@ -279,6 +282,10 @@ for second- and third-order diffraction integrals. To speed up `room.rir`, try t
 [optional kernels](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#installation-options)
 with `btm_kernel="numba"` on the CPU or `btm_kernel="triton"` on CUDA.
 
+We timed how long diffractroom 0.7.0 took to load the [floor plan](#use-your-own-floor-plan)
+and compute responses for four microphones in a square. Each bar shows the median of ten runs
+after warm-up. See [timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed).
+
 <p align="center">
   <picture>
     <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_mobile_dark.png">
@@ -287,10 +294,6 @@ with `btm_kernel="numba"` on the CPU or `btm_kernel="triton"` on CUDA.
     <img alt="The Numba and Triton waveforms overlap at the first microphone. In 0.7.0 the median times for four responses were 37.60 s with PyTorch and 4.19 s with Numba on CPU, and 2.78 s with PyTorch and 0.37 s with Triton on CUDA." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices.png" width="740">
   </picture>
 </p>
-
-We timed how long diffractroom 0.7.0 took to load the [floor plan](#use-your-own-floor-plan)
-and compute responses for four microphones in a square. Each bar shows the median of ten runs
-after warm-up. See [timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed).
 
 ## Citation and license
 
