@@ -217,6 +217,28 @@ def test_frequency_blocks_split_microphones_at_cache_limit(single):
     assert stats["channel_batches"] == 1 and stats["peak_cache_bytes"] == 0
 
 
+def test_frequency_blocks_share_integrals_with_partial_cache():
+    pytest.importorskip("torch")
+    room = Room(door_grid(), device="cpu", use_numba=False, xi=18., btm_span=.5, floor_ceiling_order=1)
+    paths = room.prepare([4.5, 4.5, 1.4], [[3., 7.6, .2]] * 2, lmax=7.9)
+    f = [0., .3, 93., 0., 613., 215., 1350., .8, 117., 117.]
+    expected = paths.transfer(f, components=True)
+    work = paths.estimate(f)
+    points = work["integration"]["btm2"]["points"]
+    limit = work["bin_cache_bytes"]
+    assert points > 0 and limit > 0
+
+    for size in (0, limit // 2, limit):
+        parts, stats = paths.transfer(f, block_size=2, cache_bytes=size, profile=True, components=True)
+        for key, ref in expected.items():
+            np.testing.assert_allclose(parts[key], ref, atol=1e-13, rtol=1e-10)
+        assert stats["peak_cache_bytes"] <= size
+        # The first block is silent. The other four share one grid when caching is enabled.
+        assert stats["integration"]["btm2"]["points"] == points * (1 if size else 4)
+        if size == limit:
+            assert stats["cache_hits"] > 0
+
+
 def test_cache_empty_quadrature():
     pytest.importorskip("torch")
     occ = np.zeros((40, 20))

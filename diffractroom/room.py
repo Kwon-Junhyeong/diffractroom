@@ -2775,6 +2775,19 @@ class PreparedPaths:
                 receiver = points, patterns
             if cache is not None and not self._reuse:
                 cache.clear()
+            pairs = None
+            model = self._room.model
+            # A sweep holds a full spectrum per order, up to six complex128 arrays of 1 MiB each.
+            if (cache is not None and cache.limit >= _BinCache.min_bytes and not self._reuse and model.btm
+                    and len(paths) == 1 and len(f) <= (1 << 16) and source_directivity is None and receiver is None):
+                estimate = _IntegrationStats(bins_only=True)
+                if unique._preview(i, peak, dtype, estimate) > cache.limit >= estimate.smallest_bin:
+                    selected, rest = model._sweep_paths(paths[0])
+                    if selected:
+                        with self._room._lock:
+                            pairs = model._transfer_channels(f, self._source, mic[2], (selected,), self._lmax, dtype,
+                                                           grid_hz=peak, sweep=block_size)
+                        paths = (rest,)
             for start in range(0, len(f), block_size):
                 sl = slice(start, start + block_size)
                 block = f[sl]
@@ -2782,6 +2795,9 @@ class PreparedPaths:
                     parts = self._room.model._transfer_channels(block, self._source, mic[2], paths, self._lmax, dtype,
                                                                 cache=cache, source_directivity=source_directivity,
                                                                 grid_hz=peak, receiver=receiver)
+                if pairs is not None:
+                    for key in ("d2", "d3", "d4"):
+                        parts[key] += pairs[key][sl]
                 if components:
                     outputs = ((result[k], parts[k]) for k in keys)
                 else:

@@ -486,9 +486,9 @@ def test_two_pairs_with_different_block_sizes(integral, monkeypatch):
     expected = b * scale * a
     original = diffraction._btm2_items
 
-    def blocks(items, f, span, device, dt, limit, ppw, chunk, *args):
+    def blocks(items, f, span, device, dt, limit, ppw, chunk, *args, **kwargs):
         size = 2 if items is first else 3
-        return original(items, f, span, device, dt, limit, ppw, size, *args)
+        return original(items, f, span, device, dt, limit, ppw, size, *args, **kwargs)
 
     monkeypatch.setattr(diffraction, "_btm2_items", blocks)
     recorded = torch.zeros_like(a)
@@ -498,6 +498,14 @@ def test_two_pairs_with_different_block_sizes(integral, monkeypatch):
     torch.testing.assert_close(recorded, expected, atol=0., rtol=tol)
     sums = torch.stack([expected[:2].sum(0), torch.zeros_like(a[0]), expected[2:].sum(0)])
     torch.testing.assert_close(total, sums, atol=1e-7 if name == "triton" else 1e-13, rtol=tol)
+
+    def weights(sl, band):
+        return scale[sl].expand(-1, len(f))[:, band]
+
+    single = dict(dtype=dt, kernel=opts["kernel"], lcut=6.4, second=second)
+    full = diffraction.btm2_weighted(first, f, 2., device, lambda sl: scale[sl], **single)
+    split = diffraction.btm2_weighted(first, f, 2., device, weights, sweep=1, **single)
+    torch.testing.assert_close(split, full, atol=1e-7 if name == "triton" else 1e-13, rtol=tol)
 
 
 def test_overlapping_diffraction_peaks(integral):

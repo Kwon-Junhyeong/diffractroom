@@ -1265,8 +1265,28 @@ class Model:
         return self._transfer_channels(f, src, rec[2], (paths,), lmax, dtype, chunk_elems, collect, cache,
                                        source_directivity, receiver=receiver)
 
+    def _sweep_paths(self, paths):
+        """Separate edge pairs without splitting a shared refinement grid."""
+        pairs, other = {}, dict(paths)
+        for name in ("d2", "d3", "d4"):
+            group = paths.get(name)
+            if not group or (name == "d2" and self.blend_shadow_boundaries):
+                continue
+            part, rest = [], []
+            for path in group:
+                if name == "d2":
+                    pair = self.pair_kind(path[0], path[1], path[3])
+                elif name == "d3":
+                    pair = path[0] in (1, 2)
+                else:
+                    pair = path[0] in ("PP", "PCC", "CPC", "CCP")
+                (part if pair else rest).append(path)
+            if part:
+                pairs[name], other[name] = part, rest
+        return pairs, other
+
     def _transfer_channels(self, f, source, zr, channels, lmax, dtype, chunk_elems=1.5e6, collect=None, cache=None,
-                           source_directivity=None, grid_hz=None, receiver=None):
+                           source_directivity=None, grid_hz=None, receiver=None, sweep=None):
         """Sum paths for receivers at one height, keeping each channel separate."""
         self._check_dtype(dtype)
         preview = _estimating()
@@ -1387,8 +1407,8 @@ class Model:
                 _sum_rows(out, slice(s0, s0 + rows), term, channel_ends)
             return out
 
-        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp):
-            return utd_D(xp, k, phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
+        def utd_t(phs, phps, Ls, sbs, sl, R0p, Rnp, dlp, band=slice(None)):
+            return utd_D(xp, k[band], phs[sl], phps[sl], Ls[sl], sbs[sl], T(R0p[sl]), T(Rnp[sl]),
                          delta=T(dlp[sl]), kernel=transition)
 
         sphere = None
@@ -1566,10 +1586,10 @@ class Model:
                                    **reduction("d2", d2, ends, mb, keep))
                     if remaining is not None:
                         options["face_order"] = remaining[mb][keep]
-                    if ends is None and remaining is None:
+                    if ends is None and remaining is None and sweep is None:
                         parts["d2"] += TC(btm2_batch(sub, fa, self.btm_span, dev, **options))
                     else:
-                        parts["d2"] += btm2_weighted(sub, fa, self.btm_span, dev, None, **options)
+                        parts["d2"] += btm2_weighted(sub, fa, self.btm_span, dev, None, sweep=sweep, **options)
         d3, ends = select("d3", (1, 2)) if self.order3 and self.btm else ([], None)
         if d3 and np.any(np.hypot(np.array([sum(lg.length for lg in legs) for _, _, legs in d3])[:, None],
                                   dzv[None, :]) <= lmax):
@@ -1618,9 +1638,13 @@ class Model:
                               np.full(int(m.sum()), zr), P3(tS), P3(tA), P3(tB), P3(tR), r[m],
                               *btm_faces(P3(tS), P3(tA), P3(tB), P3(tR), sb, P3(cpa).astype(int),
                                          P3(cpb).astype(int), P3(rS) / sb, P3(d0) / sb, P3(rR) / sb)], 1)
-            fac = lambda sl: T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl)
-            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, _batch_weights(fac, len(items), nf),
-                                        dtype=dt, lcut=lc,
+
+            def fac(sl, band=slice(None)):
+                return T(corr[sl])[:, None] * utd_t(phm, phpm, Lu, sb, sl, R0, Rn, dl, band)
+
+            if sweep is None:
+                fac = _batch_weights(fac, len(items), nf)
+            parts["d3"] = btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc, sweep=sweep,
                                         ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
                                         sound_speed=self.sound_speed, grid_hz=grid_hz,
                                         **reduction("d3", d3, ends, m)).to(ct)
@@ -1676,10 +1700,10 @@ class Model:
                                            P4(g2) / sb, P4(g3) / sb, P4(g4) / sb)], 1)
                 Ll = T(np.hypot(P4(g2 + g3 + g4), zr - zl[m]))
 
-                def fac(sl):
+                def fac(sl, band=slice(None)):
                     # Remove the free field already included in the first pair.
                     length = Ll[sl, None]
-                    return length * torch.exp(1j * k[None, :] * length)
+                    return length * torch.exp(1j * k[None, band] * length)
             else:
                 loc = None
                 slots = []
@@ -1695,15 +1719,16 @@ class Model:
                     slots.append((ph_, php_, s_in * s_out / (s_in + s_out) * sb ** 2, R0, Rn, dl,
                                   np.sqrt((s_in + s_out) / (s_in * s_out))))
 
-                def fac(sl, slots=slots, sb=sb):
+                def fac(sl, band=slice(None), slots=slots, sb=sb):
                     out_ = None
                     for ph_, php_, Lu_, R0, Rn, dl, corr_ in slots:
-                        t = T(corr_[sl])[:, None] * utd_t(ph_, php_, Lu_, sb, sl, R0, Rn, dl)
+                        t = T(corr_[sl])[:, None] * utd_t(ph_, php_, Lu_, sb, sl, R0, Rn, dl, band)
                         out_ = t if out_ is None else out_ * t
                     return out_
-                fac = _batch_weights(fac, len(items), nf)
+                if sweep is None:
+                    fac = _batch_weights(fac, len(items), nf)
             parts["d4"] = parts["d4"] + btm2_weighted(items, fa, self.btm_span, dev, fac, dtype=dt, lcut=lc, second=loc,
-                                                      ppw=self.btm_ppw, kernel=self._accumulate, cache=cache,
+                                                      ppw=self.btm_ppw, kernel=self._accumulate, cache=cache, sweep=sweep,
                                                       sound_speed=self.sound_speed, grid_hz=grid_hz,
                                                       **reduction("d4", sel, ends, m)).to(ct)
         for kind, labels, anchor in (("d3", (3,), 0), ("d4", ("CT", "TC"), None)):

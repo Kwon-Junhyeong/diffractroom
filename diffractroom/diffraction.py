@@ -577,8 +577,8 @@ def _sum_rows(total, sl, values, ends):
             break
 
 
-def _pair_product(first, second, scale):
-    """Multiply two edge-pair responses in path order. Their grid sizes can give different block boundaries."""
+def _pair_spans(first, second):
+    """Match path ranges across two edge grids with different block boundaries."""
     a, b = next(first, None), next(second, None)
     start = 0
     while a is not None and b is not None:
@@ -586,7 +586,7 @@ def _pair_product(first, second, scale):
         rows = slice(start, stop)
         left = a[1][start - a[0].start:stop - a[0].start]
         right = b[1][start - b[0].start:stop - b[0].start]
-        yield rows, (right if scale is None else right * scale(rows)) * left
+        yield rows, left, right
         start = stop
         if stop == a[0].stop:
             a = next(first, None)
@@ -594,9 +594,50 @@ def _pair_product(first, second, scale):
             b = next(second, None)
 
 
+def _pair_product(first, second, scale):
+    for rows, left, right in _pair_spans(first, second):
+        yield rows, (right if scale is None else right * scale(rows)) * left
+
+
+class _PairBins:
+    def __init__(self, ir, t0, dtb):
+        self.ir = ir
+        self.t0 = t0
+        self.dtb = dtb
+
+    def __getitem__(self, rows):
+        return _PairBins(self.ir[rows], self.t0[rows], self.dtb)
+
+    def transform(self, f, ft, dtype, native):
+        torch = require_torch()
+        t = torch.arange(self.ir.shape[1], device=ft.device, dtype=ft.dtype) * self.dtb
+        E = _phases(ft, t, f, self.dtb, real_trig=native and ft.dtype == torch.float64 and ft.device.type == "cpu")
+        gain = torch.tensor(np.sinc(np.asarray(f, float) * self.dtb) ** 2, device=ft.device, dtype=ft.dtype)
+        G = _transform(self.ir.to(dtype), ft, t, E)
+        return G.mul_((-2j * math.pi * ft[None, :] * self.t0[:, None]).exp_()).div_(gain)
+
+
+def _sweep_pairs(total, first, second, factor, f, step, dt, native):
+    """Finish all frequency blocks for each row of edge integrals before releasing its time bins."""
+    torch = require_torch()
+    ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=total.device)
+    bands = [slice(i, i + step) for i in range(0, len(f), step) if f[i:i + step].max() >= 1.]
+    joined = ((sl, row, None) for sl, row in first) if second is None else _pair_spans(first, second)
+    for rows, left, right in joined:
+        for band in bands:
+            a = left.transform(f[band], ft[band], total.dtype, native)
+            if right is not None:
+                b = right.transform(f[band], ft[band], total.dtype, native)
+                a = (b if factor is None else b * factor(rows, band)) * a
+            elif factor is not None:
+                a = factor(rows, band) * a
+            total[band] += a.sum(dim=0)
+    return total
+
+
 def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5, chunk=None, kernel=None,
                   record=None, cache=None, channel_ends=None, *, sound_speed=C_SOUND, face_order=None, grid_hz=None,
-                  second=None):
+                  second=None, sweep=None):
     """Sum second-order BTM responses with frequency weights into a complex tensor [F].
 
     Each item starts with the 14 columns of btm2_batch. factor(slice) returns weights [n, F] when supplied.
@@ -607,19 +648,33 @@ def btm2_weighted(items, f, span, device, factor, dtype=None, lcut=None, ppw=8.5
     channel_ends gives cumulative row counts for separate sums and refinement depths.
     record(slice, values) receives each weighted block before summation.
     For two successive pairs, second holds the uncut downstream integrals in the same row order.
+    With sweep frequencies per block, factor(rows, band) weights one band of a single channel.
+    Finish all bands of each row before releasing its time bins.
     """
     torch = require_torch()
     dt = dtype or torch.float64
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     shape = len(f) if channel_ends is None else (len(channel_ends), len(f))
     total = torch.zeros(shape, dtype=ct, device=device)
-    blocks = _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends,
-                         sound_speed, face_order, grid_hz)
+    if sweep is not None:
+        if record is not None or channel_ends is not None or cache is not None:
+            raise ValueError("the frequency sweep requires a single channel without recording or caching")
+        if isinstance(sweep, bool) or not isinstance(sweep, (int, np.integer)) or sweep <= 0:
+            raise ValueError("sweep must be a positive integer")
+        f = np.asarray(f, float)
+        grid_hz = max(float(f.max()), grid_hz or 0.)
+    band = f if sweep is None else f[:sweep]
+    blocks = _btm2_items(items, band, span, device, dt, lcut, ppw, chunk, kernel, cache, channel_ends,
+                         sound_speed, face_order, grid_hz, raw=sweep is not None)
+    downstream = None
     if second is not None:
         if len(second) != len(items):
             raise ValueError("successive edge pairs must have the same number of rows")
-        downstream = _btm2_items(second, f, span, device, dt, None, ppw, chunk, kernel, cache, channel_ends,
-                                 sound_speed, None, grid_hz)
+        downstream = _btm2_items(second, band, span, device, dt, None, ppw, chunk, kernel, cache, channel_ends,
+                                 sound_speed, None, grid_hz, raw=sweep is not None)
+    if sweep is not None:
+        return _sweep_pairs(total, blocks, downstream, factor, f, sweep, dt, kernel is not None)
+    if downstream is not None:
         blocks = _pair_product(blocks, downstream, factor)
         factor = None
     for sl, G in blocks:
@@ -857,8 +912,8 @@ def _pair_blocks(n, rows, planes=None, grids=None):
 
 
 def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache=None, channel_ends=None,
-                sound_speed=C_SOUND, face_order=None, grid_hz=None):
-    """Yield (slice, G) for blocks of second-order BTM responses G [n, F]."""
+                sound_speed=C_SOUND, face_order=None, grid_hz=None, raw=False):
+    """Yield path slices with their transfer functions or, for raw blocks, their time bins."""
     torch = require_torch()
     ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
@@ -878,10 +933,11 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             return
         N = math.ceil((end - u0) / dz)
     else:
-        ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
-        tl = dtb * torch.arange(nloc, dtype=dt, device=device)
-        E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
-        sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
+        if not raw:
+            ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
+            tl = dtb * torch.arange(nloc, dtype=dt, device=device)
+            E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
+            sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
         t0t = torch.tensor(t0, dtype=dt, device=device)
         lc = math.inf if lcut is None else float(lcut)
         # Store complete batches in path order. Subsequent frequency blocks need no edge grids.
@@ -1006,8 +1062,9 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                             ir.mul_(1 - w)
                         if inner is not None:
                             ir = inner * w if ir is None else ir.addcmul_(inner, w)
-                if packed is not None:
-                    saved_blocks += 1
+                if raw or packed is not None:
+                    if not raw:
+                        saved_blocks += 1
                     if len(sel) == n and ir is not None:
                         bins = ir
                     else:
@@ -1029,6 +1086,12 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                     G = torch.zeros((n, len(ft)), dtype=ct, device=device)
                 G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
         if not preview:
+            if raw:
+                if bins is None:
+                    bins = u.new_zeros((n, nloc))
+                sl = slice(s0, s0 + n)
+                yield sl, _PairBins(bins, t0t[sl], dtb)
+                continue
             if packed is not None:
                 packed.append(bins)
                 G = _transform(bins.to(ct), ft, tl, E)
