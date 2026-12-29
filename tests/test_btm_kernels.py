@@ -123,6 +123,21 @@ def test_uniform_band_transform(reverse):
     np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
 
 
+@pytest.mark.parametrize("count", [1, 13, 1025])
+def test_real_time_bins_at_unordered_frequencies(count):
+    f = np.resize([1300., 0., 371., 1300., 120.], count)
+    dt = 1 / (32 * f.max())
+    t = torch.arange(257, dtype=torch.float64) * dt
+    ft = torch.tensor(f)
+    ir = torch.zeros((3, len(t)), dtype=t.dtype)
+    ir[0, 0], ir[1, -1], ir[2, 29], ir[2, 137] = 1., -1., .7, -.25
+    expected = ir.numpy() @ np.exp(-2j * np.pi * t.numpy()[:, None] * f)
+    for budget in (1024, 2 ** 24):
+        phase = diffraction._phases(ft, t, f, dt, budget, real_trig=True)
+        actual = diffraction._transform(ir, ft, t, phase, budget)
+        np.testing.assert_allclose(actual.numpy(), expected, atol=1e-13, rtol=1e-13)
+
+
 def test_uneven_frequency_spacing():
     f = np.linspace(300., 1500., 1200)
     f[521] += .0001

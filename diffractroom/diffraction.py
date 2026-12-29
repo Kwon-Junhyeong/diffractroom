@@ -485,9 +485,11 @@ def _phases(ft, tl, f, dtb, budget=2 ** 24, *, real_trig=False):
     if len(ft) * len(tl) > budget:
         return None
     if real_trig:
-        # The CPU can evaluate the two real functions in vector batches.
         angle = (-2 * math.pi * ft[:, None]) * tl[None, :]
-        return torch.complex(torch.cos(angle), torch.sin(angle))
+        # Adjacent output columns hold the real and imaginary parts at one frequency.
+        if n * m < threshold:
+            return torch.stack((angle.cos(), angle.sin()), dim=1).reshape(2 * m, n)
+        return torch.complex(angle.cos(), angle.sin())
     return torch.exp(-2j * math.pi * ft[:, None] * tl[None, :])
 
 
@@ -498,6 +500,10 @@ def _transform(ir, ft, tl, E, budget=2 ** 24):
     if stats is not None:
         mode = "zoom_fft" if isinstance(E, _ZoomFFT) else "blocked" if E is None else "direct"
         stats.transforms[mode] += 1
+    if E is not None and not isinstance(E, _ZoomFFT) and not E.is_complex():
+        return torch.view_as_complex((ir @ E.T).reshape(len(ir), len(ft), 2))
+    if not ir.is_complex():
+        ir = ir.to(torch.complex128 if ft.dtype == torch.float64 else torch.complex64)
     if isinstance(E, _ZoomFFT):
         return E.apply(ir)
     if E is not None:
@@ -609,12 +615,12 @@ class _PairBins:
     def __getitem__(self, rows):
         return _PairBins(self.ir[rows], self.t0[rows], self.dtb)
 
-    def transform(self, f, ft, dtype, native):
+    def transform(self, f, ft, native):
         torch = require_torch()
         t = torch.arange(self.ir.shape[1], device=ft.device, dtype=ft.dtype) * self.dtb
         E = _phases(ft, t, f, self.dtb, real_trig=native and ft.dtype == torch.float64 and ft.device.type == "cpu")
         gain = torch.tensor(np.sinc(np.asarray(f, float) * self.dtb) ** 2, device=ft.device, dtype=ft.dtype)
-        G = _transform(self.ir.to(dtype), ft, t, E)
+        G = _transform(self.ir, ft, t, E)
         return G.mul_((-2j * math.pi * ft[None, :] * self.t0[:, None]).exp_()).div_(gain)
 
 
@@ -626,9 +632,9 @@ def _sweep_pairs(total, first, second, factor, f, step, dt, native):
     joined = ((sl, row, None) for sl, row in first) if second is None else _pair_spans(first, second)
     for rows, left, right in joined:
         for band in bands:
-            a = left.transform(f[band], ft[band], total.dtype, native)
+            a = left.transform(f[band], ft[band], native)
             if right is not None:
-                b = right.transform(f[band], ft[band], total.dtype, native)
+                b = right.transform(f[band], ft[band], native)
                 a = (b if factor is None else b * factor(rows, band)) * a
             elif factor is not None:
                 a = factor(rows, band) * a
@@ -977,7 +983,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                     for batch in saved:
                         for ir in batch.split(limit):
                             sl = slice(start, start + len(ir))
-                            G = _transform(ir.to(ct), ft, tl, E)
+                            G = _transform(ir, ft, tl, E)
                             G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
                             yield sl, G
                             start = sl.stop
@@ -1112,11 +1118,11 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             if ir is None or not ir.numel():
                 continue
             if len(sel) == n:
-                G = _transform(ir.to(ct), ft, tl, E)
+                G = _transform(ir, ft, tl, E)
             else:
                 if G is None:
                     G = torch.zeros((n, len(ft)), dtype=ct, device=device)
-                G[torch.as_tensor(sel, device=device)] = _transform(ir.to(ct), ft, tl, E)
+                G[torch.as_tensor(sel, device=device)] = _transform(ir, ft, tl, E)
         if not preview:
             if raw:
                 if bins is None:
@@ -1126,7 +1132,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                 continue
             if packed is not None:
                 packed.append(bins)
-                G = _transform(bins.to(ct), ft, tl, E)
+                G = _transform(bins, ft, tl, E)
             if G is None:
                 G = torch.zeros((n, len(ft)), dtype=ct, device=device)
             else:
@@ -1321,7 +1327,6 @@ def btm3_weighted(items, f, span, device, factor=None, dtype=None, lcut=None, pp
 def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sound_speed=C_SOUND, kernel=None, grid_hz=None):
     """(slice, G [n, F]) per group of items: their third-order BTM transfer functions (see btm3_weighted)."""
     torch = require_torch()
-    ct = torch.complex128 if dt == torch.float64 else torch.complex64
     if not len(items):
         return
     it = np.asarray(items, float)
@@ -1355,7 +1360,7 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
             ir = _btm3_block(it[sl], u, tap, dz, dtb, span, cut, nloc, t0[sl], sound_speed, kernel)
             if cache is not None:
                 cache.put(key, ir)
-        G = _transform(ir.to(ct), ft, tl, E)
+        G = _transform(ir, ft, tl, E)
         G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
         yield sl, G
 
