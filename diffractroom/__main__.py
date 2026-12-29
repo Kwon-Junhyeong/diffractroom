@@ -1,6 +1,8 @@
 """Inspect sound paths and render microphone signals from a floor plan."""
 import argparse
+import csv
 import struct
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -184,7 +186,7 @@ def _arrivals(room, args):
 
 def _run(args):
     destinations = set()
-    for path in (*args.output, args.preview):
+    for path in (*args.output, args.preview, args.arrival_csv):
         if path is None:
             continue
         if path.exists() or path.is_symlink():
@@ -233,9 +235,23 @@ def _run(args):
         _write_wav(args.output[0], fs, y)
     else:
         fs = args.fs if args.fs is not None else 16000
+        if args.arrival_csv:
+            options["return_arrivals"] = True
         responses = room.iter_rirs(args.source, args.mic, fs=fs, **options)
-        for path in args.output:
-            _write_wav(path, fs, next(responses))
+        with ExitStack() as files:
+            for i, path in enumerate(args.output, 1):
+                if not args.arrival_csv:
+                    _write_wav(path, fs, next(responses))
+                    continue
+                y, records = next(responses)
+                _write_wav(path, fs, y)
+                if i == 1:
+                    stream = files.enter_context(args.arrival_csv.open("x", encoding="utf-8", newline=""))
+                    writer = csv.writer(stream)
+                    writer.writerow(("source", "channel", "status", "delay_s", "model_delay_s", "model_in_window",
+                                     "azimuth_deg", "corners", "early_peak", "tail_peak"))
+                for j, record in enumerate(records, 1):
+                    writer.writerow((i, j, *record.tolist()))
 
 
 def _write_wav(path, fs, y):
@@ -320,6 +336,8 @@ def main(argv=None):
     outputs.add_argument("--grid-info", action="store_true",
                          help="report floor area, route clearance and paths from each source to each microphone")
     outputs.add_argument("--arrivals", action="store_true", help="report first arrivals and draw them on the preview")
+    outputs.add_argument("--arrival-csv", type=Path, metavar="FILE",
+                         help="save arrival times and signal peaks for each impulse response channel")
     outputs.add_argument("--preview", type=Path, help="save a plan with positions as PNG (requires Matplotlib)")
     outputs.add_argument("--focus", type=float, metavar="M", help="frame positions and paths with a margin in metres")
     outputs.add_argument("-o", "--output", type=Path, action="append", default=[],
@@ -327,6 +345,11 @@ def main(argv=None):
                               "Repeat in source order "
                               "for impulse responses or give one output for the mix with --signal")
     args = parser.parse_args(argv)
+    if args.arrival_csv:
+        if not args.output or args.signal:
+            parser.error("--arrival-csv requires impulse response output with --output and without --signal")
+        if args.arrival_csv.suffix.lower() != ".csv":
+            parser.error("--arrival-csv must be a .csv file")
     if not (args.output or args.preview or args.arrivals or args.grid_info):
         parser.error("specify --output, --preview, --arrivals or --grid-info")
     if args.allow_shrink and args.max_cell is None:
