@@ -1900,6 +1900,31 @@ def test_higher_orders_share_corner_search(monkeypatch):
     assert limits == [12.] and points == [src, rec]
 
 
+@pytest.mark.parametrize("third, double", [(0, 2), (1, 2), (2, 1)])
+def test_intermediate_reflection_limits(monkeypatch, third, double):
+    pytest.importorskip("torch")
+    options = dict(device="cpu", use_numba=False, diffraction_reflections=double,
+                   third_order_reflections=third, third_order_far=2., fourth_order=True)
+    r = Room(two_doors(), **options)
+    ref = Room(two_doors(), **options)
+    find = ref.model._mid_legs
+
+    def full(a, b, limit, order=None):
+        legs = find(a, b, total, double if order is None else order)
+        return [lg for lg in legs if len(lg.walls) <= third] if order is None else legs
+
+    monkeypatch.setattr(ref.model, "_mid_legs", full)
+    def chains(room, point):
+        paths = room.model.paths((2., 5.), point, near=(8., 1.), slack=.2, lmax=total, max_len=total)
+        pairs = [(a, b, x.walls, y.walls, z.walls) for a, b, x, y, z in paths["d2"]]
+        higher = [(pat, ids, tuple(lg.walls for lg in legs)) for k in ("d3", "d4") for pat, ids, legs in paths[k]]
+        return pairs, higher
+
+    for total, receiver in ((12., (8., 1.)), (14., (8., 1.1)), (12., (7.9, 1.))):
+        assert chains(r, receiver) == chains(ref, receiver)
+        assert any(order == min(third, double) for _, _, order in r.model._mids)
+
+
 def test_corner_paths_at_length_limit_with_moving_receiver():
     occ = box(8, 8)
     occ[4:6, 4:6] = 1

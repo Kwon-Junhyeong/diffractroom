@@ -433,6 +433,34 @@ def test_channel_refinement(integral):
     np.testing.assert_allclose(actual, expected, rtol=tol, atol=1e-7 if name == "triton" else 1e-13)
 
 
+def test_two_pairs_with_different_block_sizes(integral, monkeypatch):
+    device, name, dt, tol = integral
+    first = [[3., .2, 3., 1.4, 1.2, .8, 1.5 * math.pi, 0., math.pi + x, .5, 1., 1., 1., 1.]
+             for x in (.02, .04, 1e-5, .8, -.8)]
+    second = first[::-1]
+    f = np.array([300., 900., 1300.])
+    ends = np.array([2, 2, 5])
+    opts = dict(dtype=dt, kernel=diffraction._btm_kernel(name, device), channel_ends=ends)
+    a = diffraction.btm2_each(first, f, 2., device, chunk=2, lcut=6.4, **opts)
+    b = diffraction.btm2_each(second, f, 2., device, chunk=3, **opts)
+    scale = torch.arange(1, 6, device=device, dtype=dt)[:, None]
+    expected = b * scale * a
+    original = diffraction._btm2_items
+
+    def blocks(items, f, span, device, dt, limit, ppw, chunk, *args):
+        size = 2 if items is first else 3
+        return original(items, f, span, device, dt, limit, ppw, size, *args)
+
+    monkeypatch.setattr(diffraction, "_btm2_items", blocks)
+    recorded = torch.zeros_like(a)
+    total = diffraction.btm2_weighted(first, f, 2., device, lambda sl: scale[sl], lcut=6.4,
+                                      second=second, record=recorded.__setitem__, **opts)
+    assert torch.any(expected != 0)
+    torch.testing.assert_close(recorded, expected, atol=0., rtol=tol)
+    sums = torch.stack([expected[:2].sum(0), torch.zeros_like(a[0]), expected[2:].sum(0)])
+    torch.testing.assert_close(total, sums, atol=1e-7 if name == "triton" else 1e-13, rtol=tol)
+
+
 def test_overlapping_diffraction_peaks(integral):
     device, name, dt, tol = integral
     occ = np.zeros((40, 20))
