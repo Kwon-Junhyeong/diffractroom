@@ -26,7 +26,58 @@ def at_wall_end(offset, length, concave):
     return abs(offset) <= grazing_limit(length)
 
 
+def _cross(ax, ay, bx, by):
+    return ax * by - ay * bx
+
+
+def clip_to_beam(ox, oy, p0x, p0y, p1x, p1y, s0x, s0y, s1x, s1y):
+    # Two wall ends can leave a single reflected ray in the aperture.
+    if p0x == p1x and p0y == p1y:
+        dx, dy = p0x - ox, p0y - oy
+        wx, wy = s1x - s0x, s1y - s0y
+        den = _cross(dx, dy, wx, wy)
+        if abs(den) < 1e-14:
+            return False, 0., 0., 0., 0.
+        ax, ay = s0x - ox, s0y - oy
+        t = _cross(ax, ay, wx, wy) / den
+        u = _cross(ax, ay, dx, dy) / den
+        if t < 1 - 1e-12 or u < -1e-12 or u > 1 + 1e-12:
+            return False, 0., 0., 0., 0.
+        u = min(1., max(0., u))
+        x, y = s0x + u * wx, s0y + u * wy
+        return True, x, y, x, y
+    if _cross(p0x - ox, p0y - oy, p1x - ox, p1y - oy) < 0:
+        p0x, p0y, p1x, p1y = p1x, p1y, p0x, p0y
+    side = _cross(p1x - p0x, p1y - p0y, ox - p0x, oy - p0y)
+    sg = 1.0 if side > 0 else (-1.0 if side < 0 else 0.0)
+    lo, hi = 0.0, 1.0
+    for c in range(3):
+        if c == 0:
+            f0 = _cross(p0x - ox, p0y - oy, s0x - ox, s0y - oy)
+            f1 = _cross(p0x - ox, p0y - oy, s1x - ox, s1y - oy)
+        elif c == 1:
+            f0 = _cross(s0x - ox, s0y - oy, p1x - ox, p1y - oy)
+            f1 = _cross(s1x - ox, s1y - oy, p1x - ox, p1y - oy)
+        else:
+            f0 = -sg * _cross(p1x - p0x, p1y - p0y, s0x - p0x, s0y - p0y)
+            f1 = -sg * _cross(p1x - p0x, p1y - p0y, s1x - p0x, s1y - p0y)
+        if f0 < -1e-12 and f1 < -1e-12:
+            return False, 0.0, 0.0, 0.0, 0.0
+        if f0 < -1e-12:
+            lo = max(lo, f0 / (f0 - f1))
+        elif f1 < -1e-12:
+            hi = min(hi, f0 / (f0 - f1))
+    if hi < lo - 1e-12:
+        return False, 0., 0., 0., 0.
+    if hi < lo:
+        lo = hi = min(1., max(0., (hi + lo) * .5))
+    return (True, s0x + lo * (s1x - s0x), s0y + lo * (s1y - s0y), s0x + hi * (s1x - s0x),
+            s0y + hi * (s1y - s0y))
+
+
 if AVAILABLE:
+    nb.extending.register_jitable(_cross)
+    nb.extending.register_jitable(clip_to_beam)
     nb.extending.register_jitable(grazing_limit)
     nb.extending.register_jitable(at_wall_end)
 
@@ -148,38 +199,6 @@ if AVAILABLE:
                     continue
                 c += 1
         return c
-
-    @nb.njit(cache=True)
-    def _cross(ax, ay, bx, by):
-        return ax * by - ay * bx
-
-    @nb.njit(cache=True)
-    def clip_to_beam(ox, oy, p0x, p0y, p1x, p1y, s0x, s0y, s1x, s1y):
-        if _cross(p0x - ox, p0y - oy, p1x - ox, p1y - oy) < 0:
-            p0x, p0y, p1x, p1y = p1x, p1y, p0x, p0y
-        side = _cross(p1x - p0x, p1y - p0y, ox - p0x, oy - p0y)
-        sg = 1.0 if side > 0 else (-1.0 if side < 0 else 0.0)
-        lo, hi = 0.0, 1.0
-        for c in range(3):
-            if c == 0:
-                f0 = _cross(p0x - ox, p0y - oy, s0x - ox, s0y - oy)
-                f1 = _cross(p0x - ox, p0y - oy, s1x - ox, s1y - oy)
-            elif c == 1:
-                f0 = _cross(s0x - ox, s0y - oy, p1x - ox, p1y - oy)
-                f1 = _cross(s1x - ox, s1y - oy, p1x - ox, p1y - oy)
-            else:
-                f0 = -sg * _cross(p1x - p0x, p1y - p0y, s0x - p0x, s0y - p0y)
-                f1 = -sg * _cross(p1x - p0x, p1y - p0y, s1x - p0x, s1y - p0y)
-            if f0 < -1e-12 and f1 < -1e-12:
-                return False, 0.0, 0.0, 0.0, 0.0
-            if f0 < -1e-12:
-                lo = max(lo, f0 / (f0 - f1))
-            elif f1 < -1e-12:
-                hi = min(hi, f0 / (f0 - f1))
-        if hi - lo < 1e-9:
-            return False, 0.0, 0.0, 0.0, 0.0
-        return (True, s0x + lo * (s1x - s0x), s0y + lo * (s1y - s0y), s0x + hi * (s1x - s0x),
-                s0y + hi * (s1y - s0y))
 
     @nb.njit(cache=True)
     def images(W0, W1, WN, ax, ay, nx, ny, max_order, lim):

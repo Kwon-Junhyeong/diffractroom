@@ -646,6 +646,27 @@ def two_doors():
     return occ
 
 
+@pytest.mark.parametrize("use_numba", [False, True])
+@pytest.mark.parametrize("mic, bounces", [
+    ((8., 1.), [(4., 1.), (6., 5.)]),
+    ((9., 1.4), [(4., 1.), (6., 5.), (8.4, .2)]),
+])
+def test_reflection_at_two_door_ends(use_numba, mic, bounces):
+    if use_numba and not numba_available():
+        pytest.skip("numba is not installed")
+    finder = PathFinder(Geometry(two_doors()), len(bounces), use_numba=use_numba)
+    a, b = np.array([2., 5.]), np.array(mic)
+    length = sum(math.dist(x, y) for x, y in zip([a, *bounces], [*bounces, b], strict=True))
+    for start, end in ((a, b), (b, a)):
+        paths = finder.legs(start, end)
+        leg, = [p for p in paths if math.isclose(p.length, length)]
+        assert leg.weight == .25
+        _, points, _ = finder._trace(start, end, leg.walls)
+        np.testing.assert_allclose(points[1:-1], bounces if start is a else bounces[::-1])
+        for dy in (-1e-5, 1e-5):
+            assert all(p.walls != leg.walls for p in finder.legs(start, end + [0., dy]))
+
+
 def test_path_geometry_world_frame():
     room = Room(np.zeros((10, 10)), cell=1., origin=(-5., 7.), use_numba=False)
     src, mic = (-4., 9., 1.5), (-2., 9., .5)

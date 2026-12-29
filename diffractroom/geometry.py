@@ -564,21 +564,7 @@ def _cross(a, b):
 def clip_to_beam(o, ap, s0, s1):
     """Part of segment s0-s1 inside the beam from point o through the aperture segment ap = (p0, p1), beyond the
     aperture: (q0, q1) or None. Each condition is affine along the segment, so the part is one interval."""
-    p0, p1 = ap
-    if _cross(p0 - o, p1 - o) < 0:
-        p0, p1 = p1, p0
-    side_o = _cross(p1 - p0, o - p0)
-    conds = (lambda x: _cross(p0 - o, x - o), lambda x: _cross(x - o, p1 - o),
-             lambda x: -np.sign(side_o) * _cross(p1 - p0, x - p0))
-    lo, hi = 0.0, 1.0
-    for fn in conds:
-        f0, f1 = fn(s0), fn(s1)
-        if f0 < -1e-12 and f1 < -1e-12:
-            return None
-        if f0 < -1e-12:
-            lo = max(lo, f0 / (f0 - f1))
-        elif f1 < -1e-12:
-            hi = min(hi, f0 / (f0 - f1))
-    if hi - lo < 1e-9:
+    ok, x0, y0, x1, y1 = _numba_paths.clip_to_beam(*o, *ap[0], *ap[1], *s0, *s1)
+    if not ok:
         return None
-    return s0 + lo * (s1 - s0), s0 + hi * (s1 - s0)
+    return np.array([x0, y0]), np.array([x1, y1])
