@@ -13,6 +13,9 @@ if not os.path.exists(PATH):
 spec = importlib.util.spec_from_file_location("evaluate", PATH)
 ev = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ev)
+spec = importlib.util.spec_from_file_location("compare", os.path.join(os.path.dirname(PATH), "compare.py"))
+paired = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(paired)
 
 FS, N = 8000, 1600
 SRC = np.array([1.5, 1.6, 1.4])
@@ -55,6 +58,56 @@ def test_srp_matches_direct_sum(size):
         field = (X[:, :, None] * np.exp(2j * np.pi * f[:, None] * tau[:, None, :])).sum(0)
         assert ev.srp_az(X, f, xy, np.zeros(2)) == np.argmax(np.linalg.norm(field, axis=0))
     assert ev.srp_az(np.zeros_like(X), f, xy, np.zeros(2)) == 0
+
+
+def test_paired_windows(tmp_path, monkeypatch, capsys):
+    bench = fake_bench(tmp_path)
+    opts = dict(splits=("val",), walls=("rigid",), windows_ms=(3, 10))
+    full = ev.evaluate(bench, lambda p, w, a, f, lm: free_field(p["microphones"][4 * a:4 * a + 4], f), **opts)
+    other = [dict(r, az_model_win=r["az_fdtd_win"], db=[0.] * 6) for r in full]
+    base = [dict(r) for r in other]
+    other[0].update(active_channels=1, ipd_deg=None, az_model_win=None, db=[-2.] * 6)
+    other[2].update(active_channels=0, ipd_deg=None, az_model_win=None, db=None, silent=True)
+    names = []
+    for name, rows in (("a", base), ("b", other[::-1])):
+        path = tmp_path / name
+        path.write_text(json.dumps(dict(rows=rows, bands=ev.BANDS)), encoding="utf-8")
+        names.append(str(path))
+    monkeypatch.setattr(sys, "argv", ["compare.py", *names])
+    paired.main()
+    report = capsys.readouterr().out
+    assert "candidate: 1 silent, 1 partial, 0/2 within 5 deg" in report
+    assert "percentage points): -100.00" in report
+    assert "level error (dB): +2.00 (1 array, 1 plan)" in report
+    assert "Phase error (deg): no pairs" in report
+    assert "2 arrays, 1 plan) [" not in report
+
+
+def test_paired_plans_and_reference(tmp_path):
+    bench = fake_bench(tmp_path)
+    opts = dict(splits=("val",), walls=("rigid",), windows_ms=(3,))
+    def transfer(plan, w, a, f, lm):
+        return free_field(plan["microphones"][4 * a:4 * a + 4], f)
+
+    a, b = ev.evaluate(bench, transfer, **opts)
+    rows = [dict(a, az_fdtd_win=0, az_model_win=355), dict(b, plan=8, az_fdtd_win=0, az_model_win=354)]
+    base = dict(bands=ev.BANDS, rows=rows)
+    new = dict(base, rows=[dict(r, az_model_win=0) for r in rows])
+    report = paired.compare(base, new)
+    assert "percentage points): +50.00 (2 arrays, 2 plans) [+0.00, +100.00]" in report
+    assert paired.compare(base, dict(new, rows=new["rows"][::-1])) == report
+    for change in (dict(after_ms=5), dict(los=False), dict(reference="other"), dict(az_fdtd_win=1),
+                   dict(first_kind="d1"), dict(first_length_m=1.), dict(az_model_win=None),
+                   dict(active_channels=3), dict(db=[np.nan] * 6), dict(ipd_deg=-1)):
+        with pytest.raises(ValueError):
+            paired.compare(base, dict(base, rows=[dict(rows[0], **change), rows[1]]))
+    for bad in (rows[:1], rows + [rows[0]], []):
+        with pytest.raises(ValueError):
+            paired.compare(base, dict(base, rows=bad))
+    plan = ev.load_plan(bench, 7)
+    plan["source"][0] += 0.01
+    np.savez(tmp_path / "plans" / "plan_7.npz", **plan)
+    assert ev.evaluate(bench, transfer, **opts)[0]["reference"] != a["reference"]
 
 
 def test_summary_at_five_degrees():
