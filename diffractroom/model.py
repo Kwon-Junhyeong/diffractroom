@@ -1330,7 +1330,11 @@ class Model:
             return {key: np.zeros((count, nf) if count > 1 else nf, complex) for key in self.components}
         grid_hz = self._grid_frequency(grid_hz if grid_hz is not None else peak)
         utd_faces, btm_faces, single_faces = self._face_functions(cache)
-        k = T(np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6))
+        wavenumber = np.maximum(2 * np.pi * fa / self.sound_speed, 1e-6)
+        k = T(wavenumber)
+        # Rounding either factor of kL can shift the phase of long paths before they cancel.
+        wide_phase = xp is not np and dt == torch.float32 and dev.type in ("cpu", "cuda")
+        phase_k = torch.as_tensor(wavenumber, device=dev) if wide_phase else k
         transition = None
         if not preview and self.btm_kernel == "numba" and dt == torch.float64:
             from ._numba_btm import cot_transition
@@ -1411,8 +1415,12 @@ class Model:
             out = zeros(shape)
             for s0 in range(0, len(amp), rows):
                 a = T(amp[s0:s0 + rows])
-                Lc = T(L[s0:s0 + rows])
-                term = a[:, None] * xp.exp(-1j * k[None, :] * Lc[:, None])
+                lengths = L[s0:s0 + rows]
+                Lc = torch.as_tensor(lengths, dtype=torch.float64, device=dev) if wide_phase else T(lengths)
+                term = xp.exp(-1j * phase_k[None, :] * Lc[:, None])
+                if wide_phase:
+                    term = term.to(ct)
+                term = a[:, None] * term
                 if extra is not None:
                     term = term * extra(slice(s0, s0 + rows))
                 if record is not None:
