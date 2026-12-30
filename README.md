@@ -38,8 +38,8 @@ and negative sound pressure.
 
 <p align="center">
   <picture>
-    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.10.0/docs/fig/homes_mobile.webp">
-    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.10.0/docs/fig/homes.webp">
+    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="docs/fig/homes_mobile.webp">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/fig/homes.webp">
     <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.10.0/docs/fig/homes_mobile.png">
     <img alt="Six apartments at the same scale. A pulse from each person spreads through open doors into adjoining rooms." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/v0.10.0/docs/fig/homes.png" width="850">
   </picture>
