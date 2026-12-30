@@ -274,6 +274,21 @@ def test_reflection_count():
     assert sorted(len(lg.walls) for lg in legs) == [0, 1, 1, 1, 1]
 
 
+def test_single_precision_image_phases():
+    torch = pytest.importorskip("torch")
+    room = Room(box(60, 10), cell=1., height=3., max_reflections=0, floor_ceiling_order=0,
+                backend="torch", use_numba=False, device="cpu")
+    source = (1.2, 3.5, 1.55)
+    mic = np.array([54.526, 5.362, .73])
+    images = np.array([[1.2, 3.5, z] for z in (1.55, -1.55, 4.45)])
+    distance = np.linalg.norm(images - mic, axis=1)
+    f = np.array([717.25, 1420.2, 4103.7, 7600.])
+    k = 2 * np.pi * f / C_SOUND
+    expected = (np.exp(-1j * distance[:, None] * k) / distance[:, None]).sum(0)
+    h = room.transfer(source, [mic], f, lmax=57., dtype=torch.float32)
+    np.testing.assert_allclose(h[0], expected, atol=2e-8, rtol=0)
+
+
 def test_direct_floor_and_ceiling_images():
     room = Room(box(100, 100), height=3.0, preset="fast", max_reflections=0, floor_ceiling_order=0,
                 double_diffraction="utd", backend="numpy")
