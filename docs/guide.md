@@ -96,7 +96,26 @@ If `early_peak` is zero and `tail_peak` is positive, only the tail contributes.
 Check `status` before increasing the path limit. A directional microphone can
 give zero gain to a path that arrived in time.
 
-In the quick start the recording lasts 100 ms, but the 6 m path limit leaves
+Move the [quick start](../README.md#quick-start) array towards the doorway.
+The centre now has a clear line of sight to the source. Two microphones still
+receive their first sound by diffraction.
+
+```python
+near = MicArray.square((6.78, 7.6, 0.2))
+_, records = room.rir(
+    source, near, fs=16000, duration=0.1,
+    fmax=2000, lmax=6, return_arrivals=True,
+)
+print(room.line_of_sight(source, near.positions))
+print(records["corners"])
+```
+
+The visibility flags are `[False True False True]` and the corner counts are
+`[1 0 1 0]`. All four first paths are included. At the original position,
+shortening `lmax` to 5.16 m excludes the first and third microphones' paths.
+Those two rows have status `beyond_limit` and zero early peaks.
+
+With the original array and settings the recording lasts 100 ms, but the 6 m path limit leaves
 only 2.34 ms after the last microphone's first arrival. To compare the next
 10 ms at all four microphones, allow at least 3.43 m of travel at 343 m/s
 beyond the longest first path (5.20 m). With `lmax=8.7` the smallest `time_margin`
@@ -107,10 +126,13 @@ negative. At zero, a path exactly at `lmax` is allowed but an arrival exactly
 at `duration` falls outside the recording. The model can still omit paths
 within both limits.
 
-When `status` is `later`, compare `model_delay` with `delay` to see how much later
-the first model path arrives. For a route with five bends, try `shortest_fifth=True`
-in `Room` and check the same channels again. An `included` path tells you when
-sound can reach a microphone. Reflections and other paths can change both the
+When `status` is `later`, the model missed the shortest path. For a route with
+five bends, try `shortest_fifth=True` in `Room` and check the same channels again.
+
+If you analyse only the start of the recording, compare each `model_delay` with
+the end of **your analysis interval**. A path can arrive within the recording
+but too late for that interval. Band limiting can still leave a nonzero signal
+there. Even when the first path is present, other paths can change both the
 [level and the direction estimated from the signals](validation.md#arrival-coverage-and-level-error).
 
 ## Floor plan image
@@ -285,8 +307,14 @@ For a sweep in frequency blocks, `work["bin_cache_bytes"]` estimates the space
 needed for binned edge responses and their keys in the largest microphone batch.
 Use the same `channel_batch` and `dtype` for both calls. If the estimate exceeds
 `cache_bytes`, the solver can split the microphone batch to reuse the responses.
-Check `stats["channel_batches"]` for the actual batch count. A single microphone
-can still exceed the budget and require repeated integration.
+Check `stats["channel_batches"]` for the actual batch count.
+
+If a single microphone exceeds the cache budget, the solver can transform each
+batch of edge integrals across the frequency blocks before discarding it.
+The solver uses this method for eligible omnidirectional sweeps of up to 65,536 frequencies
+without a persistent cache. Otherwise, the solver may repeat integrations.
+`cache_bytes` limits retained data. The solver also needs space for the output
+and the current batch.
 
 To run a sweep in a new session, recreate the room, source and array from the
 quick start. Call `paths = room.prepare(source, array, lmax=6)` to find the paths
@@ -299,6 +327,23 @@ frequency bands can share them if the integration grid stays the same.
 across all channels by default. Set `cache_bytes` on each call to change this
 limit. Changing it clears the cache. Use `paths.clear_cache()` to free the
 entries and keep the paths. Saving the paths omits the cache.
+
+### Separate reflections and diffractions
+
+Use `paths.transfer(freqs, components=True)` to group the complex pressure by
+diffraction order. The `spec` array contains direct sound and specular reflections.
+The arrays `d1`, `d2` and higher orders include paths with that many diffractions,
+with or without reflections.
+
+To isolate the floor reflection in the [doorway](../README.md#quick-start), use
+`paths.transfer_by_order(freqs)`. Each key gives the number of diffractions and
+the reflection counts for walls, floor and ceiling. Each array has a row per
+microphone and a column per frequency. A missing order has no key. If only some
+microphones receive it, the other rows are zero.
+
+Add the complex pressures before taking the magnitude to preserve interference.
+The counts include explicit reflection points only. Reflection terms within a
+wedge coefficient do not add to the wall count. Both methods omit the diffuse tail.
 
 [PathView](../examples/path_view.py) saves geometry for plotting. Its NPZ file
 can reproduce a plan or cutaway but cannot be used for a frequency sweep.
@@ -719,6 +764,12 @@ ahead. These differences use the mean squared magnitude of the transfer
 function across all four microphones and frequencies from 250 to 1600 Hz
 in 25 Hz steps.
 
+Move the array across the middle of the same partition, from x = 6.19 m to
+x = 6.21 m. The shortest path to the centre switches ends. Its azimuth
+changes from −125° to −55°, yet two microphones on each side keep their
+original routes. Check `arrivals["azimuth"]` for each microphone before
+using the centre direction as a label for the recording.
+
 To sample array centres by geometry, pass `min_corners`, `max_corners` or
 `max_path_length` to `room.random_points`. For example, `min_corners=3` with
 `max_path_length=14` selects positions whose shortest route in the floor plan
@@ -820,6 +871,10 @@ batches, especially on CPUs with different types of cores.
 
 The PyTorch backend accepts `torch.float32` and `torch.float64`. If the selected kernel does not support
 the requested precision, PyTorch evaluates the integral. The kernel choice leaves the path search unchanged.
+On CPU and CUDA, the solver computes the propagation phase in double precision
+for direct sound, specular reflections and single and double UTD diffraction.
+It also uses double precision to shift the edge response back to its arrival time.
+The integral itself uses the requested precision.
 With `profile=True`, `stats["btm_blocks"]` and `stats["btm3_blocks"]` count the blocks
 evaluated by each kernel for the second- and third-order integrals, respectively. A third-order
 block covers a slice of the middle edge. The compiled kernels add each contribution to the
