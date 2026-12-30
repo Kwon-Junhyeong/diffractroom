@@ -9,6 +9,19 @@ from diffractroom import Room, diffraction
 torch = pytest.importorskip("torch")
 
 
+def test_delayed_pair_spectrum():
+    f = np.array([381.23, 1420.2, 4103.7, 7600.])
+    dt = 1. / 96000
+    t0 = torch.tensor([.027, .125], dtype=torch.float32)
+    ir = torch.tensor([[1., 0.], [1., 0.]], dtype=torch.float32)
+    bins = diffraction._PairBins(ir, t0, dt)
+    expected = np.exp(-2j * np.pi * f * t0.numpy()[:, None]).sum(axis=0) / np.sinc(f * dt) ** 2
+    for step in (1, 3, len(f)):
+        total = torch.zeros(len(f), dtype=torch.complex64)
+        diffraction._sweep_pairs(total, [(slice(0, 2), bins)], None, None, f, step, torch.float32, False)
+        np.testing.assert_allclose(total.numpy(), expected, atol=4e-7, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int32, torch.float16, torch.bfloat16, torch.complex64])
 def test_transfer_precision(dtype):
     room = Room(np.zeros((6, 6)), cell=1., device="cpu", use_numba=False)
