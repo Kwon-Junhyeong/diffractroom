@@ -5,6 +5,11 @@ At each microphone it sums the complex pressures from the paths, including floor
 `Room.transfer` returns this sum at the requested frequencies. `Room.rir` transforms it into a
 band-limited impulse response and can add a diffuse tail.
 
+Use caution near a row of closely spaced obstacles. Even with a clear direct
+path, the diffracted waves can interfere with it. At wavelengths comparable
+to the obstacle spacing, increasing the diffraction order alone may leave
+large errors in the predicted pressure.
+
 All pressures refer to the free field at 1 m. With the time convention $e^{j\omega t}$, a direct path
 of length $L$ has transfer function $G(f) = e^{-jkL}/L$, where $k = 2\pi f/c$.
 Each room uses a uniform sound speed $c$ (`sound_speed`, default 343 m/s). It sets the
@@ -123,10 +128,12 @@ coefficient and does not add paths over furniture to the floor-plan model.
 
 ## Paths
 
-All legs are straight in the plan once unfolded by the image method (Allen and Berkley 1979; Borish 1984). The image
-tree of a point is pruned: each image must lie behind its wall, within the maximum path length, and the wall must
-meet the beam of the previous image through the part of the previous wall it can see. Every candidate is traced back
-and its pieces checked for line of sight.
+Unfolding the reflections by the image method makes each leg straight in plan
+(Allen and Berkley 1979, Borish 1984). Each image must lie behind its wall and
+within the path length limit. The visible part of a wall bounds the beam from
+its image to the next wall. If the beam touches just one endpoint, the search
+keeps that point so a path can reflect at two successive wall ends. The solver
+traces each candidate back and checks every segment for line of sight.
 
 For a source $S$, receiver $R$ and path length limit $L$, a corner $C$ can contribute
 only if the horizontal distances satisfy $|S-C|+|C-R|\leq L$. For a two-edge path,
@@ -193,8 +200,12 @@ in $D$. It computes $R$ from the plane-wave reflection coefficient at each
 face, using the mean of the incoming and outgoing incidence cosines weighted
 by leg length. The face weights and shadow-boundary taper also apply to $R$.
 
-A reflection at the end of a wall, and a leg through a corner, count with weight 1/2 when the line passes within 10⁻⁷
-m of the wall end or corner; farther on the solid side the leg is blocked. Such a path lies on a shadow or reflection
+The solver obtains incidence angles from the unfolded direction and the wall
+normals. This avoids dividing by the distance between two nearly coincident
+reflection points.
+
+A reflection at the end of a wall and a leg through a corner count with weight 1/2 when the line passes within 10⁻⁷
+m of the wall end or corner. Farther on the solid side the leg is blocked. Such a path lies on a shadow or reflection
 boundary, where the geometrical field is half its value, and the diffraction term supplies the rest. In a concave
 corner, which does not diffract, a line through the corner keeps one of the two orders of its walls, as a line beside
 the corner does.
