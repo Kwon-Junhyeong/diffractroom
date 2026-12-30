@@ -606,6 +606,19 @@ def _pair_product(first, second, scale):
         yield rows, (right if scale is None else right * scale(rows)) * left
 
 
+def _edge_frequencies(f, dt, device):
+    torch = require_torch()
+    # Restore the delay from the original frequencies, even for single-precision time bins.
+    precision = torch.float64 if torch.device(device).type in ("cpu", "cuda") else dt
+    freq = torch.tensor(np.ascontiguousarray(f, float), dtype=precision, device=device)
+    return freq.to(dt), -2j * math.pi * freq
+
+
+def _shift_bins(G, exponent, t0, sinc2):
+    phase = (exponent[None, :] * t0[:, None]).exp_()
+    return G.mul_(phase.to(G.dtype)).div_(sinc2)
+
+
 class _PairBins:
     def __init__(self, ir, t0, dtb):
         self.ir = ir
@@ -615,26 +628,25 @@ class _PairBins:
     def __getitem__(self, rows):
         return _PairBins(self.ir[rows], self.t0[rows], self.dtb)
 
-    def transform(self, f, ft, native):
+    def transform(self, f, ft, exponent, native):
         torch = require_torch()
         t = torch.arange(self.ir.shape[1], device=ft.device, dtype=ft.dtype) * self.dtb
         E = _phases(ft, t, f, self.dtb, real_trig=native and ft.dtype == torch.float64 and ft.device.type == "cpu")
         gain = torch.tensor(np.sinc(np.asarray(f, float) * self.dtb) ** 2, device=ft.device, dtype=ft.dtype)
         G = _transform(self.ir, ft, t, E)
-        return G.mul_((-2j * math.pi * ft[None, :] * self.t0[:, None]).exp_()).div_(gain)
+        return _shift_bins(G, exponent, self.t0, gain)
 
 
 def _sweep_pairs(total, first, second, factor, f, step, dt, native):
     """Finish all frequency blocks for each row of edge integrals before releasing its time bins."""
-    torch = require_torch()
-    ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=total.device)
+    ft, exponent = _edge_frequencies(f, dt, total.device)
     bands = [slice(i, i + step) for i in range(0, len(f), step) if f[i:i + step].max() >= 1.]
     joined = ((sl, row, None) for sl, row in first) if second is None else _pair_spans(first, second)
     for rows, left, right in joined:
         for band in bands:
-            a = left.transform(f[band], ft[band], native)
+            a = left.transform(f[band], ft[band], exponent[band], native)
             if right is not None:
-                b = right.transform(f[band], ft[band], native)
+                b = right.transform(f[band], ft[band], exponent[band], native)
                 a = (b if factor is None else b * factor(rows, band)) * a
             elif factor is not None:
                 a = factor(rows, band) * a
@@ -959,7 +971,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
         N = math.ceil((end - u0) / dz)
     else:
         if not raw:
-            ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
+            ft, exponent = _edge_frequencies(f, dt, device)
             tl = dtb * torch.arange(nloc, dtype=dt, device=device)
             E = _phases(ft, tl, f, dtb, real_trig=kernel is not None and dt == torch.float64 and ft.device.type == "cpu")
             sinc2 = torch.tensor(np.sinc(np.asarray(f, float) * dtb) ** 2, dtype=dt, device=device)
@@ -984,7 +996,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
                         for ir in batch.split(limit):
                             sl = slice(start, start + len(ir))
                             G = _transform(ir, ft, tl, E)
-                            G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
+                            _shift_bins(G, exponent, t0t[sl], sinc2)
                             yield sl, G
                             start = sl.stop
                     return
@@ -1136,7 +1148,7 @@ def _btm2_items(items, f, span, device, dt, lcut, ppw, chunk, kernel=None, cache
             if G is None:
                 G = torch.zeros((n, len(ft)), dtype=ct, device=device)
             else:
-                G.mul_((-2j * math.pi * ft[None, :] * t0t[s0:s0 + n, None]).exp_()).div_(sinc2)
+                _shift_bins(G, exponent, t0t[s0:s0 + n], sinc2)
             yield slice(s0, s0 + n), G
     if packed is not None:
         cache.put(batch_key, packed, saved_blocks)
@@ -1342,7 +1354,7 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
         return
     dz, dtb, u, tap = _edge_grid(peak, span, ppw, dt, device, sound_speed)
     t0, nloc = _bin_layout(it, 3, span, dtb, lcut, sound_speed, dt)
-    ft = torch.tensor(np.ascontiguousarray(f, float), dtype=dt, device=device)
+    ft, exponent = _edge_frequencies(f, dt, device)
     tl = dtb * torch.arange(nloc, dtype=dt, device=device)
     if dt != (torch.float32 if u.is_cuda else torch.float64):
         kernel = None
@@ -1361,7 +1373,7 @@ def _btm3_items(items, f, span, device, dt, lcut, ppw, group=64, cache=None, sou
             if cache is not None:
                 cache.put(key, ir)
         G = _transform(ir, ft, tl, E)
-        G.mul_((-2j * math.pi * ft[None, :] * t0t[sl, None]).exp_()).div_(sinc2)
+        _shift_bins(G, exponent, t0t[sl], sinc2)
         yield sl, G
 
 
