@@ -13,6 +13,18 @@ The saved results in `results/` are from version 0.1.0.
 | [`ablation.py`](ablation.py) | Compare early sound levels and silent array counts with different diffraction orders. See [recorded results](results/ablation.json). |
 | [`ssl_data.py`](ssl_data.py) | Generate four-channel signals and labels for source direction, first arrival and visibility. |
 
+## Source localization
+
+In `ssl_data.npz`, `los`, `kind`, `modelled` and both azimuths describe the array centre.
+`az_first` points along the shortest path towards its last bend or the visible source.
+`az_direct` points straight at the source. Both angles come from the geometry.
+A direction estimated from the signals can differ from either angle.
+At a doorway, individual microphones can have different lines of sight.
+For signal `x[i, j]`, check `mic_los[i, j]` and the [arrival record](../docs/guide.md#arrival-records)
+`arrivals[i, j]`. Its peaks refer to the impulse response before convolution and added noise.
+The peak ratio alone cannot tell you how reliable a direction estimate will be.
+The microphone position in metres is `centre[i] + mic_offsets[j]`.
+
 ## Moving sources and arrays
 
 `Auralizer` takes one signal per source and returns one row per microphone from `step`.
