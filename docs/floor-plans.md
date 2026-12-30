@@ -68,6 +68,8 @@ To check whether the direct path clears a partition, call
 `mesh_first_hit(vertices, faces, source, microphones)` on the original mesh. It returns
 the distance from the source and the face index for each microphone, or `(inf, -1)`
 for a clear path. This check works at different heights and leaves the room model unchanged.
+Pass all microphone positions in one call. For large batches, the function builds a
+tree of bounding boxes once and tests only the triangles a segment might touch.
 
 ## Grid resolution
 
@@ -113,6 +115,10 @@ throughout playback. A path between two positions may go around a wall. Use
 It returns the minimum clearance in metres for each segment, with a separate column for each
 microphone in a moving array. Zero marks contact, a crossing or an invalid position.
 For an array with a known radius, compare the centre's clearance with that radius.
+
+Use the original occupancy map for sound propagation. A navigation map that widens
+obstacles to fit the robot can narrow a doorway or close it entirely. Compare
+`room.route_clearance(positions)` with the robot radius on the original map.
 
 To preserve a route on a ROS map, pass the ordered (x, y) positions to `keep_route`
 or use `--keep-route X0 Y0 X1 Y1 ...`. For a moving source and a moving array,
