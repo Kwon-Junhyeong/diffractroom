@@ -104,23 +104,23 @@ are silent and `arrivals["status"]` reports `beyond_limit` for each one.
 The [channel records](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#arrival-records)
 also tell you when a channel contains only the diffuse tail.
 
-To check which paths reach the four microphones, reuse `paths` at four frequencies in Hz.
-`spec` includes direct sound and specular reflections. The components `d1` through `d4`
-group paths by the number of diffraction events.
+At the first microphone, the sound that diffracts twice at the door arrives
+along two paths. One also reflects off the floor. Compare the pressure with
+and without that reflection at 250 Hz and 2 kHz. `PathOrder` counts diffractions,
+then reflections from walls, the floor and the ceiling.
 
 ```python
-freqs = [250, 500, 1000, 2000]
-parts = paths.transfer(
-    freqs, components=True,
-)
-for kind, pressure in parts.items():
-    active = np.any(pressure, axis=1)
-    if active.any():
-        print(kind, active.sum())
+from diffractroom import PathOrder
+
+orders = paths.transfer_by_order([250, 2000])
+door = orders[PathOrder(2, 0, 0, 0)][0]
+floor = orders[PathOrder(2, 0, 1, 0)][0]
+change_db = 20 * np.log10(np.abs((door + floor) / door))
+print(change_db.round(1))
 ```
 
-The output is `d2 4`. Within the 6 m limit, all four microphones receive a second-order
-diffracted signal. No other component contributes at these frequencies.
+The floor reflection raises the level by 4.3 dB at 250 Hz and lowers it by 3.0 dB
+at 2 kHz. Its extra travel time changes the phase difference between the two arrivals.
 The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#analyse-the-response)
 shows how to inspect individual paths. You can also give each microphone a
 [directional response](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#directivity)
