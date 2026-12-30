@@ -12,11 +12,21 @@ third digit does not.
   path coverage and separate peaks for the early response and diffuse tail at each microphone.
 - Check how much time remains after the first arrival with `time_margin` in the channel records or `Room.first_arrivals`.
 - Save the same data alongside impulse response WAV files with `--arrival-csv`.
+- Group complex pressures by diffraction and reflection order with `PreparedPaths.transfer_by_order`.
+- Save visibility and arrival records for each microphone in the source localization example.
 
 ### Changed
 
 - Limit reflection searches between diffraction edges to the remaining path length and reuse links between corners.
 - Compute successive pairs of diffraction edges in blocks to reduce peak memory for fourth-order paths.
+- Reuse edge integrals across frequency blocks and speed up CPU frequency transforms.
+- Group triangles by location for batched `mesh_first_hit` queries.
+
+### Fixed
+
+- Include paths that reflect at consecutive wall ends.
+- Compute incidence angles from image sources when a reflection lies near a corner.
+- Reduce phase errors in single-precision calculations of long paths and delayed edge responses.
 
 ## 0.9.0 - 2026-12-29
 
