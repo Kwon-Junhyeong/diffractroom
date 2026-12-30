@@ -14,6 +14,7 @@ third digit does not.
 - Save the same data alongside impulse response WAV files with `--arrival-csv`.
 - Group complex pressures by diffraction and reflection order with `PreparedPaths.transfer_by_order`.
 - Save visibility and arrival records for each microphone in the source localization example.
+- Trace paths through two doorways in the Swiss Dwellings example. Six floor plans are included in the source distribution.
 
 ### Changed
 

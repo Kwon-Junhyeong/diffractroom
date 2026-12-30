@@ -13,7 +13,118 @@ The saved results in `results/` are from version 0.1.0.
 | [`ablation.py`](ablation.py) | Compare early sound levels and silent array counts with different diffraction orders. See [recorded results](results/ablation.json). |
 | [`ssl_data.py`](ssl_data.py) | Generate four-channel signals and labels for source direction, first arrival and visibility. |
 
+## Swiss apartments
+
+In the bottom-right apartment in the [gallery](../README.md), the shortest path
+from the source to the microphone passes through two doorways. It bends twice
+at each door jamb.
+
+Install diffractroom with PNG support.
+
+```bash
+pip install "diffractroom[maps]>=0.10.0"
+```
+
+Download [11632.png](dwellings/11632.png) separately and start Python in the
+folder containing the image. In a copy of the repository, use `examples/dwellings/`.
+Each pixel represents 10 cm, so keep the original image size.
+
+### A microphone behind two doorways
+
+```python
+import numpy as np
+from diffractroom import Room
+
+room = Room.from_image(
+    "11632.png", cell=0.1, height=2.5, xi=18,
+    max_reflections=1, diffraction_reflections=1,
+    match_reflection_order=True, third_order_reflections=0,
+    third_order_pairs="relative", floor_ceiling_order=None,
+)
+source = (6.55, 2.65, 1.45)
+mic = (1.25, 3.05, 1.2)
+first = room.first_arrival(source, mic, lmax=20, return_path=True)
+print(first["kind"], round(first["delay"] * 1000, 2))
+
+freq = np.arange(10, 751, 10)
+parts = room.transfer(source, [mic], freq, lmax=20, components=True)
+print([name for name, pressure in parts.items() if np.any(pressure)])
+```
+
+The first line prints `d4 24.87`. The second lists `d2`, `d3` and `d4`.
+Paths with fewer bends also reach the microphone, but they travel farther.
+Inspect `first["points"]` to see the four corners on the shortest path.
+
+### Pressure in the gallery
+
+To reconstruct the pulse at this microphone, sum the complex pressures before
+converting them to the time domain. The spectrum peaks at 380 Hz.
+The 10 Hz frequency spacing gives a 100 ms period. We place the pulse centre
+8 ms into that period to leave room for the start of the pulse.
+
+```python
+weight = np.sin(np.pi * freq / 760) ** 4
+spectrum = np.zeros(201, dtype=complex)
+spectrum[1:76] = sum(parts.values())[0] * weight * np.exp(-2j * np.pi * freq * 0.008)
+pressure = np.fft.irfft(spectrum) * 400 / (2 * weight.sum())
+time = np.arange(400) / 4000 - 0.008
+```
+
+The gallery uses diffractroom 0.10.0 and the same settings in all six apartments.
+Each frame shows the pressure 1.2 m above the floor on a 10 cm grid. The still
+image shows all six apartments at 20 ms, which corresponds to `pressure[112]`.
+The reference is the peak of the same pulse at 1 m in free space.
+The colour scale keeps the sign and compresses the magnitude equally in all six rooms.
+We allowed one wall reflection on paths with zero, one or two diffractions.
+Paths with three or four diffractions have no reflections in this example.
+The calculation omits floor and ceiling reflections and the diffuse tail.
+Use [row batches](../docs/guide.md#maps-by-diffraction-order) to evaluate larger grids.
+
+### Floor plans and source positions
+
+The table follows the three-column gallery from left to right. In the two-column
+gallery the first two apartments swap places. The gallery rotates apartment
+64137 by 90 degrees counterclockwise. The coordinates refer to the PNGs as
+downloaded, with the origin at the lower left. Black pixels are solid and
+white pixels are open.
+
+| Apartment | Source (x, y, z) in metres |
+| --- | --- |
+| [130152](dwellings/130152.png) | 4.25, 4.85, 1.45 |
+| [53095](dwellings/53095.png) | 9.75, 7.65, 1.45 |
+| [135432](dwellings/135432.png) | 2.85, 2.25, 1.45 |
+| [37770](dwellings/37770.png) | 7.35, 2.95, 1.45 |
+| [64137](dwellings/64137.png) | 3.25, 2.65, 1.45 |
+| [11632](dwellings/11632.png) | 6.55, 2.65, 1.45 |
+
+### Plan credits
+
+We adapted the apartment masks and the layout in the [robot animation](../README.md#moving-microphones)
+from [Swiss Dwellings v3.0.0](https://doi.org/10.5281/zenodo.7788422) by Matthias Standfest,
+Michael Franzen, Yvonne Schröder, Luis Gonzalez Medina, Yarilo Villanueva Hernandez,
+Jan Hendrik Buck, Yen-Ling Tan, Milena Niedzwiecka and Rachele Colmegna.
+The layouts are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+We aligned each plan to its main walls, opened interior doors and closed exterior doors
+and windows. In the robot scene we joined adjoining floor areas across a gap in the
+outlines where the building plan shows no wall.
+The simulations omit furniture. The sound fields and robot trajectory are simulated.
+
 ## Source localization
+
+In the [robot animation](../README.md#moving-microphones), the four microphones form a
+6.67 cm square, 55 cm above the floor. The array moves and turns with the robot.
+We calculated a separate set of four impulse responses at each of 130 positions.
+The black arrow points to the source. The blue arrow comes from the simulated responses.
+It shows the direction that best explains the phase differences across all six pairs
+of microphones from 300 to 1500 Hz. The robot body does not scatter sound in this model.
+
+At the start, the source is at 45° and the shortest path approaches from 152°,
+measured counterclockwise from the positive x axis. The array estimates 157°.
+Even after the robot passes the doorway, reflections can still shift the estimate.
+
+Run [`moving_array.py`](moving_array.py) to try the same direction estimator,
+steered response power with phase transform (SRP-PHAT), in a simpler two-room scene.
+It uses a noise source and a wider frequency band.
 
 In `ssl_data.npz`, `los`, `kind`, `modelled` and both azimuths describe the array centre.
 `az_first` points along the shortest path towards its last bend or the visible source.

@@ -26,6 +26,12 @@ Set `yaw` to the angle of the image's bottom edge, measured counterclockwise fro
 positive x axis in radians. Supply source and microphone positions in building coordinates.
 The command line accepts `--origin X Y` and `--yaw RAD` for images. ROS maps supply both in YAML.
 
+If you build the mask from room outlines, check shared boundaries against the walls
+and doors in the original drawing. Even a gap narrower than a pixel can cross a line of
+pixel centres and create a solid partition. Preserve real walls and join the outlines
+only where the drawing shows one continuous space. The [Swiss apartments](../examples/README.md#swiss-apartments)
+include six masks and the coordinates used for each source.
+
 ## Wall segments and meshes
 
 For wall segments, `Room.from_segments(segments, yaw="auto")` aligns the grid with the
@@ -61,7 +67,8 @@ their original width and represents the 1.72 m opening as 1.70 m. With
 `conservative=True` the same openings measure 1.45 m and 1.65 m. These widths
 refer to clear paths perpendicular to the walls, without door leaves or frames.
 
-Model and sections adapted from [Nuno Abreu et al., *Indoor point cloud dataset for BIM related applications*](https://doi.org/10.5281/zenodo.7948116)
+The scan, model and wall sections in this guide and the [README](../README.md#use-your-own-floor-plan)
+are adapted from [Nuno Abreu et al., *Indoor point cloud dataset for BIM related applications*](https://doi.org/10.5281/zenodo.7948116)
 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
 To check whether the direct path clears a partition, call

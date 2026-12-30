@@ -128,6 +128,19 @@ coefficient and does not add paths over furniture to the floor-plan model.
 
 ## Paths
 
+The earliest path can pass more than one edge, even in a single doorway. In these four
+rooms, `first_arrival` returns `d1` through `d4` according to the number of edges along
+the orange path.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="fig/diffraction_paths_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="fig/diffraction_paths_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="fig/diffraction_paths_dark.png">
+    <img alt="Four first arrivals around a corner, through one doorway, through two doorways and around staggered walls. The paths encounter one to four edges." src="fig/diffraction_paths.png" width="850">
+  </picture>
+</p>
+
 Unfolding the reflections by the image method makes each leg straight in plan
 (Allen and Berkley 1979, Borish 1984). Each image must lie behind its wall and
 within the path length limit. The visible part of a wall bounds the beam from

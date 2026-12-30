@@ -3,7 +3,10 @@
   <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffractroom_dark.png#gh-dark-mode-only" width="438" alt="diffractroom">
 </h1>
 
-<p align="center">Compute room impulse responses from floor plans in Python, including diffraction at doorways and corners.</p>
+<p align="center">
+  Compute room impulse responses from 2D floor plans in Python.<br>
+  Model diffraction when a wall blocks the direct path to a microphone array.
+</p>
 
 <p align="center">
   <a href="#install">Install</a> &emsp;
@@ -16,78 +19,54 @@
 
 <p align="center">
   <picture>
+    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms_mobile_dark.webp">
+    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms_mobile.webp">
     <source media="(prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms_dark.webp">
     <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms.webp">
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms_mobile.png">
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms_dark.png">
-    <img alt="Image Source Method (ISM) on the left and diffractroom on the right. A pulse leaves a person in the left room. On the left it breaks into fragments behind the first door. On the right it spreads through both doorways into the far room." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms.png" width="850">
+    <img alt="Image Source Method (ISM) and diffractroom in the same three rooms. In the ISM view, fragments of a wave reach the second room. With diffractroom the wave spreads through both doors into the third room." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/rooms.png" width="850">
   </picture>
 </p>
 
-The same pulse starts in the left room in both simulations. The Image Source Method (ISM)
-models direct sound and specular reflections. In diffractroom, sound also diffracts at
-the edges of both doorways, so the wave spreads across the upper-right room.
-Orange and blue show positive and negative sound pressure, respectively.
+Both simulations start with the same pulse in the left room. The Image Source Method (ISM)
+follows direct sound and specular reflections. In diffractroom, sound also diffracts
+around the door jambs and reaches more of the far room. Orange and blue show positive
+and negative sound pressure.
+[Compare diffraction orders in this room](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#doorway-maps).
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/homes_mobile.webp">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/homes.webp">
+    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/homes_mobile.png">
+    <img alt="Six apartments at the same scale. A pulse from each person spreads through open doors into adjoining rooms." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/homes.png" width="850">
+  </picture>
+</p>
+
+Each person marks a sound source in one of six apartments from
+[Swiss Dwellings](https://doi.org/10.5281/zenodo.7788422). All six sources emit
+the same pulse simultaneously.
+Save the [bottom-right floor plan](https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/examples/dwellings/11632.png)
+as `11632.png` and [trace the shortest path through two doorways](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md#swiss-apartments).
 
 ## Install
 
-Install diffractroom from [PyPI](https://pypi.org/project/diffractroom/) with Python 3.10 or later.
+The quick start requires Python 3.10+ and [diffractroom](https://pypi.org/project/diffractroom/) 0.10.0+.
 
 ```bash
-pip install diffractroom
+pip install -U diffractroom
 ```
 
-`Room` uses CUDA when available. Pass `device="cpu"` to run on the CPU.
+`Room` uses CUDA when available. Pass `device="cpu"` to use the CPU.
 See [installation options](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#installation-options)
-for PNG input, plotting and optional kernels.
+for image input, plotting and faster integration kernels.
 
 ## Quick start
 
-A wall blocks the direct path from a source to four microphones arranged in a square.
-The grid uses 0.2 m cells. A `1` marks a wall and a `0` marks free space. Five empty cells
-form a 1 m doorway. Source and microphone positions are `(x, y, z)` in metres.
-
-The output lasts 100 ms (`duration=0.1`), but the example keeps only paths up to 6 m long
-(`lmax=6`). At 343 m/s, these paths arrive within 17.5 ms. The upper frequency limit
-(`fmax`) is 2 kHz. All surfaces have the same
-[normalized impedance](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
-(`xi=18`), equivalent to a random-incidence absorption coefficient of about 0.32.
-
-```python
-import numpy as np
-from diffractroom import MicArray, Room
-
-grid = np.ones((62, 62), dtype=np.uint8)
-grid[1:-1, 1:-1] = 0
-grid[30, 1:28] = grid[30, 33:-1] = 1
-
-room = Room(
-    grid, cell=0.2, height=2.5, xi=18,
-)
-source = (4.5, 4.5, 1.4)
-array = MicArray.square((3.0, 7.6, 0.2))
-
-h, paths, arrivals = room.rir(
-    source, array, fs=16000, duration=0.1,
-    fmax=2000, lmax=6,
-    return_paths=True, return_arrivals=True,
-)
-arrival = room.first_arrival(
-    source, array.centre_xyz,
-    lmax=6, return_path=True,
-)
-if arrival is None:
-    print("No path through the room")
-elif not arrival["modelled"]:
-    print("First path outside the model")
-else:
-    ms = 1000 * arrival["delay"]
-    kind = arrival["kind"]
-    print(h.shape, kind, round(ms, 2))
-```
-
-The output is `(4, 1600) d2 15.03`. Each row of `h` contains one microphone's impulse
-response, sampled at 16 kHz. The first sound reaches the **array centre**
-after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door jamb.
+A wall blocks the direct path from the source to all four microphones. The shortest
+path to the centre of the array bends around both edges of the left door jamb.
 
 <p align="center">
   <picture>
@@ -98,208 +77,147 @@ after 15.03 ms. The path bends twice (`d2`), once at each edge of the same door 
   </picture>
 </p>
 
-The microphones have slightly different arrival times. `arrivals["delay"]` gives them
-in seconds, in the same order as the rows of `h`. With `lmax=5`, all four channels
-are silent and `arrivals["status"]` reports `beyond_limit` for each one.
-The [channel records](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#arrival-records)
-also tell you when a channel contains only the diffuse tail.
-
-At the first microphone, the sound that diffracts twice at the door arrives
-along two paths. One also reflects off the floor. Compare the pressure with
-and without that reflection at 250 Hz and 2 kHz. `PathOrder` counts diffractions,
-then reflections from walls, the floor and the ceiling.
+Each grid cell is 20 cm wide. In `grid[30]`, five open cells (`0`) form a one-metre
+doorway in the wall (`1`). Positions and ceiling height are in metres.
+`xi` sets the [surface impedance](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances).
 
 ```python
-from diffractroom import PathOrder
+import numpy as np
+from diffractroom import (
+    MicArray, Room,
+)
 
-orders = paths.transfer_by_order([250, 2000])
-door = orders[PathOrder(2, 0, 0, 0)][0]
-floor = orders[PathOrder(2, 0, 1, 0)][0]
-change_db = 20 * np.log10(np.abs((door + floor) / door))
-print(change_db.round(1))
+grid = np.ones((62, 62), int)
+grid[1:-1, 1:-1] = 0
+grid[30, 1:28] = 1
+grid[30, 33:-1] = 1
+
+room = Room(
+    grid, cell=0.2,
+    height=2.5, xi=18,
+)
+source = (4.5, 4.5, 1.4)
+array = MicArray.square(
+    (3.0, 7.6, 0.2)
+)
+
+result = room.rir(
+    source, array,
+    fs=16000, duration=0.1,
+    fmax=2000, lmax=6,
+    return_paths=True,
+    return_arrivals=True,
+)
+h, paths, arrivals = result
+print(h.shape)
 ```
 
-The floor reflection raises the level by 4.3 dB at 250 Hz and lowers it by 3.0 dB
-at 2 kHz. Its extra travel time changes the phase difference between the two arrivals.
-The [user guide](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#analyse-the-response)
-shows how to inspect individual paths. You can also give each microphone a
-[directional response](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#directivity)
-and compare several orientations at the same position. Directivity applies to early paths
-only. Check the
-[orientation](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#microphone-orientation)
-on site
-before choosing a microphone placement.
+The output is `(4, 1600)`. Each row of `h` holds one microphone's impulse response,
+sampled at 16 kHz for 100 ms. For each microphone, `arrivals["delay"]` gives the
+travel time along the shortest path in seconds. The drawing uses the centre of
+the array as a reference point. To trace that path, run the following.
 
-### Shortest paths
+```python
+arrival = room.first_arrival(
+    source, array.centre_xyz,
+    lmax=6, return_path=True,
+)
+kind = arrival["kind"]
+ms = 1000 * arrival["delay"]
+print(kind, f"{ms:.2f} ms")
+```
 
-Add [`shortest_only=True`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#shortest-paths)
-to `Room(...)` above to follow one shortest route per microphone on the floor plan.
-Keep the `room.rir(...)` call unchanged. To exclude floor and ceiling reflections
-as well, set `floor_ceiling_order=None` in `Room(...)`.
+The result is `d2 15.03 ms`. Sound diffracts twice (`d2`), once at each edge of
+the jamb, and reaches the array centre after 15.03 ms. The 6 m path limit
+(`lmax=6`) leaves just 2.34 ms for later arrivals at the last microphone
+to receive sound.
+[Choose a path limit for your time window](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#arrival-records)
+and check [how later paths affect level and direction](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#arrival-coverage-and-level-error).
 
-Check `room.first_arrivals(source, array, duration=0.1, lmax=6)` for missing paths.
-Use the default search to compare microphone locations by level. Even when every
-channel reports `included`, sound from the other end of a wall can reverse the ranking.
+At the first microphone, two paths bend around the same door jamb. One also reflects
+off the floor. Use `paths` to [isolate the floor reflection](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#separate-the-floor-reflection).
+Adding it raises the level by 4.3 dB at 250 Hz and lowers it by 3.0 dB at 2 kHz.
 
 ## Use your own floor plan
 
-Install `diffractroom[maps]` for PNG input.
-Download [plan.png](https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/examples/plan.png)
-or use your own wall mask. Black pixels mark walls. The example spans 9.2 m from left to right.
-[Reproduce the three responses](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#floor-plan-image)
-with the source and microphone coordinates in metres from the lower-left corner.
-
-In this plan, walls block the direct path to all three microphones. The numbered traces
-show how the arrival time and amplitude vary by position.
-
-<p align="center">
-  <picture>
-    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/plan_to_response_mobile_dark.png">
-    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/plan_to_response_mobile.png">
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/plan_to_response_dark.png">
-    <img alt="A floor plan becomes a room with three microphones. The three numbered impulse responses correspond to the microphone positions." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/plan_to_response.png" width="850">
-  </picture>
-</p>
-
-In `room.rir(source, mics)`, each row of `mics` gives the `(x, y, z)` coordinates of one microphone.
-The response for that microphone occupies the same row in the output.
-You can set the
-[surface impedances](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#surface-impedances)
-of individual walls, the floor and the ceiling.
-
-- For a **PNG or PGM** wall mask, pass the image width or pixel size in metres to `Room.from_image`.
-- For a **Robot Operating System (ROS) map**, `Room.from_ros_map` reads the resolution and origin from the YAML file.
-- For **wall centre lines**, pass endpoints and wall thickness in metres to `Room.from_segments`.
-- For a **3D mesh**, pass the outlines from `slice_mesh` to `Room.from_wall_outlines`.
-
-Room walls extend from floor to ceiling. To study a single thin barrier in free
-space or on a rigid floor, use
-[`screen_transfer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#freestanding-screens)
-separately. It excludes reflections from room walls and the ceiling.
-
-### Porto laboratory
-
-When slicing a building model, choose a height that cuts through the doorways. The
-[Porto example](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/floor-plans.md#wall-segments-and-meshes)
-shows how the same building produces different plans at two heights.
+Load a [wall mask](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#floor-plan-image) with
+`Room.from_image`, or cut a horizontal section through a
+[building model](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/floor-plans.md#wall-segments-and-meshes).
+The solver extends the walls in that section from the floor to the ceiling.
 
 <p align="center">
   <picture>
     <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/porto_mobile_dark.png">
     <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/porto_mobile.png">
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/porto_dark.png">
-    <img alt="A furnished model of the Porto laboratory and a plan cut at 1.4 m, with curves of equal first arrival time that start at a person in the lower left room and bend through the doorways." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/porto.png" width="850">
+    <img alt="The Porto laboratory scan and building model, a horizontal cut through the doors, and contours of equal first arrival time." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/porto.png" width="850">
   </picture>
 </p>
 
-The simulation uses a horizontal slice at 1.4 m, with open doors, closed windows and no furniture.
-Each curve joins positions where sound from the person at the lower left first arrives at the same time.
-Successive curves are 5 ms apart.
-Building model adapted from Nuno Abreu et al.,
-[*Indoor point cloud dataset for BIM related applications*](https://doi.org/10.5281/zenodo.7948116)
-([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+For the Porto laboratory, we used the scan to check the building model and cut the
+model at 1.4 m. At 2.5 m the cut would pass above all six doors and close the openings
+in the plan. We left the doors open, closed the windows and omitted furniture.
+Each orange contour connects positions where sound from the person first arrives
+at the same time. Adjacent contours are 5 ms apart.
 
-## Contributions by diffraction order
-
-The earliest path can pass more than one edge, even in a single doorway. In these four
-rooms, `first_arrival` returns `d1` through `d4` according to the number of edges along
-the orange path.
+## Moving microphones
 
 <p align="center">
   <picture>
-    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_paths_mobile_dark.png">
-    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_paths_mobile.png">
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_paths_dark.png">
-    <img alt="Four first arrivals around a corner, through one doorway, through two doorways and around staggered walls. The paths encounter one to four edges." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_paths.png" width="850">
+    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot_mobile_dark.webp">
+    <source media="(max-width: 640px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot_mobile.webp">
+    <source media="(prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot_dark.webp">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot.webp">
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot_dark.png">
+    <img alt="A robot carries four microphones toward a doorway. At first the estimated bearing points toward the door on the left while the source is on the right." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/robot.png" width="820">
   </picture>
 </p>
 
-The [maps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#doorway-maps)
-show simulated levels in the opening scene from 250 Hz to 1.6 kHz, relative to direct sound at 1 m.
-On a 5 cm grid in the upper-right room, 15% of positions exceed −60 dB with ISM, 85% with
-first-order diffraction included and 100% with both first- and second-order diffraction.
+The source is on the right (black arrow), but the shortest path (orange)
+initially runs through the doorway on the left. The robot estimates the
+direction of arrival from four simulated microphone signals. At first,
+the estimate (blue arrow) points toward the doorway. As the robot clears the
+wall, direct sound reaches the array and the estimate shifts toward the source.
+
+[Estimate direction from a moving array](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md#source-localization)
+or use [`Auralizer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#moving-sources-and-microphones)
+to render a recording along a route. For a fixed setup, `room.render(source, array, signal, fs)`
+turns a mono recording into one signal per microphone.
+
+## Comparison with measurements
 
 <p align="center">
   <picture>
-    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_orders_mobile_dark.png">
-    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_orders_mobile.png">
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_orders_dark.png">
-    <img alt="Three maps show the sound level with ISM and with first- and second-order diffraction. Two close-ups show where adding third- and fourth-order paths lowers the level in blue or raises it in orange." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/diffraction_orders.png" width="850">
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/hallway_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/hallway_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/hallway_dark.png">
+    <img alt="A microphone moves five metres from a meeting room into a hallway. Measured and simulated early sound levels fall as the wall blocks the loudspeaker." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/hallway.png" width="710">
   </picture>
 </p>
 
-The two close-ups show the change in the upper-right room relative to the previous order.
-The new paths can reinforce other arrivals (orange) or partly cancel them (blue).
-In the [0.7.0 maps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#doorway-maps),
-the median absolute change is 1.4 dB for third order and 0.4 dB for fourth order.
-Use [OrderMaps](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#maps-by-diffraction-order)
-to plot the same quantities on your own floor plan. For a large map,
-`room.iter_transfer_grid` gives you one row at a time.
+A microphone moved from a meeting room into a hallway at Aalto University.
+The loudspeaker stayed in the room. A wall blocked the direct path at 47
+microphone positions, including the one shown at 4 m.
 
-### Measurements in an office and kitchen
+Both simulations included paths up to 4.5 m longer than the shortest route
+to each position. Within that limit, ISM alone produced no response at 41 of
+the 47 positions. With diffraction, diffractroom produced a response at all 47.
+The median absolute error in early sound level across those positions was **1.32 dB**.
 
-We tested the `fast` preset in diffractroom 0.4.0 against recordings in two connected rooms.
-We calibrated the level where the source was in sight and compared
-[early sound levels](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#measurements)
-where a wall blocked the direct path. The median absolute error was 0.76 dB
-from the office to the kitchen and 3.38 dB from the kitchen to the office.
-The recordings were aligned to the first arrival,
-so this comparison cannot establish absolute travel times.
-
-## Recordings and moving sources
-
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/walk_dark.webp">
-    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/walk.webp">
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/walk_dark.png">
-    <img alt="A person walks through three rooms while a microphone stays in the first. The image source level drops out several times after the first door. The diffractroom level continues through all three rooms." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/walk.png" width="640">
-  </picture>
-</p>
-
-The person walks through the rooms from the opening scene while the microphone stays in the
-first room. Blue lines show ISM paths. The orange line marks the earliest path in diffractroom.
-The graph shows how the combined level from 250 Hz to 1.6 kHz varies with distance walked.
-Both curves use direct sound at 1 m as the 0 dB reference. Beyond the first doorway, the
-ISM curve has gaps where no direct or reflected path reaches the microphone.
-Diffracted sound reaches the microphone throughout this walk. On other routes,
-the level can jump or drop to silence when the shortest path changes corners.
-
-Use `room.render(source, array, signal, fs)` to simulate how each microphone records
-a mono signal. The output includes the full response to the last sample.
-Pass `tail=True` to add diffuse reverberation. This part is independent of microphone orientation.
-The [command line](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#recordings-and-wav-files)
-can write the result directly to a multichannel WAV file.
-
-For moving sources or microphones,
-[`Auralizer`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#moving-sources-and-microphones)
-renders one block at a time. Computing a new response can take longer than
-playing a block. Preload a known route or interpolate between responses on a grid.
-
-If you have measured impulse responses for a fixed source,
-[`ResponseGrid`](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#measured-impulse-responses)
-can estimate the response between microphone positions.
+The graph compares levels in a 4.5 ms window around each onset. We fitted one
+gain using only positions with a clear path to the loudspeaker. The recordings
+are aligned to the first arrival, so they cannot verify absolute travel times.
+See the [measurement setup and calibration](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#meeting-room-to-hallway)
+and [comparisons with wave simulations](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md).
 
 ## CPU and GPU
 
-Set `device="cpu"` or `device="cuda"` when you create the room. Both use PyTorch by default
-for second- and third-order diffraction integrals. To speed up `room.rir`, try the
-[optional kernels](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#installation-options)
-with `btm_kernel="numba"` on the CPU or `btm_kernel="triton"` on CUDA.
-
-We timed how long diffractroom 0.7.0 took to load the [floor plan](#use-your-own-floor-plan)
-and compute responses for four microphones in a square. Each bar shows the median of ten runs
-after warm-up. See
-[timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed).
-
-<p align="center">
-  <picture>
-    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_mobile_dark.png">
-    <source media="(max-width: 640px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_mobile.png">
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices_dark.png">
-    <img alt="The Numba and Triton waveforms overlap at the first microphone. In 0.7.0 the median times for four responses were 37.60 s with PyTorch and 4.19 s with Numba on CPU, and 2.78 s with PyTorch and 0.37 s with Triton on CUDA." src="https://raw.githubusercontent.com/Kwon-Junhyeong/diffractroom/main/docs/fig/devices.png" width="740">
-  </picture>
-</p>
+Use `btm_kernel="numba"` on the CPU or `btm_kernel="triton"` on CUDA to speed up
+diffraction integrals. For repeated calculations, [reuse the paths](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/guide.md#reuse-the-paths)
+when only the frequencies or microphone orientations change.
+See [timings and waveform differences](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#speed).
 
 ## Citation and license
 
@@ -308,4 +226,10 @@ Cite the [software release](https://doi.org/10.5281/zenodo.25261334) you used or
 The [benchmark](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/benchmark/README.md)
 has a separate [data DOI](https://doi.org/10.5281/zenodo.25121120).
 
-[MIT license](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/LICENSE)
+[Software license (MIT)](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/LICENSE)
+
+The apartment layouts, laboratory model and microphone measurements are adapted from
+[Swiss Dwellings](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/examples/README.md#swiss-apartments),
+[Abreu et al.](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/floor-plans.md#wall-segments-and-meshes)
+and [McKenzie et al.](https://github.com/Kwon-Junhyeong/diffractroom/blob/main/docs/validation.md#meeting-room-to-hallway)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

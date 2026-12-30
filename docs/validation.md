@@ -439,6 +439,48 @@ response of "fast" is reciprocal to a median of −43.6 dB with rigid walls (at 
 
 ## Measured responses
 
+### Meeting room to hallway
+
+The [README figure](../README.md#comparison-with-measurements) compares diffractroom 0.10.0
+with the omnidirectional channel of `roomToHallway_srcRoom_noLOS` from
+[McKenzie, Schlecht and Pulkki, version 1.4](https://doi.org/10.5281/zenodo.7848561)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). The drawing shows a cutaway
+of the doorway and the shortest path to the receiver at 4 m. The loudspeaker is at
+(1.30, 2.67, 1.50) m. The receiver moves from (0, 0, 1.55) to (5, 0, 1.55) m in 5 cm steps.
+
+We used the `fast` preset, a 5 cm grid, rigid surfaces and a 10 cm partition.
+For each receiver, we kept paths up to 4.5 m longer than the shortest one.
+We filtered both responses from 100 to 1700 Hz, with full weight from 200 to 1500 Hz.
+The early level is 10 times the base-10 logarithm of the sum of squared samples
+from 1.5 ms before the detected onset to 3 ms after it. Both signals use an 8 kHz sample rate.
+
+We used all four loudspeaker positions for calibration. The direct segment was clear for
+297 of the 404 pairs. We added the median measured minus simulated level over these
+pairs (5.79 dB) to every simulated level. The median measured level over the same pairs
+defines 0 dB. We applied the same gain to the calculation with image sources alone.
+The measured responses start at the first arrival, so their time axes cannot verify
+absolute travel times.
+
+On the track shown, the microphone crosses the doorway at 2.50 m. The direct path
+to the loudspeaker first intersects the wall at the 2.70 m sample. From there
+to 5 m, 47 microphone positions lie in the acoustic shadow. With the same path
+length limit, the Image Source Method (ISM) returned an all-zero impulse response
+at 41 of these positions. We show the measured levels and the calculation with
+diffraction in the graph.
+
+With diffraction, all 47 responses were nonzero. The median absolute level error
+over these positions was 1.32 dB and the largest was 3.41 dB at 2.85 m.
+At the illustrated position (4 m), the measured level was −14.90 dB and
+diffractroom predicted −14.00 dB. ISM alone returned no response there.
+The largest difference on the full track was 5.37 dB at 2.05 m, where the
+loudspeaker was still in view.
+
+### Comparison across rooms
+
+The following comparison uses a different visibility criterion. It groups a pair
+with the direct paths if the shortest path adds at most 5 mm. This includes four
+additional pairs close to the shadow boundary.
+
 Spatial room impulse responses measured along a path from a meeting room through a door into a hallway (McKenzie,
 Schlecht and Pulkki, ICASSP 2021; data: Zenodo 7848561 version 1.4, CC BY 4.0): responses of a 32-capsule spherical
 array in fourth-order spherical harmonics, of which the first-order channels are used, at 101 positions 5 cm apart, from
@@ -655,7 +697,7 @@ expected to be closer to diffuse, and level and decay should be calibrated on re
 
 ## Doorway maps
 
-The [maps in the README](../README.md#contributions-by-diffraction-order) use the same three rooms as the
+The maps use the same three rooms as the [README](../README.md)
 opening animation. The source and receivers are 1.5 m above the floor. The source is at (1.7, 4.4) m
 on an 8.8 m by 6.2 m plan with a ceiling height of 2.5 m. Path lengths are limited to 13 m.
 
@@ -663,6 +705,15 @@ At each position we sum the complex pressures of the included paths before compu
 magnitude over 250 to 1600 Hz in 25 Hz steps. Levels are in dB relative to direct sound at 1 m.
 We use the same 4,704 positions on a 5 cm grid in the upper-right room for every order. The level exceeds
 −60 dB at 691 positions for ISM, 3,981 with first-order diffraction and 4,704 with second-order diffraction.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="fig/diffraction_orders_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="fig/diffraction_orders_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="fig/diffraction_orders_dark.png">
+    <img alt="Three maps show the sound level with ISM and with first- and second-order diffraction. Two close-ups show where adding third- and fourth-order paths lowers the level in blue or raises it in orange." src="fig/diffraction_orders.png" width="850">
+  </picture>
+</p>
 
 The close-ups subtract the previous cumulative level at each position. With third-order paths included,
 the level falls at 3,799 positions. With fourth-order paths added, it falls at 1,455. The colours saturate
@@ -673,7 +724,16 @@ more paths. They do not measure agreement with a recording.
 
 ### Four impulse responses in 0.7.0
 
-The [README comparison](../README.md#cpu-and-gpu) measures the time from loading
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="fig/devices_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="fig/devices_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="fig/devices_dark.png">
+    <img alt="The Numba and Triton waveforms overlap at the first microphone. In 0.7.0 the median times for four responses were 37.60 s with PyTorch and 4.19 s with Numba on CPU, and 2.78 s with PyTorch and 0.37 s with Triton on CUDA." src="fig/devices.png" width="740">
+  </picture>
+</p>
+
+We measured the time from loading
 [plan.png](../examples/plan.png) with `Room.from_image` to receiving four waveforms from `room.rir`.
 Each run builds the room and searches for paths. The 460 by 400 pixel plan spans 9.2 m.
 The source was at (1.7, 6.6, 1.4) m. Four microphones formed a square with 6.67 cm sides

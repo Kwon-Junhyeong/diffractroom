@@ -115,8 +115,9 @@ The visibility flags are `[False True False True]` and the corner counts are
 shortening `lmax` to 5.16 m excludes the first and third microphones' paths.
 Those two rows have status `beyond_limit` and zero early peaks.
 
-With the original array and settings the recording lasts 100 ms, but the 6 m path limit leaves
-only 2.34 ms after the last microphone's first arrival. To compare the next
+With the original array and settings, `1000 * arrivals["time_margin"].min()`
+gives 2.34 ms. This is how much time the 6 m path limit leaves after the
+last microphone receives its first arrival. To compare the next
 10 ms at all four microphones, allow at least 3.43 m of travel at 343 m/s
 beyond the longest first path (5.20 m). With `lmax=8.7` the smallest `time_margin`
 is 10.21 ms. Keep the channels on the same time axis when comparing phase.
@@ -159,9 +160,17 @@ responses = plan_responses("plan.png")
 ```
 
 The result has shape `(3, 800)`. Each row spans 50 ms at 16 kHz. At 343 m/s the 13.7 m path limit
-corresponds to about 40 ms of travel time. Rows follow the microphone numbers in the
-[figure](../README.md#use-your-own-floor-plan). To use another plan, change the physical
-width and all four positions together.
+corresponds to about 40 ms of travel time. Rows follow the microphone numbers in the figure.
+To use another plan, change the physical width and all four positions together.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="fig/plan_to_response_mobile_dark.png">
+    <source media="(max-width: 640px)" srcset="fig/plan_to_response_mobile.png">
+    <source media="(prefers-color-scheme: dark)" srcset="fig/plan_to_response_dark.png">
+    <img alt="A floor plan becomes a room with three microphones. The three numbered impulse responses correspond to the microphone positions." src="fig/plan_to_response.png" width="850">
+  </picture>
+</p>
 
 ## Analyse the response
 
@@ -335,8 +344,8 @@ diffraction order. The `spec` array contains direct sound and specular reflectio
 The arrays `d1`, `d2` and higher orders include paths with that many diffractions,
 with or without reflections.
 
-To isolate the floor reflection in the [doorway](../README.md#quick-start), use
-`paths.transfer_by_order(freqs)`. Each key gives the number of diffractions and
+For finer control, use `paths.transfer_by_order(freqs)`.
+Each key gives the number of diffractions and
 the reflection counts for walls, floor and ceiling. Each array has a row per
 microphone and a column per frequency. A missing order has no key. If only some
 microphones receive it, the other rows are zero.
@@ -348,6 +357,25 @@ wedge coefficient do not add to the wall count. Both methods omit the diffuse ta
 [PathView](../examples/path_view.py) saves geometry for plotting. Its NPZ file
 can reproduce a plan or cutaway but cannot be used for a frequency sweep.
 For memory limits and timing, see [frequency sweeps](../examples/README.md#timing).
+
+### Separate the floor reflection
+
+In the [doorway example](../README.md#quick-start), two paths to the first microphone
+include both edges of the door jamb. One path also reflects off the floor.
+Compare the pressure with and without that reflection at 250 Hz and 2 kHz.
+
+```python
+from diffractroom import PathOrder
+
+orders = paths.transfer_by_order([250, 2000])
+door = orders[PathOrder(2, 0, 0, 0)][0]
+floor = orders[PathOrder(2, 0, 1, 0)][0]
+change_db = 20 * np.log10(np.abs((door + floor) / door))
+print(change_db.round(1))
+```
+
+For these two paths, the floor reflection raises the level by 4.3 dB at 250 Hz and lowers it by 3.0 dB
+at 2 kHz. Its extra travel time changes the phase difference between the two arrivals.
 
 ## Freestanding screens
 
@@ -611,6 +639,23 @@ the same. The renderer discards the spectra if the combined transform length
 exceeds twice the response length.
 
 ## Moving sources and microphones
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference) and (prefers-color-scheme: dark)" srcset="fig/walk_dark.webp">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="fig/walk.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="fig/walk_dark.png">
+    <img alt="A person walks through three rooms while a microphone stays in the first. The image source level drops out several times after the first door. The diffractroom level continues through all three rooms." src="fig/walk.png" width="640">
+  </picture>
+</p>
+
+The person walks through the rooms from the [opening scene](../README.md) while the microphone stays in the
+first room. Blue lines show ISM paths. The orange line marks the earliest path in diffractroom.
+The graph shows how the combined level from 250 Hz to 1.6 kHz varies with distance walked.
+Both curves use direct sound at 1 m as the 0 dB reference. Beyond the first doorway, the
+ISM curve has gaps where no direct or reflected path reaches the microphone.
+Diffracted sound reaches the microphone throughout this walk. On other routes,
+the level can jump or drop to silence when the shortest path changes corners.
 
 `Auralizer` renders one block of microphone samples at a time. Set the array with
 `set_array` and add a signal with `add_source`. The signal repeats unless you pass
@@ -915,7 +960,7 @@ maps = doorway_maps(room, source)
 
 `maps.levels[n][j, i]` gives the level at `(x[i], y[j])` in dB relative to free field at 1 m.
 Order 0 includes image sources alone. Order 2 also includes paths with one or two diffractions.
-As in the [README maps](validation.md#doorway-maps), each level uses the mean squared magnitude
+As in the [doorway maps](validation.md#doorway-maps), each level uses the mean squared magnitude
 over the supplied frequencies after summing the complex pressures at each frequency.
 
 `maps.change(2)` subtracts the order 1 level from the order 2 level. Blue indicates a decrease
